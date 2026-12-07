@@ -2,8 +2,8 @@
 //! des types de ressources et des schémas (RFC 7644 §4, RFC 7643 §6-7).
 //!
 //! Principe (SPEC.md) : `/ServiceProviderConfig` n'annonce QUE les
-//! capacités déjà implémentées. M2 = CRUD, PATCH et filtrage ; restent
-//! hors périmètre : tri, bulk, changePassword, ETag, authentification (M3).
+//! capacités déjà implémentées. M3 : CRUD, PATCH, filtrage et bearer
+//! token ; restent hors périmètre : tri, bulk, changePassword, ETag.
 
 use serde::Serialize;
 
@@ -67,7 +67,7 @@ pub(crate) struct AuthenticationScheme {
     primary: bool,
     /// Écart RFC assumé : RFC 7643 §5.3.1 ne définit pas `supported` pour un
     /// schéma d'authentification. On l'expose pour annoncer explicitement
-    /// que le bearer token n'est pas encore exigé (devient true en M3).
+    /// que le bearer token est implémenté et exigé (M3).
     supported: bool,
 }
 
@@ -83,12 +83,12 @@ pub(crate) fn service_provider_config() -> ServiceProviderConfig {
         etag: SimpleCapability { supported: false },
         authentication_schemes: [AuthenticationScheme {
             name: "OAuth Bearer Token",
-            description: "Authentication via OAuth 2.0 bearer token. \
-                          Not enforced yet; will be required in a future milestone.",
-            spec_uri: "https://tools.ietf.org/html/rfc6749",
+            description: "Authentication via OAuth 2.0 bearer token \
+                          (RFC 6750). Required on every endpoint.",
+            spec_uri: "https://tools.ietf.org/html/rfc6750",
             r#type: "oauthbearertoken",
             primary: true,
-            supported: false,
+            supported: true,
         }],
     }
 }

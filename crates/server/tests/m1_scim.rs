@@ -12,12 +12,14 @@ use tower::ServiceExt;
 const DATABASE_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
 const ALICE_ID: &str = "11111111-1111-1111-1111-111111111111";
 const ENGINEERING_ID: &str = "aaaa1111-1111-1111-1111-111111111111";
+/// Token Bearer accepté par le router sous test (M3 : exigé partout).
+const TOKEN: &str = "token-de-test-m3";
 
 async fn app() -> axum::Router {
     let pool = PgPool::connect(DATABASE_URL)
         .await
         .expect("PostgreSQL doit être joignable sur localhost:55432 (docker compose up)");
-    ldap_scim_scim::router(PgDirectory::new(pool))
+    ldap_scim_scim::router(PgDirectory::new(pool), TOKEN)
 }
 
 async fn get(uri: &str) -> (u16, axum::http::HeaderMap, Value) {
@@ -26,6 +28,7 @@ async fn get(uri: &str) -> (u16, axum::http::HeaderMap, Value) {
         .oneshot(
             axum::http::Request::builder()
                 .uri(uri)
+                .header("authorization", format!("Bearer {TOKEN}"))
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -62,6 +65,9 @@ async fn service_provider_config_a_la_forme_exige() {
     assert_eq!(json["patch"]["supported"], true);
     assert_eq!(json["filter"]["supported"], true);
     assert_eq!(json["bulk"]["supported"], false);
+    // M3 : le bearer token est implémenté et exigé — annoncé comme tel.
+    assert_eq!(json["authenticationSchemes"][0]["type"], "oauthbearertoken");
+    assert_eq!(json["authenticationSchemes"][0]["supported"], true);
 }
 
 #[tokio::test]

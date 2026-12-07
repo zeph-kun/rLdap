@@ -952,12 +952,14 @@ name = "ldap_scim_ldap"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures",
  "ldap3",
  "ldap3_proto",
  "ldap_scim_core",
  "serde_json",
  "sqlx",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -973,6 +975,7 @@ dependencies = [
  "ldap_scim_core",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "tower",
  "tracing",

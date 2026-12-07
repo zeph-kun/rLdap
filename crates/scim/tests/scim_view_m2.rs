@@ -21,6 +21,9 @@ const ENGINEERS_ID: &str = "00000000-0000-0000-0000-0000000000a1";
 const SALES_ID: &str = "00000000-0000-0000-0000-0000000000b2";
 const INCONNU_ID: &str = "00000000-0000-0000-0000-00000000dead";
 
+/// Token Bearer accepté par le router sous test (M3).
+const TOKEN: &str = "token-de-test-m3";
+
 // --- Fixtures (mêmes données que les tests M1) ---------------------------
 
 fn meta(resource_type: &str) -> Meta {
@@ -132,7 +135,7 @@ async fn request(
     uri: &str,
     body: Option<serde_json::Value>,
 ) -> axum::http::Response<Body> {
-    oneshot(router(fixture()), method, uri, body).await
+    oneshot(router(fixture(), TOKEN), method, uri, body).await
 }
 
 /// Exécute une requête contre une application donnée : les tests qui
@@ -152,7 +155,8 @@ async fn oneshot(
         }
         None => Body::empty(),
     };
-    app.oneshot(builder.body(body).unwrap())
+    // M3 : toutes les requêtes portent le header Bearer.
+    app.oneshot(builder.header("authorization", format!("Bearer {TOKEN}")).body(body).unwrap())
         .await
         .unwrap()
 }
@@ -197,7 +201,7 @@ fn urlencode(s: &str) -> String {
 
 #[tokio::test]
 async fn post_user_repond_201_avec_location_et_ne_renvoie_jamais_le_password() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "POST",
@@ -315,7 +319,7 @@ async fn post_user_en_doublon_est_un_409_uniqueness_insensible_a_la_casse() {
 
 #[tokio::test]
 async fn post_group_repond_201_avec_location_et_ses_membres() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "POST",
@@ -394,7 +398,7 @@ async fn put_user_remplace_efface_lomis_mais_conserve_active() {
     // Carol est active=false dans la fixture : un PUT qui omet `active`
     // doit le CONSERVER (sémantique Core), alors que emails/name/
     // externalId omis sont effacés.
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "PUT",
@@ -527,7 +531,7 @@ async fn put_user_vers_un_username_deja_pris_est_un_409_uniqueness() {
 
 #[tokio::test]
 async fn put_group_remplace_les_membres_et_le_nom() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     // Remplacement complet : members omis → vide.
     let res = oneshot(
         app.clone(),
@@ -607,7 +611,7 @@ async fn put_group_inconnu_est_un_404_et_doublon_de_nom_un_409() {
 
 #[tokio::test]
 async fn delete_user_repond_204_corps_vide_puis_404_et_retire_les_appartenances() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "DELETE",
@@ -645,7 +649,7 @@ async fn delete_user_repond_204_corps_vide_puis_404_et_retire_les_appartenances(
 
 #[tokio::test]
 async fn delete_group_repond_204_puis_404_et_user_groups_devient_vide() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "DELETE",
@@ -693,7 +697,7 @@ fn patch_body(ops: serde_json::Value) -> serde_json::Value {
 
 #[tokio::test]
 async fn patch_user_replace_sans_path_fusionne_les_attributs_fournis() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "PATCH",
@@ -720,7 +724,7 @@ async fn patch_user_op_add_majuscule_ajoute_un_email() {
     // Entra ID envoie "Add" : le nom d'opération est insensible à la casse
     // (critère SPEC M2). "operations" en minuscules est accepté aussi
     // (normalisation des clés entrantes).
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "PATCH",
@@ -746,7 +750,7 @@ async fn patch_user_op_add_majuscule_ajoute_un_email() {
 async fn patch_user_remplace_le_mail_professionnel_via_filtre_de_valeur() {
     // emails[type eq "work"].value : la valeur ne remplace QUE le sous-
     // attribut de l'élément matchant le filtre (RFC 7644 §3.5.2).
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "PATCH",
@@ -861,7 +865,7 @@ async fn patch_user_inconnu_est_un_404() {
 async fn patch_user_partiellement_invalide_n_applique_rien() {
     // Deux opérations : la première est valide, la seconde échoue. Le Core
     // est transactionnel — l'état observé ensuite doit être INCHANGÉ.
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "PATCH",
@@ -887,7 +891,7 @@ async fn patch_user_partiellement_invalide_n_applique_rien() {
 
 #[tokio::test]
 async fn patch_user_remove_efface_un_sous_attribut() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "PATCH",
@@ -923,7 +927,7 @@ async fn patch_user_ne_permet_pas_de_modifer_groups_ni_id() {
 
 #[tokio::test]
 async fn patch_group_ajoute_puis_retire_des_membres() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     // Add "members" : union dédoublonnée.
     let res = oneshot(
         app.clone(),
@@ -1004,7 +1008,7 @@ async fn filter_invalide_ou_attribut_inconnu_est_un_400_invalid_filter() {
 async fn filter_valeur_emails_exige_le_meme_element() {
     // Dana : un email « work » qui ne commence PAS par « dana » et un
     // email « home » qui commence par « dana ».
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     let res = oneshot(
         app.clone(),
         "POST",
@@ -1110,7 +1114,7 @@ async fn filter_sur_active_et_displayname_de_group() {
 
 #[tokio::test]
 async fn filter_se_combine_avec_la_pagination() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
     // Deux utilisateurs commençant par « a » : alice (fixture) + ann.
     let res = oneshot(
         app.clone(),
@@ -1160,7 +1164,7 @@ async fn spc_annonce_patch_et_filter_comme_supportes() {
 
 #[tokio::test]
 async fn scenario_creer_filtrer_patcher_supprimer_via_http() {
-    let app = router(fixture());
+    let app = router(fixture(), TOKEN);
 
     // 1. Créer.
     let res = oneshot(

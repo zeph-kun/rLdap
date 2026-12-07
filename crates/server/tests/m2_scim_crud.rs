@@ -17,6 +17,9 @@ use tower::ServiceExt;
 
 const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
+/// Token Bearer accepté par le router sous test (M3 : exigé partout).
+const TOKEN: &str = "token-de-test-m3";
+
 async fn pool() -> PgPool {
     // Base de test dédiée, isolée du seed de dev.
     let admin = PgPool::connect("postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim")
@@ -36,11 +39,15 @@ async fn pool() -> PgPool {
 
 async fn app() -> axum::Router {
     let pool = pool().await;
-    ldap_scim_scim::router(PgDirectory::new(pool))
+    ldap_scim_scim::router(PgDirectory::new(pool), TOKEN)
 }
 
 async fn request(method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
-    let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    let mut builder = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        // M3 : toutes les requêtes portent le header Bearer.
+        .header("authorization", format!("Bearer {TOKEN}"));
     let body = match body {
         Some(json) => {
             builder = builder.header("content-type", "application/scim+json");

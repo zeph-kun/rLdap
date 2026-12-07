@@ -25,6 +25,14 @@ const CAROL_ID: &str = "00000000-0000-0000-0000-000000000003";
 const ENGINEERS_ID: &str = "00000000-0000-0000-0000-0000000000a1";
 const SALES_ID: &str = "00000000-0000-0000-0000-0000000000b2";
 
+/// Token Bearer accepté par le router sous test (M3).
+const TOKEN: &str = "token-de-test-m3";
+
+/// Valeur du header `Authorization` pour une requête authentifiée.
+fn bearer() -> String {
+    format!("Bearer {TOKEN}")
+}
+
 // --- Fixtures -----------------------------------------------------------
 
 fn meta(resource_type: &str) -> Meta {
@@ -132,8 +140,15 @@ fn fixture() -> InMemoryDirectory {
 // --- Helpers -----------------------------------------------------------
 
 async fn get(path_and_query: &str) -> axum::http::Response<Body> {
-    router(fixture())
-        .oneshot(axum::http::Request::builder().method("GET").uri(path_and_query).body(Body::empty()).unwrap())
+    router(fixture(), TOKEN)
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(path_and_query)
+                .header("authorization", bearer())
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap()
 }
@@ -175,11 +190,13 @@ async fn service_provider_config_nannonce_que_les_capacites_implementees() {
     assert_eq!(spc["changePassword"]["supported"], serde_json::json!(false));
     assert_eq!(spc["sort"]["supported"], serde_json::json!(false));
     assert_eq!(spc["etag"]["supported"], serde_json::json!(false));
-    // M3 : bearer token exigé mais pas encore actif.
+    // M3 : le bearer token est implémenté et désormais exigé. Invariant
+    // SPEC.md « n'annonce que le déjà implémenté » : supported passe à true.
     let auth = &spc["authenticationSchemes"];
     assert_eq!(auth.as_array().map(Vec::len), Some(1));
     assert_eq!(auth[0]["type"], serde_json::json!("oauthbearertoken"));
-    assert_eq!(auth[0]["supported"], serde_json::json!(false));
+    assert_eq!(auth[0]["name"], serde_json::json!("OAuth Bearer Token"));
+    assert_eq!(auth[0]["supported"], serde_json::json!(true));
 }
 
 // --- ResourceTypes (RFC 7644 §4.2) --------------------------------------
@@ -380,8 +397,8 @@ async fn get_with_host(path: &str, host: Option<&str>) -> axum::http::Response<B
     if let Some(host) = host {
         builder = builder.header("Host", host);
     }
-    router(fixture())
-        .oneshot(builder.body(Body::empty()).unwrap())
+    router(fixture(), TOKEN)
+        .oneshot(builder.header("authorization", bearer()).body(Body::empty()).unwrap())
         .await
         .unwrap()
 }
@@ -635,11 +652,12 @@ async fn route_inconnue_est_un_404_au_format_scim() {
 async fn methode_non_autorisee_est_un_405_au_format_scim() {
     // M2 : POST /scim/v2/Users est devenu une route valide. Le 405 se
     // vérifie toujours sur un endpoint resté en lecture seule (SPC).
-    let res = router(fixture())
+    let res = router(fixture(), TOKEN)
         .oneshot(
             axum::http::Request::builder()
                 .method("POST")
                 .uri("/scim/v2/ServiceProviderConfig")
+                .header("authorization", bearer())
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -651,4 +669,117 @@ async fn methode_non_autorisee_est_un_405_au_format_scim() {
     assert_eq!(body["schemas"], serde_json::json!([ERROR_SCHEMA]));
     assert_eq!(body["status"], serde_json::json!("405"));
     assert!(body["detail"].as_str().is_some_and(|d| !d.is_empty()));
+}
+
+// --- M3 : authentification Bearer (SPEC.md M3, RFC 6750) ----------------
+//
+// SPEC.md fait foi : le token est exigé sur TOUS les endpoints, y compris
+// /ServiceProviderConfig (écart avec la suggestion RFC 7644 §4, signalé
+// dans le rapport du milestone).
+
+/// Requête brute sans passer par les helpers authentifiés : contrôle fin
+/// du header `Authorization` (absent, faux, autre scheme).
+async fn raw(
+    method: &str,
+    uri: &str,
+    authorization: Option<&str>,
+) -> axum::http::Response<Body> {
+    let mut builder = axum::http::Request::builder().method(method).uri(uri);
+    if let Some(value) = authorization {
+        builder = builder.header("authorization", value);
+    }
+    router(fixture(), TOKEN)
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// Vérifie l'enveloppe d'erreur SCIM d'un 401 (critère M3 : format de
+/// chaque code d'erreur testé). Pas de `scimType` : la RFC 7644 §3.12
+/// n'en définit pas pour 401.
+fn assert_401_au_format_scim(res: &axum::http::Response<Body>) {
+    assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED);
+    assert_scim_content_type(res);
+    // RFC 6750 §3 : un 401 porte WWW-Authenticate: Bearer.
+    let www = res
+        .headers()
+        .get("www-authenticate")
+        .expect("WWW-Authenticate requis sur un 401")
+        .to_str()
+        .unwrap();
+    assert_eq!(www, "Bearer");
+}
+
+#[tokio::test]
+async fn sans_token_toutes_les_methodes_sont_des_401_au_format_scim() {
+    for (method, uri) in [
+        ("GET", "/scim/v2/ServiceProviderConfig"),
+        ("GET", "/scim/v2/Users"),
+        ("POST", "/scim/v2/Users"),
+        ("GET", "/scim/v2/Users/00000000-0000-0000-0000-000000000001"),
+        ("PUT", "/scim/v2/Users/00000000-0000-0000-0000-000000000001"),
+        ("PATCH", "/scim/v2/Users/00000000-0000-0000-0000-000000000001"),
+        ("DELETE", "/scim/v2/Users/00000000-0000-0000-0000-000000000001"),
+        ("GET", "/scim/v2/Groups"),
+        ("GET", "/scim/v2/ResourceTypes"),
+        ("GET", "/scim/v2/Schemas"),
+    ] {
+        let res = raw(method, uri, None).await;
+        assert_401_au_format_scim(&res);
+        let body = body_json(res).await;
+        assert_eq!(body["schemas"], serde_json::json!([ERROR_SCHEMA]), "{method} {uri}");
+        assert_eq!(body["status"], serde_json::json!("401"), "{method} {uri}");
+        assert!(body["detail"].as_str().is_some_and(|d| !d.is_empty()));
+        assert!(
+            body.get("scimType").is_none() || body["scimType"].is_null(),
+            "pas de scimType pour 401 (RFC 7644 §3.12) : {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mauvais_token_ou_autre_scheme_est_un_401() {
+    // Faux token (même longueur : la comparaison ne doit pas s'arrêter au
+    // premier octet différent), token vide, scheme inconnu.
+    for bad in [
+        "Bearer token-de-test-m4",
+        "Bearer ",
+        "Bearer",
+        "Basic dXNlcjpwYXNz",
+    ] {
+        let res = raw("GET", "/scim/v2/Users", Some(bad)).await;
+        assert_401_au_format_scim(&res);
+        body_json(res).await;
+    }
+}
+
+#[tokio::test]
+async fn scheme_bearer_insensible_a_la_casse_et_token_exact() {
+    // RFC 7235 §2.1 : le nom du scheme est case-insensitive.
+    let res = raw("GET", "/scim/v2/Users", Some("bEaReR token-de-test-m3")).await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    let body = body_json(res).await;
+    assert_eq!(body["totalResults"], serde_json::json!(3));
+}
+
+#[tokio::test]
+async fn bon_token_renvoie_les_donnees() {
+    let res = raw("GET", "/scim/v2/Users", Some(&bearer())).await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    let body = body_json(res).await;
+    assert_eq!(body["totalResults"], serde_json::json!(3));
+}
+
+#[tokio::test]
+async fn route_inconnue_sans_token_est_un_401_pas_un_404() {
+    // Le middleware s'applique avant le fallback : on ne révèle pas
+    // l'existence d'une route à un appelant non authentifié.
+    let res = raw("GET", "/scim/v2/Foo", None).await;
+    assert_401_au_format_scim(&res);
+}
+
+#[tokio::test]
+async fn methode_non_autorisee_sans_token_est_un_401_pas_un_405() {
+    let res = raw("POST", "/scim/v2/ServiceProviderConfig", None).await;
+    assert_401_au_format_scim(&res);
 }

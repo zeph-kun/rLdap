@@ -65,6 +65,12 @@ impl ScimError {
     pub(crate) fn not_found(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, detail)
     }
+
+    /// Authentification manquante ou invalide (M3 : Bearer token).
+    /// La RFC 7644 §3.12 ne définit pas de `scimType` pour 401.
+    pub(crate) fn unauthorized(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, detail)
+    }
 }
 
 impl IntoResponse for ScimError {

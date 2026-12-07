@@ -6,12 +6,14 @@
 
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, State};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use ldap_scim_core::Directory;
+use subtle::ConstantTimeEq;
 
 use crate::defs;
 use crate::error::{scim_json, ScimError};
@@ -29,8 +31,24 @@ impl<D> Clone for ScimState<D> {
     }
 }
 
-pub fn router<D: Directory + 'static>(dir: D) -> Router {
+/// Token Bearer attendu (SPEC.md M3 : secret fourni par l'environnement).
+#[derive(Clone)]
+pub(crate) struct BearerAuth {
+    /// `Arc<str>` : la comparaison en temps constant n'a pas besoin de
+    /// le cloner, et le middleware le partage entre les requêtes.
+    token: Arc<str>,
+}
+
+/// Router HTTP de la vue SCIM 2.0, monté sous `/scim/v2`.
+///
+/// Toutes les routes (y compris `/ServiceProviderConfig` et les fallbacks
+/// 404/405) exigent `Authorization: Bearer <bearer_token>` ; toute requête
+/// sans token valide reçoit un 401 au format Error de la RFC 7644.
+/// Écart assumé avec RFC 7644 §4, qui suggère un SPC accessible sans
+/// authentification : SPEC.md exige le token partout, SPEC.md fait foi.
+pub fn router<D: Directory + 'static>(dir: D, bearer_token: &str) -> Router {
     let state = ScimState { dir: Arc::new(dir) };
+    let auth = BearerAuth { token: Arc::from(bearer_token) };
     Router::new()
         .route("/scim/v2/ServiceProviderConfig", get(service_provider_config))
         .route("/scim/v2/ResourceTypes", get(resource_types))
@@ -44,7 +62,51 @@ pub fn router<D: Directory + 'static>(dir: D) -> Router {
         // vide hors format.
         .fallback(route_inconnue)
         .method_not_allowed_fallback(methode_non_autorisee)
+        // M3 : le contrôle Bearer s'applique à tout ce qui est routé —
+        // routes, fallback 404 et 405 — avant les handlers.
+        .layer(middleware::from_fn_with_state(auth, require_bearer))
         .with_state(state)
+}
+
+// --- Authentification Bearer (SPEC.md M3, RFC 6750) ---------------------
+
+/// Vrai ssi `presented` est le token attendu, en un temps qui ne dépend
+/// pas du contenu (anti timing-attack, RFC 6750 ne le demande pas mais
+/// un annuaire l'exige). `subtle` compare octet par octet sans court-circuit
+/// dès que les longueurs sont égales ; une longueur différente est rejetée
+/// immédiatement — la fuite se limite à la longueur, jamais au contenu.
+fn token_matches(presented: &str, expected: &str) -> bool {
+    bool::from(presented.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+async fn require_bearer(
+    State(auth): State<BearerAuth>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ok = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        // RFC 7235 §2.1 : scheme case-insensitive, puis token exact.
+        .and_then(|h| h.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token_matches(token, &auth.token))
+        .unwrap_or(false);
+    if !ok {
+        // 401 au format SCIM + défi RFC 6750 §3 (WWW-Authenticate: Bearer).
+        let mut res = ScimError::unauthorized(
+            "Authentication required: provide a valid bearer token \
+             in the Authorization header.",
+        )
+        .into_response();
+        res.headers_mut().insert(
+            "www-authenticate",
+            axum::http::HeaderValue::from_static("Bearer"),
+        );
+        return res;
+    }
+    next.run(req).await
 }
 
 // --- ServiceProviderConfig (RFC 7644 §4.1) ------------------------------
