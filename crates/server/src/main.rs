@@ -42,10 +42,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ldap_metrics = Arc::new(LdapMetrics::new());
     let metrics = Arc::new(Metrics::new(Arc::clone(&ldap_metrics)));
 
+    // Index en RAM (comme OpenDJ) : les lectures des deux vues sont servies
+    // depuis les index B-tree/HashMap du CachedDirectory ; PostgreSQL reste
+    // la source de vérité, chaque écriture y passe (write-through). Le clone
+    // PARTAGE l'état : une écriture SCIM est visible immédiatement côté LDAP.
+    // Cohérent par construction tant que tout passe par ce processus.
+    let directory = ldap_scim_core::cache::CachedDirectory::load(PgDirectory::new(pool))
+        .await?;
+    tracing::info!("directory cache loaded");
+
     // Vue SCIM (HTTP) + /metrics (non protégé par le Bearer :
     // endpoint d'infrastructure, voir metrics.rs).
     let scim_app = http_app(
-        PgDirectory::new(pool.clone()),
+        directory.clone(),
         &config.scim_bearer_token,
         Arc::clone(&metrics),
     );
@@ -65,11 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics: Some(Arc::clone(&ldap_metrics)),
         ..LdapConfig::default()
     };
-    let addr = serve_ldap(
-        Arc::new(PgDirectory::new(pool.clone())),
-        ldap_config.clone(),
-    )
-    .await?;
+    let addr = serve_ldap(Arc::new(directory.clone()), ldap_config.clone()).await?;
     tracing::info!("LDAP view listening on {addr}");
 
     // Vue LDAPS (D5 : TLS natif dès la connexion), uniquement si le
@@ -84,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!("LDAP_TLS_BIND invalide ({}) : {e}", config.ldap_tls_bind)
         })?;
         let addr = serve_tls(
-            Arc::new(PgDirectory::new(pool)),
+            Arc::new(directory.clone()),
             LdapConfig {
                 bind,
                 tls: Some(tls),

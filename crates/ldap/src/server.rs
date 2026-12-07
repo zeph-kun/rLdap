@@ -14,30 +14,47 @@ use crate::config::{LdapConfig, TlsConfig};
 use crate::dn::{constant_time_eq, Dn, Target};
 use crate::entry::{self, LdapEntry};
 use crate::filter;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use ldap3_proto::proto::{
     LdapBindCred, LdapBindRequest, LdapBindResponse, LdapCompareRequest, LdapExtendedRequest,
     LdapExtendedResponse, LdapFilter, LdapMsg, LdapOp, LdapResult, LdapResultCode,
     LdapSearchRequest, LdapSearchResultEntry, LdapSearchScope,
 };
 use ldap3_proto::simple::DisconnectionNotice;
+use bytes::BytesMut;
 use ldap3_proto::LdapCodec;
 use ldap_scim_core::directory::{Directory, PageReq};
+#[cfg(test)]
+use ldap_scim_core::directory::Page;
 use uuid::Uuid;
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
 use ldap_scim_core::model::Group;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::codec::{Encoder, FramedRead};
 
 /// OID de l'opération étendue Who Am I? (RFC 4532).
 const OID_WHOAMI: &str = "1.3.6.1.4.1.4203.1.11.3";
 
 /// Taille de page pour la pagination des utilisateurs/groupes côté Core.
 const PAGE_SIZE: i64 = 500;
+
+/// Entrées immuables de l'annuaire, pré-construites UNE FOIS au
+/// démarrage (M7) : elles ne dépendent que de `base_dn`. Avant, chaque
+/// recherche les RECONSTRUISAIT (allocations : parsing DN, chaînes,
+/// vecteurs) alors que le filtre les rejetait presque toujours — un scan
+/// `(uid=x)` sur le suffixe construisait 3 entrées pour les jeter.
+/// Le matching se fait sur la référence, seul un match clone (le clone
+/// part vers le fil, où `select` recopie de toute façon).
+struct StaticEntries {
+    root_dse: LdapEntry,
+    base: LdapEntry,
+    people: LdapEntry,
+    groups: LdapEntry,
+}
 
 /// État partagé : le seam du Core + la configuration. Les DN de la config
 /// (`base_dn`, `readonly_dn` : des `String` publiques) sont convertis en
@@ -51,6 +68,9 @@ pub struct App {
     /// invalide — le compte readonly ne peut alors jamais être lié
     /// (même sémantique que l'ancienne comparaison par parsing).
     readonly: Option<Dn>,
+    /// Root DSE, base, ou=people, ou=groups : immuables, servies par
+    /// clone depuis la mémoire (M7).
+    entries: StaticEntries,
 }
 
 impl App {
@@ -71,11 +91,18 @@ impl App {
                 "readonly_dn illisible (RFC 4514) : le compte de service ne pourra jamais être lié"
             );
         }
+        let entries = StaticEntries {
+            root_dse: entry::root_dse(&base),
+            base: entry::base_entry(&base),
+            people: entry::ou_entry("people", &base),
+            groups: entry::ou_entry("groups", &base),
+        };
         Ok(App {
             directory,
             config,
             base,
             readonly,
+            entries,
         })
     }
 
@@ -209,6 +236,11 @@ async fn accept_loop(listener: TcpListener, app: Arc<App>) {
     loop {
         match listener.accept().await {
             Ok((socket, _peer)) => {
+                // Pas de tampon Nagle sur les petites réponses LDAP
+                // (comme OpenDJ) : chaque réponse part dès qu'elle est
+                // prête, sans attendre l'ACK du segment précédent.
+                // Best effort : une erreur ici n'empêche pas de servir.
+                let _ = socket.set_nodelay(true);
                 record_connection(&app);
                 let app = Arc::clone(&app);
                 tokio::spawn(handle_client(socket, app));
@@ -224,6 +256,9 @@ async fn accept_loop_tls(listener: TcpListener, app: Arc<App>, acceptor: TlsAcce
     loop {
         match listener.accept().await {
             Ok((socket, _peer)) => {
+                // Voir accept_loop : TCP_NODELAY dès le socket TCP,
+                // avant le handshake TLS.
+                let _ = socket.set_nodelay(true);
                 record_connection(&app);
                 let app = Arc::clone(&app);
                 let acceptor = acceptor.clone();
@@ -268,13 +303,13 @@ async fn handle_client<T>(socket: T, app: Arc<App>)
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
-    let (reader, writer) = tokio::io::split(socket);
+    let (reader, mut writer) = tokio::io::split(socket);
     // LdapCodec : BER décodé/encodé par ldap3_proto, taille de message
     // plafonnée nativement à 32 Kio (DEFAULT_MAX_BER_SIZE) ; au-delà, le
     // flux produit une erreur et la session est refermée avec un avis de
     // déconnexion (voir le match Err ci-dessous).
     let mut requests = FramedRead::new(reader, LdapCodec::new(None));
-    let mut responses = FramedWrite::new(writer, LdapCodec::new(None));
+    let mut encoder = LdapCodec::new(None);
     let mut session = Session {
         app,
         bound_dn: None,
@@ -287,24 +322,40 @@ where
                 // Message illisible (BER invalide, filtre inanalysable,
                 // message trop grand) : protocolError + avis de
                 // déconnexion (RFC 4511 §4.4.1), puis fermeture.
-                let _ = responses
-                    .send(DisconnectionNotice::r#gen(
-                        LdapResultCode::ProtocolError,
-                        "message LDAP mal formé ou trop grand",
-                    ))
-                    .await;
-                let _ = responses.flush().await;
+                let mut buf = BytesMut::new();
+                let notice = DisconnectionNotice::r#gen(
+                    LdapResultCode::ProtocolError,
+                    "message LDAP mal formé ou trop grand",
+                );
+                if encoder.encode(notice, &mut buf).is_ok() {
+                    let _ = writer.write_all(&buf).await;
+                    let _ = writer.flush().await;
+                }
                 return;
             }
             None => return, // déconnexion du client
         };
         let (replies, close) = session.handle(msg).await;
+        // UNE SEULE écriture TCP par lot de réponses (M7) : tout le lot
+        // est encodé dans un buffer unique, écrit puis flushé en une
+        // fois. Avec une écriture PAR message (le `send` du Sink, dont
+        // le poll_ready flushe le message précédent), chaque
+        // SearchResultEntry part dans son propre segment TCP et Nagle
+        // retient le segment suivant en attendant l'ACK — delayed-ACK
+        // du client : ~40 ms PAR réponse multi-segments, mesuré (un
+        // strict client LDAP voit le searchResDone arriver à +42 ms
+        // pour une réponse qui aurait dû prendre 2 ms). Une seule
+        // écriture = un seul segment = plus rien à retenir.
+        let mut buf = BytesMut::new();
         for reply in replies {
-            if responses.send(reply).await.is_err() {
+            if encoder.encode(reply, &mut buf).is_err() {
                 return;
             }
         }
-        if responses.flush().await.is_err() {
+        if !buf.is_empty() && writer.write_all(&buf).await.is_err() {
+            return;
+        }
+        if writer.flush().await.is_err() {
             return;
         }
         if close {
@@ -569,17 +620,31 @@ impl Session {
     /// Collecte les entrées matchantes pour la base/scope demandés, en
     /// s'arrêtant dès que `limit + 1` entrées matchent (le +1 sert à
     /// détecter la troncature sans dépasser la limite).
+    ///
+    /// M7 : le filtre est PRÉPARÉ une fois ici (clés minusculeées une
+    /// bonne fois) et les entrées statiques sont matchées PAR RÉFÉRENCE
+    /// (clone uniquement si elles matchent).
     async fn collect(
         &self,
         req: &LdapSearchRequest,
         limit: usize,
     ) -> Result<Vec<LdapEntry>, SearchError> {
         let f = &req.filter;
+        let prepared = filter::prepare(f);
         let base = &self.app.base;
         let mut out: Vec<LdapEntry> = Vec::new();
+        // Entrée dynamique (utilisateur, groupe) : construite, puis
+        // filtrée ; le filtre préparé ne re-travaille pas ses clés.
         let push = |e: LdapEntry, out: &mut Vec<LdapEntry>| {
-            if filter::matches(f, &e) {
+            if prepared.matches(&e) {
                 out.push(e);
+            }
+        };
+        // Entrée statique : matchée par référence, clonée seulement si
+        // elle part sur le fil.
+        let push_static = |e: &LdapEntry, out: &mut Vec<LdapEntry>| {
+            if prepared.matches(e) {
+                out.push(e.clone());
             }
         };
         let target = self.app.classify_request(&req.base);
@@ -587,37 +652,41 @@ impl Session {
         use LdapSearchScope::{Base, Children, OneLevel, Subtree};
         match target {
             Target::RootDse => match req.scope {
-                Base => push(entry::root_dse(base), &mut out),
+                Base => push_static(&self.app.entries.root_dse, &mut out),
                 // Décision M4 : base vide hors scope base = tout le suffixe
                 // (les clients suffix-less sont rares ; on les sert).
-                OneLevel | Subtree | Children => self.collect_suffix(f, limit, &mut out).await?,
+                OneLevel | Subtree | Children => {
+                    self.collect_suffix(f, &prepared, limit, &mut out).await?
+                }
             },
             Target::Base => match req.scope {
-                Base => push(entry::base_entry(base), &mut out),
+                Base => push_static(&self.app.entries.base, &mut out),
                 OneLevel => {
-                    for ou in ["people", "groups"] {
+                    for e in [&self.app.entries.people, &self.app.entries.groups] {
                         if out.len() > limit {
                             break;
                         }
-                        push(entry::ou_entry(ou, base), &mut out);
+                        push_static(e, &mut out);
                     }
                 }
-                Subtree | Children => self.collect_suffix(f, limit, &mut out).await?,
+                Subtree | Children => {
+                    self.collect_suffix(f, &prepared, limit, &mut out).await?
+                }
             },
             Target::PeopleOu => match req.scope {
-                Base => push(entry::ou_entry("people", base), &mut out),
-                OneLevel => self.collect_users(f, limit, &mut out).await?,
+                Base => push_static(&self.app.entries.people, &mut out),
+                OneLevel => self.collect_users(f, &prepared, limit, &mut out).await?,
                 Subtree | Children => {
-                    push(entry::ou_entry("people", base), &mut out);
-                    self.collect_users(f, limit, &mut out).await?;
+                    push_static(&self.app.entries.people, &mut out);
+                    self.collect_users(f, &prepared, limit, &mut out).await?;
                 }
             },
             Target::GroupsOu => match req.scope {
-                Base => push(entry::ou_entry("groups", base), &mut out),
-                OneLevel => self.collect_groups(f, limit, &mut out).await?,
+                Base => push_static(&self.app.entries.groups, &mut out),
+                OneLevel => self.collect_groups(f, &prepared, limit, &mut out).await?,
                 Subtree | Children => {
-                    push(entry::ou_entry("groups", base), &mut out);
-                    self.collect_groups(f, limit, &mut out).await?;
+                    push_static(&self.app.entries.groups, &mut out);
+                    self.collect_groups(f, &prepared, limit, &mut out).await?;
                 }
             },
             Target::User(user_name) => match req.scope {
@@ -662,38 +731,40 @@ impl Session {
     async fn collect_suffix(
         &self,
         f: &LdapFilter,
+        prepared: &filter::PreparedFilter,
         limit: usize,
         out: &mut Vec<LdapEntry>,
     ) -> Result<(), SearchError> {
-        let base = &self.app.base;
-        if filter::matches(f, &entry::base_entry(base)) {
-            out.push(entry::base_entry(base));
+        if prepared.matches(&self.app.entries.base) {
+            out.push(self.app.entries.base.clone());
         }
-        for ou in ["people", "groups"] {
+        for e in [&self.app.entries.people, &self.app.entries.groups] {
             if out.len() > limit {
                 return Ok(());
             }
-            let e = entry::ou_entry(ou, base);
-            if filter::matches(f, &e) {
-                out.push(e);
+            if prepared.matches(e) {
+                out.push(e.clone());
             }
         }
         if out.len() > limit {
             return Ok(());
         }
-        self.collect_users(f, limit, out).await?;
+        self.collect_users(f, prepared, limit, out).await?;
         if out.len() > limit {
             return Ok(());
         }
-        self.collect_groups(f, limit, out).await?;
+        self.collect_groups(f, prepared, limit, out).await?;
         Ok(())
     }
 
     /// Utilisateurs (paginés via le Core), entrées construites et filtrées
-    /// au fil de l'eau, arrêt dès `limit + 1` matchs.
+    /// au fil de l'eau, arrêt dès `limit + 1` matchs. Le filtre préparé
+    /// (clés minusculeées une fois) matche chaque entrée sans allocation
+    /// sur le chemin ASCII.
     async fn collect_users(
         &self,
         f: &LdapFilter,
+        prepared: &filter::PreparedFilter,
         limit: usize,
         out: &mut Vec<LdapEntry>,
     ) -> Result<(), SearchError> {
@@ -736,14 +807,61 @@ impl Session {
             }
         }
 
+        // Pushdown de sous-chaîne (M7) : (uid=abc*) a un UNIQUE fragment
+        // initial non vide sans `any` ni `final` — le Core sait le servir
+        // en SQL indexé (`userName sw "abc"` → lower(user_name) LIKE
+        // 'abc%', index users_user_name_ci). Une requête ciblée au lieu
+        // d'un parcours complet de l'annuaire.
+        //
+        // Garde-fous (le pushdown est une OPTIMISATION, jamais un
+        // changement de sémantique) :
+        // - `uid` uniquement : le seul attribut de la vue indexé par
+        //   préfixe côté Core (`cn` ne l'est pas : displayName n'a ni
+        //   index préfixe ni contrainte d'unicité) ;
+        // - fragment sans joker (`*` échappé traité en littéral par
+        //   filter::matches) ni `,` (valeur de RDN) : on ne pousse que
+        //   du littéral simple ;
+        // - le résultat est RE-filtré par filter::matches (caseIgnore
+        //   exact) : même résultat qu'un parcours complet.
+        let pushdown: Option<ScimFilter> = match f {
+            LdapFilter::Substring(attr, sub)
+                if sub.any.is_empty()
+                    && sub.final_.is_none()
+                    && attr.eq_ignore_ascii_case("uid") =>
+            {
+                sub.initial
+                    .as_deref()
+                    .filter(|frag| !frag.is_empty() && !frag.contains(['*', ',']))
+                    .map(|frag| {
+                        ScimFilter::Sw(
+                            AttrPath {
+                                attr: "username".into(),
+                                sub_attr: None,
+                                value_filter: None,
+                            },
+                            ScimValue::Str(frag.to_string()),
+                        )
+                    })
+            }
+            _ => None,
+        };
+
         let mut start = 1i64;
         loop {
-            let page = self
-                .app
-                .directory
-                .list_users(PageReq::new(start, PAGE_SIZE))
-                .await
-                .map_err(internal)?;
+            let page = match &pushdown {
+                Some(scim) => self
+                    .app
+                    .directory
+                    .list_users_filtered(scim, PageReq::new(start, PAGE_SIZE))
+                    .await
+                    .map_err(internal)?,
+                None => self
+                    .app
+                    .directory
+                    .list_users(PageReq::new(start, PAGE_SIZE))
+                    .await
+                    .map_err(internal)?,
+            };
             let n = page.items.len() as i64;
             // Attributs POSIX de la page en une requête (pas de N+1).
             let ids: Vec<Uuid> = page.items.iter().map(|u| u.id).collect();
@@ -762,7 +880,7 @@ impl Session {
                 )
                 .await
                 .map_err(internal)?;
-                if filter::matches(f, &e) {
+                if prepared.matches(&e) {
                     out.push(e);
                     if out.len() > limit {
                         return Ok(());
@@ -780,6 +898,7 @@ impl Session {
     async fn collect_groups(
         &self,
         f: &LdapFilter,
+        prepared: &filter::PreparedFilter,
         limit: usize,
         out: &mut Vec<LdapEntry>,
     ) -> Result<(), SearchError> {
@@ -841,7 +960,7 @@ impl Session {
                 )
                 .await
                 .map_err(internal)?;
-                if filter::matches(f, &e) {
+                if prepared.matches(&e) {
                     out.push(e);
                     if out.len() > limit {
                         return Ok(());
@@ -919,17 +1038,18 @@ impl Session {
     }
 
     /// L'entrée (unique) désignée par une cible de DN, ou `None` si elle
-    /// n'existe pas (utilisateur/groupe inconnu).
+    /// n'existe pas (utilisateur/groupe inconnu). Les entrées statiques
+    /// sont servies par clone depuis celles pré-construites au démarrage.
     async fn entry_for_target(
         &self,
         target: &Target,
     ) -> Result<Option<LdapEntry>, DirectoryError> {
         let base = &self.app.base;
         match target {
-            Target::RootDse => Ok(Some(entry::root_dse(base))),
-            Target::Base => Ok(Some(entry::base_entry(base))),
-            Target::PeopleOu => Ok(Some(entry::ou_entry("people", base))),
-            Target::GroupsOu => Ok(Some(entry::ou_entry("groups", base))),
+            Target::RootDse => Ok(Some(self.app.entries.root_dse.clone())),
+            Target::Base => Ok(Some(self.app.entries.base.clone())),
+            Target::PeopleOu => Ok(Some(self.app.entries.people.clone())),
+            Target::GroupsOu => Ok(Some(self.app.entries.groups.clone())),
             Target::User(user_name) => {
                 let Some(user) = self.app.directory.get_user_by_user_name(user_name).await?
                 else {
@@ -977,6 +1097,71 @@ impl Session {
             msgid,
             op: LdapOp::ExtendedResponse(resp),
             ctrl: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ldap_scim_core::model::{Group, User};
+
+    /// Directory vide : App::new ne l'interroge pas, il pré-construit
+    /// les entrées statiques depuis la seule `base_dn`.
+    struct NoDirectory;
+
+    #[async_trait::async_trait]
+    impl Directory for NoDirectory {
+        async fn list_users(&self, _: PageReq) -> Result<Page<User>, DirectoryError> {
+            Ok(Page { total_results: 0, items: vec![] })
+        }
+        async fn get_user(&self, _: Uuid) -> Result<Option<User>, DirectoryError> {
+            Ok(None)
+        }
+        async fn list_groups(&self, _: PageReq) -> Result<Page<Group>, DirectoryError> {
+            Ok(Page { total_results: 0, items: vec![] })
+        }
+        async fn get_group(&self, _: Uuid) -> Result<Option<Group>, DirectoryError> {
+            Ok(None)
+        }
+    }
+
+    fn app(base_dn: &str) -> App {
+        App::new(
+            Arc::new(NoDirectory),
+            LdapConfig {
+                base_dn: base_dn.into(),
+                ..Default::default()
+            },
+        )
+        .expect("App::new")
+    }
+
+    /// Deux entrées sont-elles identiques (DN + attributs) ?
+    fn same(a: &LdapEntry, b: &LdapEntry) -> bool {
+        a.dn == b.dn
+            && a.attrs.len() == b.attrs.len()
+            && a.attrs.iter().zip(&b.attrs).all(|(x, y)| {
+                x.name == y.name && x.vals == y.vals && x.operational == y.operational
+            })
+    }
+
+    /// Les entrées statiques pré-construites au démarrage sont
+    /// EXACTEMENT celles des constructeurs de `entry` (aucune dérive) :
+    /// root DSE, base, ou=people, ou=groups — servies par clone à
+    /// chaque recherche au lieu d'être reconstruites.
+    #[test]
+    fn entrees_statiques_identiques_aux_constructeurs() {
+        for base_dn in ["dc=example,dc=org", "dc=test", "o=exemple,c=fr"] {
+            let app = app(base_dn);
+            let base = Dn::parse(base_dn).expect("base de test valide");
+            assert!(same(&app.entries.root_dse, &entry::root_dse(&base)), "{base_dn}");
+            assert!(same(&app.entries.base, &entry::base_entry(&base)), "{base_dn}");
+            assert!(same(&app.entries.people, &entry::ou_entry("people", &base)), "{base_dn}");
+            assert!(same(&app.entries.groups, &entry::ou_entry("groups", &base)), "{base_dn}");
+            // DN servis : formes canoniques attendues.
+            assert_eq!(app.entries.people.dn.to_string(), format!("ou=people,{base_dn}"));
+            assert_eq!(app.entries.groups.dn.to_string(), format!("ou=groups,{base_dn}"));
         }
     }
 }

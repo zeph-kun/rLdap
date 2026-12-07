@@ -1016,6 +1016,8 @@ dependencies = [
 name = "ldap_scim_ldap"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
  "chrono",
  "futures",
  "ldap3",

@@ -14,6 +14,9 @@ chrono = { workspace = true }
 # Codec BER et streams de la boucle serveur (ldap3_proto expose LdapCodec,
 # mais pas les utilitaires de framing : dépendances locales à la vue LDAP).
 tokio-util = { version = "0.7", features = ["codec"] }
+# M7 : encodage BER du lot de réponses en UNE écriture TCP (le type
+# `BytesMut` de l'encodeur de ldap3_proto).
+bytes = "1"
 futures = "0.3"
 # M6/D5 : LDAPS natif — TLS dès la connexion (rustls, sans client auth).
 # Provider crypto « ring » fixé explicitement : le graphe workspace
@@ -26,5 +29,8 @@ tokio-rustls = "0.26"
 ldap3 = { workspace = true }
 sqlx = { workspace = true }
 serde_json = { workspace = true }
+# Mocks Directory (tests de pushdown) : la vue pousse des filtres vers le
+# Core via #[async_trait], les tests comptent les appels.
+async-trait = { workspace = true }
 # M6 : certificat auto-signé pour les tests LDAPS (dev uniquement).
 rcgen = "0.13"

@@ -12,6 +12,7 @@ use ldap_scim_core::model::{Group, PosixAccount, User};
 
 /// Attribut d'une entrée, avec son statut opérationnel (RFC 4511 §4.5.1 :
 /// `*` = attributs utilisateur, `+` = opérationnels).
+#[derive(Clone)]
 pub struct LdapAttr {
     pub name: &'static str,
     pub vals: Vec<Vec<u8>>,
@@ -21,6 +22,11 @@ pub struct LdapAttr {
 /// Entrée LDAP complète, prête à être filtrée puis projetée. Le DN est
 /// typé ([`Dn`]) ; la sérialisation en chaîne RFC 4514 se fait au moment
 /// de l'émettre sur le fil.
+///
+/// `Clone` (M7) : les entrées immuables de l'annuaire (root DSE, base,
+/// OU) sont pré-construites au démarrage du serveur et servies par
+/// clone — le matching filtre sur la référence et seul un match clone.
+#[derive(Clone)]
 pub struct LdapEntry {
     pub dn: Dn,
     pub attrs: Vec<LdapAttr>,
@@ -47,22 +53,24 @@ impl LdapEntry {
     /// - `1.1` : aucun attribut (RFC 4511 §4.5.1.8) ;
     /// - noms explicites : exactement ceux-là (opérationnels compris) ;
     /// - `typesOnly` : noms sans valeurs (RFC 4511 §4.5.1.3).
+    ///
+    /// M7 : plus AUCUNE allocation de minuscule par attribut (l'ancien
+    /// `to_ascii_lowercase()` par attribut par entrée) — la comparaison
+    /// `eq_ignore_ascii_case` est équivalente et sans allocation. Le
+    /// `trim` historique est conservé.
     pub fn select(&self, requested: &[String], types_only: bool) -> Vec<LdapPartialAttribute> {
-        let req: Vec<String> = requested
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect();
-        if req.iter().any(|r| r == "1.1") {
+        let is_1_1 = requested.iter().any(|r| r.trim() == "1.1");
+        if is_1_1 {
             return vec![];
         }
-        let star = req.is_empty() || req.iter().any(|r| r == "*");
-        let plus = req.iter().any(|r| r == "+");
+        let star = requested.is_empty() || requested.iter().any(|r| r.trim() == "*");
+        let plus = requested.iter().any(|r| r.trim() == "+");
         self.attrs
             .iter()
             .filter(|a| {
                 (star && !a.operational)
                     || (plus && a.operational)
-                    || req.iter().any(|r| *r == a.name.to_ascii_lowercase())
+                    || requested.iter().any(|r| r.trim().eq_ignore_ascii_case(a.name))
             })
             .map(|a| LdapPartialAttribute {
                 atype: a.name.to_string(),
@@ -289,4 +297,58 @@ pub async fn group_entry_with_gid(
         dn: Dn::group(&group.display_name, base),
         attrs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> LdapEntry {
+        LdapEntry {
+            dn: Dn::parse("uid=alice,ou=people,dc=example,dc=org").unwrap(),
+            attrs: vec![
+                user_attr("objectClass", ["inetOrgPerson", "posixAccount"]),
+                user_attr("uid", ["alice"]),
+                op_attr("entryUUID", ["00000000-0000-0000-0000-000000000000"]),
+            ],
+        }
+    }
+
+    fn names(attrs: &[LdapPartialAttribute]) -> Vec<String> {
+        attrs.iter().map(|a| a.atype.clone()).collect()
+    }
+
+    /// Sélection d'attributs : sémantique épinglée (la réécriture sans
+    /// allocation de M7 doit la préserver au détail près : trim des
+    /// noms demandés, casse ignorée, `*`/`+`/`1.1`, typesOnly).
+    #[test]
+    fn select_epingle_la_semantique() {
+        let e = entry();
+        let req = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Vide : tous les attributs utilisateur (pas les opérationnels).
+        assert_eq!(names(&e.select(&[], false)), ["objectClass", "uid"]);
+        // `*` : idem, `+` ajoute les opérationnels.
+        assert_eq!(names(&e.select(&req(&["*"]), false)), ["objectClass", "uid"]);
+        assert_eq!(names(&e.select(&req(&["+", "*"]), false)), ["objectClass", "uid", "entryUUID"]);
+        // `1.1` : rien, même combiné.
+        assert!(e.select(&req(&["1.1"]), false).is_empty());
+        assert!(e.select(&req(&["1.1", "*"]), false).is_empty());
+        // Noms explicites SANS LA CASSE + espaces trimés.
+        assert_eq!(names(&e.select(&req(&["UID"]), false)), ["uid"]);
+        assert_eq!(names(&e.select(&req(&["  uid  "]), false)), ["uid"]);
+        assert_eq!(names(&e.select(&req(&["entryuuid"]), false)), ["entryUUID"]);
+        assert_eq!(
+            names(&e.select(&req(&["uid", "CN"]), false)),
+            ["uid"],
+            "cn absent : exactement les demandés présents"
+        );
+        // typesOnly : noms sans valeurs.
+        let types_only = e.select(&req(&["uid"]), true);
+        assert_eq!(names(&types_only), ["uid"]);
+        assert!(types_only[0].vals.is_empty());
+        // Valeurs recopiées à l'identique.
+        let sel = e.select(&req(&["uid"]), false);
+        assert_eq!(sel[0].vals, vec![b"alice".to_vec()]);
+    }
 }

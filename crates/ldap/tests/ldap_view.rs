@@ -494,6 +494,94 @@ async fn filtre_sous_chaine() {
     cleanup(&dir, &[u.id], &[]).await;
 }
 
+// ------------------------------------------- pushdown sous-chaîne (M7)
+
+/// `(uid=<prefix>*)` pousse vers le Core (`userName sw`, SQL indexé) :
+/// sémantique IDENTIQUE au parcours complet — le résultat est re-filtré
+/// par la vue. `abcX` est trouvé, `xabc` ne l'est pas : le pushdown
+/// respecte le préfixe (pas une sous-chaîne quelconque).
+#[tokio::test]
+async fn sous_chaine_uid_pushdown_prefixe_exact() {
+    let dir = Arc::new(PgDirectory::new(pool().await));
+    let tag = unique("pfx");
+    let a = create_user(&dir, &format!("{tag}X"), None).await;
+    let b = create_user(&dir, &format!("x{tag}"), None).await;
+    let addr = start_server(dir.clone()).await;
+    let mut ldap = bound(addr).await;
+
+    // Préfixe : trouvé (chemin SQL indexé users_user_name_ci).
+    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(uid={tag}*)"), &["uid"]).await;
+    assert_eq!(res.rc, 0);
+    assert_eq!(entries.len(), 1, "(uid=abc*) trouve abcX, pas xabc");
+    assert_eq!(entries[0].dn, user_dn(&format!("{tag}X")));
+
+    // Sans la casse (caseIgnore) : même résultat via le même chemin.
+    let up = tag.to_uppercase();
+    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(uid={up}*)"), &["uid"]).await;
+    assert_eq!(res.rc, 0);
+    assert_eq!(entries.len(), 1, "(uid=ABC*) trouve abcX : caseIgnore");
+    assert_eq!(entries[0].dn, user_dn(&format!("{tag}X")));
+
+    // Préfixe qui ne matche rien : succès, zéro entrée.
+    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(uid={tag}zzz*)"), &["uid"]).await;
+    assert_eq!(res.rc, 0);
+    assert!(entries.is_empty());
+
+    cleanup(&dir, &[a.id, b.id], &[]).await;
+}
+
+/// `(uid=*)` (présence, PAS de fragment initial) ne pousse rien et
+/// renvoie tous les utilisateurs par parcours complet.
+#[tokio::test]
+async fn sous_chaine_uid_etoile_sans_fragment_pas_de_pushdown() {
+    let dir = Arc::new(PgDirectory::new(pool().await));
+    let tag = unique("all");
+    let a = create_user(&dir, &format!("{tag}A"), None).await;
+    let b = create_user(&dir, &format!("{tag}B"), None).await;
+    let addr = start_server(dir.clone()).await;
+    let mut ldap = bound(addr).await;
+
+    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, "(uid=*)", &["uid"]).await;
+    assert_eq!(res.rc, 0);
+    let dns: HashSet<&str> = entries.iter().map(|e| e.dn.as_str()).collect();
+    assert!(dns.contains(&user_dn(&format!("{tag}A")).as_str()));
+    assert!(dns.contains(&user_dn(&format!("{tag}B")).as_str()));
+
+    cleanup(&dir, &[a.id, b.id], &[]).await;
+}
+
+/// `(cn=abc*)` ne pousse PAS : `cn` n'est pas indexé côté SCIM
+/// (displayName n'a ni index préfixe ni contrainte d'unicité). La vue
+/// fait un parcours complet — sémantique caseIgnore inchangée.
+#[tokio::test]
+async fn sous_chaine_cn_pas_de_pushdown() {
+    let dir = Arc::new(PgDirectory::new(pool().await));
+    let tag = unique("cn");
+    let a = dir
+        .create_user(UserInput {
+            user_name: unique("carol"),
+            display_name: Some(format!("{tag} Personne")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let addr = start_server(dir.clone()).await;
+    let mut ldap = bound(addr).await;
+
+    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(cn={tag}*)"), &["cn"]).await;
+    assert_eq!(res.rc, 0);
+    assert_eq!(entries.len(), 1, "cn=<prefix>* par parcours complet");
+    assert_eq!(entries[0].dn, user_dn(&a.user_name));
+
+    // Sans la casse : caseIgnore conservé.
+    let up = tag.to_uppercase();
+    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(cn={up}*)"), &["cn"]).await;
+    assert_eq!(res.rc, 0);
+    assert_eq!(entries.len(), 1, "cn sans la casse via le parcours complet");
+
+    cleanup(&dir, &[a.id], &[]).await;
+}
+
 #[tokio::test]
 async fn filtres_and_or_not() {
     let dir = Arc::new(PgDirectory::new(pool().await));
