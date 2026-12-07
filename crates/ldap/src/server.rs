@@ -1,8 +1,16 @@
 //! Boucle serveur TCP (ldap3_proto) : bind simple, recherche, compare ;
 //! tout le reste est refusé. Une session = une connexion TCP avec son état
 //! d'authentification (D2 : rien sans bind réussi).
+//!
+//! M6 : `serve()` reste PLAIN (signature inchangée) ; `serve_tls` lance
+//! le même serveur en LDAPS (TLS dès la connexion, décision D5) à partir
+//! du couple cert+clé PEM de `LdapConfig::tls`. Le hook métriques
+//! optionnel (`LdapConfig::metrics`) compte connexions et binds ; les
+//! tentatives de bind readonly sont en outre journalisées par le Core
+//! (`audit_service_bind`) — le readonly n'est pas un utilisateur de
+//! l'annuaire et ne passe pas par `verify_bind`.
 
-use crate::config::LdapConfig;
+use crate::config::{LdapConfig, TlsConfig};
 use crate::dn::{self, Target};
 use crate::entry::{self, LdapEntry};
 use crate::filter;
@@ -19,7 +27,9 @@ use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
 use ldap_scim_core::model::Group;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 /// OID de l'opération étendue Who Am I? (RFC 4532).
@@ -37,6 +47,8 @@ pub struct App {
 /// Lance le serveur : bind sur `config.bind`, boucle d'acceptation en
 /// tâche fondue, renvoie l'adresse réellement liée (port éphémère inclus).
 /// Le binaire principal appelle cette fonction une fois par démarrage.
+/// Le serveur reste PLAIN même si `config.tls` est défini : le LDAPS se
+/// lance séparément par [`serve_tls`].
 pub async fn serve(
     directory: Arc<dyn Directory>,
     config: LdapConfig,
@@ -49,15 +61,133 @@ pub async fn serve(
     Ok(addr)
 }
 
+/// Lance le serveur en LDAPS (M6, décision D5 : TLS natif dès la
+/// connexion, pas de StartTLS — hors périmètre SPEC.md). Charge le couple
+/// certificat + clé PEM de `config.tls` (rustls) et refuse de démarrer
+/// sans : un serveur « TLS sans certificat » est une erreur de
+/// configuration, pas un repli silencieux en PLAIN.
+///
+/// Le port LDAPS standard est 636, mais le lier nécessite des privilèges
+/// (root ou la capability `CAP_NET_BIND_SERVICE`) : en dev, on écoute par
+/// exemple sur 1636 (non privilégié).
+pub async fn serve_tls(
+    directory: Arc<dyn Directory>,
+    config: LdapConfig,
+) -> std::io::Result<std::net::SocketAddr> {
+    let Some(tls) = config.tls.as_ref() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "serve_tls exige LdapConfig::tls (cert_path + key_path, PEM) : \
+             sans certificat, le serveur PLAIN se lance par serve()",
+        ));
+    };
+    let acceptor = tls_acceptor(tls)?;
+    let listener = TcpListener::bind(config.bind).await?;
+    let addr = listener.local_addr()?;
+    tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute (LDAPS)");
+    let app = Arc::new(App { directory, config });
+    tokio::spawn(accept_loop_tls(listener, app, acceptor));
+    Ok(addr)
+}
+
+/// Acceptor rustls depuis un couple cert+clé PEM : TLS serveur, sans
+/// authentification mutuelle (les clients LDAP s'authentifient par bind).
+fn tls_acceptor(tls: &TlsConfig) -> std::io::Result<TlsAcceptor> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(&tls.cert_path)
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("certificat PEM illisible ({}): {e}", tls.cert_path),
+            )
+        })?
+        .collect::<Result<_, _>>()
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("certificat PEM illisible ({}): {e}", tls.cert_path),
+            )
+        })?;
+    if certs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("aucun certificat dans {}", tls.cert_path),
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(&tls.key_path).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("clé privée PEM illisible ({}): {e}", tls.key_path),
+        )
+    })?;
+    // Provider crypto fixé explicitement (ring) : le graphe embarque aussi
+    // aws-lc-rs et rustls refuse de choisir seul quand plusieurs sont
+    // disponibles.
+    #[allow(deprecated)] // ring sans post-quantum : suffisant pour un LDAPS
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("versions TLS non négociables: {e}"),
+        )
+    })?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("certificat/clé incompatibles: {e}"),
+        )
+    })?;
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+/// Compte une connexion acceptée si le hook métriques est branché (M6).
+fn record_connection(app: &App) {
+    if let Some(m) = &app.config.metrics {
+        m.record_connection();
+    }
+}
+
 async fn accept_loop(listener: TcpListener, app: Arc<App>) {
     loop {
         match listener.accept().await {
             Ok((socket, _peer)) => {
+                record_connection(&app);
                 let app = Arc::clone(&app);
                 tokio::spawn(handle_client(socket, app));
             }
             Err(err) => {
                 tracing::warn!(error = %err, "accept() LDAP");
+            }
+        }
+    }
+}
+
+async fn accept_loop_tls(listener: TcpListener, app: Arc<App>, acceptor: TlsAcceptor) {
+    loop {
+        match listener.accept().await {
+            Ok((socket, _peer)) => {
+                record_connection(&app);
+                let app = Arc::clone(&app);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    match acceptor.accept(socket).await {
+                        Ok(tls_stream) => handle_client(tls_stream, app).await,
+                        // Handshake avorté : le client (PLAIN ?) n'a pas
+                        // parlé TLS ; la session est abandonnée.
+                        Err(err) => {
+                            tracing::warn!(error = %err, "handshake TLS LDAP");
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "accept() LDAPS");
             }
         }
     }
@@ -78,7 +208,14 @@ fn internal(_: DirectoryError) -> SearchError {
     (LdapResultCode::Other, "erreur interne")
 }
 
-async fn handle_client(socket: TcpStream, app: Arc<App>) {
+/// Une session cliente, PLAIN (TcpStream) ou LDAPS (TlsStream) : seule
+/// l'IO change, le protocole LDAP est le même. `bound_dn` : `None` tant
+/// qu'aucun bind n'a réussi (toute recherche/compare avant bind =>
+/// `unwillingToPerform`).
+async fn handle_client<T>(socket: T, app: Arc<App>)
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
     let (reader, writer) = tokio::io::split(socket);
     // LdapCodec : BER décodé/encodé par ldap3_proto, taille de message
     // plafonnée nativement à 32 Kio (DEFAULT_MAX_BER_SIZE) ; au-delà, le
@@ -198,12 +335,41 @@ impl Session {
 
     // ------------------------------------------------------------- BIND
 
+    /// Point d'entrée du bind (M6) : la réponse vient de `do_bind_inner`,
+    /// puis les effets de bord additifs sont appliqués — compteur de
+    /// métriques pour tout bind simple (réussi OU échoué), entrée d'audit
+    /// Core pour le compte de service readonly (qui n'est pas un
+    /// utilisateur de l'annuaire et ne passe pas par `verify_bind`).
+    async fn do_bind(&mut self, msgid: i32, req: LdapBindRequest) -> LdapMsg {
+        let is_simple = matches!(req.cred, LdapBindCred::Simple(_));
+        let dn = req.dn.clone();
+        let is_readonly = dn::dn_equal(&dn, &self.app.config.readonly_dn);
+        let resp = self.do_bind_inner(msgid, req).await;
+        let success = matches!(
+            &resp.op,
+            LdapOp::BindResponse(r) if r.res.code == LdapResultCode::Success
+        );
+        if is_simple {
+            if let Some(m) = &self.app.config.metrics {
+                m.record_bind(success);
+            }
+        }
+        if is_readonly {
+            // M6 : tentative de bind readonly journalisée avec
+            // resource_id NULL (choix documenté), succès comme échec.
+            if let Err(err) = self.app.directory.audit_service_bind(&dn, success).await {
+                tracing::error!(error = %err, "audit du bind readonly impossible");
+            }
+        }
+        resp
+    }
+
     /// Simple bind (RFC 4511 §4.2, RFC 4513) : utilisateur `uid=...,ou=people`
     /// via le Core (argon2), ou compte de service readonly (mot de passe
     /// comparé en temps constant). Toute issue défavorable renvoie le même
     /// `invalidCredentials`, sans distinguer « utilisateur inconnu » et
     /// « mot de passe erroné » : rien n'est divulgué.
-    async fn do_bind(&mut self, msgid: i32, req: LdapBindRequest) -> LdapMsg {
+    async fn do_bind_inner(&mut self, msgid: i32, req: LdapBindRequest) -> LdapMsg {
         // RFC 4511 §4.2.1 : un bind réinitialise l'état d'authentification.
         self.bound_dn = None;
         let (dn, pw) = match req.cred {

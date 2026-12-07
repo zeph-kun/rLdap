@@ -1,0 +1,312 @@
+# ldap_scim : annuaire d'identités SCIM 2.0 + LDAP
+
+Un annuaire central d'utilisateurs et de groupes — la source de vérité
+d'une organisation — écrit en Rust et exposé par deux protocoles :
+
+- **SCIM 2.0** (REST/JSON, RFC 7643/7644) : les IdP et outils RH
+  (Okta, Entra ID, Workday) y provisionnent les comptes ;
+- **LDAP v3** (RFC 4510-4515) : les applications legacy y authentifient
+  les utilisateurs (bind) et y font leurs recherches.
+
+Le défi d'architecture : **une seule donnée, deux vues**. Un seul
+binaire, un seul stockage, deux adaptateurs de protocole. L'annuaire se
+modifie par SCIM et se consomme par LDAP ; chaque écriture et chaque
+tentative de bind laisse une trace d'audit persistante.
+
+## Architecture
+
+```
+IdP / outil RH ──► Vue SCIM (HTTP 8888) ──┐
+                                          ├──► Core ──► PostgreSQL
+                                          │      │
+Apps legacy ─────► Vue LDAP (TCP 1389) ───┘      └──► audit_log (M6)
+                  Vue LDAPS (1636, optionnel)
+
+Prometheus ──────► GET /metrics (M6)
+```
+
+- **Core** (`crates/core`) : modèle, règles métier, mapping, stockage
+  PostgreSQL, audit. Lui seul accède à la base ; lui seul écrit dans
+  `audit_log`.
+- **Vues** (`crates/scim`, `crates/ldap`) : adaptateurs de protocole qui
+  traduisent leurs requêtes vers le Core. Aucune connaissance de SQL, du
+  hachage, ou de PostgreSQL.
+- **Binaire** (`crates/server`) : sert les deux vues + `/metrics`, se
+  configure par fichier TOML et/ou variables d'environnement.
+
+| Besoin | Choix |
+|---|---|
+| Runtime, HTTP | `tokio`, `axum` |
+| Stockage | PostgreSQL avec `sqlx` (Docker Compose en dev et en test) |
+| Protocole LDAP serveur | `ldap3_proto` |
+| Client LDAP (tests) | `ldap3` |
+| Mots de passe | `argon2` (argon2id), jamais stockés en clair |
+| TLS serveur (LDAPS) | `rustls` + `tokio-rustls` (décision D5 : LDAPS natif) |
+| Filtrage SCIM | grammaire `pest` → AST typé → SQL à paramètres liés |
+| Logs | `tracing` |
+| Métriques | exposition Prometheus texte (M6) |
+
+## Installation
+
+Prérequis : Rust ≥ 1.85 (`rustup`), Docker (pour PostgreSQL), et les
+outils OpenLDAP (`ldap-utils`) pour tester la vue LDAP.
+
+```bash
+git clone <le-dépôt> && cd ldap_scim
+cp .env.example .env        # puis éditer les secrets (token, mots de passe)
+docker compose up -d        # PostgreSQL 17 sur localhost:55432
+set -a && source .env && set +a   # le binaire lit l'environnement, pas .env
+cargo run
+```
+
+Le binaire applique les migrations au démarrage, écoute SCIM sur
+`$SCIM_BIND` (défaut `0.0.0.0:8888`), LDAP sur `$LDAP_BIND` (défaut
+`0.0.0.0:1389`), et LDAPS sur `$LDAP_TLS_BIND` (défaut `0.0.0.0:1636`)
+si et seulement si un couple certificat + clé est fourni. Sans
+`SCIM_BEARER_TOKEN` ni `LDAP_READONLY_PASSWORD`, il refuse de démarrer
+avec un message explicite.
+
+Le jeu de données de démonstration (`migrations/0002`) crée `alice`,
+`bob` et `carol` (inactif), les groupes `engineering` et `sales` — sans
+mot de passe : il se pose par SCIM (voir ci-dessous).
+
+## Configuration
+
+Deux sources, dans cet ordre : fichier TOML optionnel, puis variables
+d'environnement qui **écrasent** le fichier. Une variable définie mais
+vide est ignorée (la valeur du fichier reste).
+
+```bash
+export LDAP_SCIM_CONFIG=/etc/ldap_scim/config.toml   # optionnel
+```
+
+```toml
+# /etc/ldap_scim/config.toml — les champs absents gardent leurs défauts.
+database_url = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim"
+scim_bind = "0.0.0.0:8888"
+ldap_bind = "0.0.0.0:1389"
+ldap_tls_bind = "0.0.0.0:1636"
+ldap_base_dn = "dc=example,dc=org"
+ldap_readonly_dn = "cn=readonly,dc=example,dc=org"
+ldap_readonly_password = "…"     # secret : fichier hors du dépôt
+scim_bearer_token = "…"          # secret : fichier hors du dépôt
+# ldap_tls_cert = "/etc/ssl/ldap_scim/cert.pem"  # les deux => LDAPS actif
+# ldap_tls_key  = "/etc/ssl/ldap_scim/key.pem"
+# log_level = "ldap_scim=debug,tower_http=info"
+```
+
+| Variable | Rôle | Défaut / exigence |
+|---|---|---|
+| `DATABASE_URL` | DSN PostgreSQL | **exigée** |
+| `SCIM_BEARER_TOKEN` | token Bearer de toute la vue SCIM | **exigé** |
+| `LDAP_READONLY_PASSWORD` | mot de passe du compte de service LDAP (D2) | **exigé** |
+| `LDAP_SCIM_CONFIG` | chemin du fichier TOML optionnel | aucun |
+| `SCIM_BIND` | écoute HTTP (SCIM + `/metrics`) | `0.0.0.0:8888` |
+| `LDAP_BIND` | écoute LDAP PLAIN | `0.0.0.0:1389` |
+| `LDAP_TLS_BIND` | écoute LDAPS | `0.0.0.0:1636` |
+| `LDAP_TLS_CERT` / `LDAP_TLS_KEY` | couple PEM : les deux ensemble activent le LDAPS | désactivé |
+| `LDAP_BASE_DN` | racine de l'annuaire | `dc=example,dc=org` |
+| `LDAP_READONLY_DN` | DN du compte de service | `cn=readonly,dc=example,dc=org` |
+| `RUST_LOG` | filtre de logs `tracing` | `info` |
+
+## Exemples SCIM (vue HTTP)
+
+```bash
+TOKEN="$SCIM_BEARER_TOKEN"
+BASE="http://localhost:8888/scim/v2"
+
+# Lister (authentification Bearer exigée partout, M3).
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/Users" | jq .
+
+# Filtrer (grammaire RFC 7644 §3.4.2.2 : eq, co, sw, and, or).
+curl -s -H "Authorization: Bearer $TOKEN" \
+     "$BASE/Users?filter=userName%20eq%20%22alice%22" | jq '.totalResults'
+
+# Créer un utilisateur avec un mot de passe (haché en argon2id par le
+# Core ; jamais relu, jamais loggé, absent des deux vues).
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/scim+json" \
+     -d '{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],
+          "userName":"dave",
+          "name":{"formatted":"Dave Martin","familyName":"Martin"},
+          "emails":[{"value":"dave@example.org","type":"work"}],
+          "password":"mot-de-passe-de-dave",
+          "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User":
+            {"employeeNumber":"E0042","department":"Engineering"}}' \
+     "$BASE/Users" | jq '.id, .meta.location'
+
+# Remplacer (PUT : un attribut modifiable omis est effacé, sauf password
+# et active qui sont conservés).
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/scim+json" \
+     -d '{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],
+          "userName":"dave",
+          "displayName":"Dave M."}' \
+     "$BASE/Users/<id>" | jq '.displayName'
+
+# Patch (atomique : toutes les opérations réussissent, ou aucune ne
+# s'applique ; opérations insensibles à la casse).
+curl -s -X PATCH -H "Authorization: Bearer $TOKEN" \
+     -H "Content-Type: application/scim+json" \
+     -d '{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+          "Operations":[
+            {"op":"Replace","path":"active","value":false},
+            {"op":"add","path":"emails",
+             "value":[{"value":"dave.perso@example.org","type":"home"}]}]}' \
+     "$BASE/Users/<id>" | jq '.active, .emails'
+
+# Supprimer.
+curl -s -X DELETE -H "Authorization: Bearer $TOKEN" \
+     -w "%{http_code}\n" "$BASE/Users/<id>"   # 204
+```
+
+Le filtrage supporte les sous-attributs (`emails.type`), les filtres de
+valeur (`emails[type eq "work"].value`) et répond 400 `invalidFilter`
+sur tout opérateur hors périmètre. Les erreurs suivent le format
+`urn:ietf:params:scim:api:messages:2.0:Error`.
+
+## Exemples LDAP (vue TCP)
+
+```bash
+RO="cn=readonly,dc=example,dc=org"
+PW="$LDAP_READONLY_PASSWORD"
+
+# Qui suis-je ? — bind du compte de service (D2 : pas d'anonyme).
+ldapwhoami -H ldap://localhost:1389 -x -D "$RO" -w "$PW"
+# => dn:cn=readonly,dc=example,dc=org
+
+# Bind d'un utilisateur posé par SCIM (ci-dessus).
+ldapwhoami -H ldap://localhost:1389 -x \
+     -D "uid=dave,ou=people,dc=example,dc=org" -w "mot-de-passe-de-dave"
+# => dn:uid=dave,ou=people,dc=example,dc=org
+
+# Recherche : scopes base / one / sub, filtres =, présence, sous-chaîne,
+# &, |, !. Sélection d'attributs : "*", "+", liste.
+ldapsearch -H ldap://localhost:1389 -x -D "$RO" -w "$PW" \
+     -b "ou=people,dc=example,dc=org" -s sub "(uid=a*)" mail cn
+
+ldapsearch -H ldap://localhost:1389 -x -D "$RO" -w "$PW" \
+     -b "dc=example,dc=org" "(memberOf=cn=engineering,ou=groups,dc=example,dc=org)" \
+     entryUUID uidNumber gidNumber homeDirectory
+
+# Racine (RootDSE, scope base, base vide).
+ldapsearch -H ldap://localhost:1389 -x -D "$RO" -w "$PW" \
+     -b "" -s base "(objectclass=*)" supportedLDAPVersion namingContexts
+```
+
+L'annuaire est en **lecture seule** côté LDAP : toute écriture (add,
+modify, delete, modrdn) reçoit `unwillingToPerform`. Les recherches
+exigent un bind préalable. Un compte `active: false` échoue au bind
+(`invalidCredentials`) et expose `pwdAccountLockedTime: 000001010000Z`.
+
+## LDAPS (décision D5 : TLS natif)
+
+LDAPS = TLS dès la connexion sur un port dédié (pas de StartTLS, hors
+périmètre). Le serveur écoute en LDAPS dès que `LDAP_TLS_CERT` et
+`LDAP_TLS_KEY` sont fournis :
+
+```bash
+# Certificat auto-signé de dev (en production : certificat signé par
+# une AC reconnue par les clients LDAP).
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+     -keyout key.pem -out cert.pem -subj "/CN=localhost"
+
+export LDAP_TLS_CERT=$PWD/cert.pem LDAP_TLS_KEY=$PWD/key.pem
+cargo run
+# => "LDAPS view listening on 0.0.0.0:1636"
+
+ldapwhoami -H ldaps://localhost:1636 -x -D "$RO" -w "$PW"
+```
+
+Le port standard 636 nécessite des privilèges (root ou la capability
+`CAP_NET_BIND_SERVICE`) : le défaut de dev reste un port non privilégié
+(1636). Le serveur PLAIN (`LDAP_BIND`, 1389) continue de fonctionner en
+parallèle. HTTPS côté SCIM est assuré par un proxy inverse (décision
+D5), le binaire ne fait pas de TLS HTTP.
+
+## Audit et métriques
+
+Chaque écriture SCIM (create/replace/patch/delete, utilisateur ou
+groupe) écrit une entrée `audit_log` **dans la même transaction** que
+l'écriture : un échec ne laisse aucune trace orpheline. Chaque tentative
+de bind LDAP (réussie ou échouée, utilisateur ou compte readonly) est
+également journalisée. `audit_log` ne contient **aucun secret** : ni mot
+de passe, ni hash — seulement qui (`actor`), quoi (`action`,
+`resource_type`, `resource_id`), quand (`occurred_at`) et depuis quelle
+source (`scim` / `ldap`).
+
+```sql
+SELECT occurred_at, source, actor, action, resource_type, resource_id
+FROM audit_log ORDER BY id DESC LIMIT 10;
+```
+
+`GET /metrics` expose l'exposition texte Prometheus (0.0.4) :
+
+```
+http_requests_total{view="scim",method="GET",status_code="200"} 42
+ldap_binds_total{result="success"} 7
+ldap_binds_total{result="failure"} 2
+ldap_connections_total 9
+process_uptime_seconds 123
+```
+
+`/metrics` n'est **pas** protégé par le Bearer : c'est un endpoint
+d'infrastructure, hors `/scim/v2`, destiné au scraper du réseau de
+supervision — il ne doit être joignable que du réseau interne.
+
+## Mapping SCIM ↔ LDAP
+
+Base : `dc=example,dc=org` (RDN échappés, RFC 4514). Utilisateur :
+`uid=<userName>,ou=people,` — classes `inetOrgPerson`, `posixAccount`.
+Groupe : `cn=<displayName>,ou=groups,` — classes `groupOfNames`,
+`posixGroup` (rfc2307bis).
+
+| SCIM | LDAP |
+|---|---|
+| `id` | `entryUUID` (identité stable, le DN suit les renommages, D4) |
+| `userName` | `uid` (RDN) |
+| `name.formatted` / `displayName` / `userName` | `cn` |
+| `name.familyName` | `sn` |
+| `name.givenName` | `givenName` |
+| `displayName` | `displayName` |
+| `emails[].value` | `mail` |
+| `EnterpriseUser.employeeNumber` | `employeeNumber` |
+| `EnterpriseUser.department` | `departmentNumber` |
+| `EnterpriseUser.manager.value` | `manager` (DN) |
+| `groups` (lecture seule) | `memberOf` |
+| `active: false` | `pwdAccountLockedTime: 000001010000Z` + bind refusé |
+| `Group.displayName` | `cn` (RDN) |
+| `Group.members[].value` | `member` (DN) |
+| (aucun) | `uidNumber`, `gidNumber`, `homeDirectory` : attribués par le Core, persistés, stables |
+
+## Tests
+
+```bash
+docker compose up -d     # PostgreSQL requis
+cargo test --workspace
+```
+
+Les bases de test dédiées (`ldap_scim_crud`, `ldap_scim_audit`,
+`ldap_scim_ldap`, `ldap_scim_ldaps`, `ldap_scim_m3`, ...) sont créées
+automatiquement par le harnais au premier test ; la base de dev seedée
+n'est jamais écrite par les tests. Les tests LDAPS génèrent un
+certificat auto-signé (`rcgen`, dev-dependency). Les tests du binaire
+(configuration, métriques) vivent dans `crates/server/src` ; les tests
+d'intégration SCIM dans `crates/server/tests`.
+
+## Structure des crates
+
+```
+crates/core    Modèle, règles métier, filtrage, stockage PostgreSQL, audit
+crates/scim    Vue SCIM 2.0 : HTTP/JSON, Bearer, PATCH, filtres (axum)
+crates/ldap    Vue LDAP v3 : bind, recherche, compare (ldap3_proto) + LDAPS
+crates/server  Binaire unique : configuration TOML/env, métriques, wiring
+migrations/    Schéma SQL appliqué par sqlx au démarrage
+```
+
+## Limites (hors périmètre SPEC)
+
+`/Bulk`, `/Me`, tri, ETag, écritures LDAP, SASL, StartTLS, groupes
+imbriqués, multi-tenant. Métriques de process fines (mémoire, CPU) non
+exposées — seul l'uptime l'est. Le LDAPS requiert un certificat fourni
+par l'opérateur (aucune génération automatique en production).

@@ -1,68 +1,105 @@
-//! Binaire unique : sert les deux vues (SCIM HTTP, LDAP TCP) autour du Core.
+//! Binaire unique : sert les deux vues (SCIM HTTP, LDAP TCP) autour du
+//! Core — plus, depuis M6, le LDAPS natif (D5) et `/metrics`.
 //!
-//! Architecture SPEC.md : les vues traduisent leurs protocoles vers le Core ;
-//! seul le Core accède à PostgreSQL. Secrets fournis par l'environnement.
+//! Architecture SPEC.md : les vues traduisent leurs protocoles vers le
+//! Core ; seul le Core accède à PostgreSQL. Secrets fournis par
+//! l'environnement (ou le fichier TOML `LDAP_SCIM_CONFIG`), jamais du
+//! dépôt.
 
 use ldap_scim_core::directory::PgDirectory;
-use ldap_scim_ldap::{serve as serve_ldap, LdapConfig};
+use ldap_scim_ldap::{LdapConfig, LdapMetrics, TlsConfig, serve as serve_ldap, serve_tls};
+use ldap_scim_server::config::Config;
+use ldap_scim_server::metrics::{Metrics, http_app};
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    // M6 : configuration fichier TOML (LDAP_SCIM_CONFIG) écrasée par
+    // l'environnement ; secrets absents => erreur claire, pas de
+    // démarrage « à l'aveugle ».
+    let config = Config::load()?;
 
-    let database_url = std::env::var("DATABASE_URL")?;
-    let scim_bind = std::env::var("SCIM_BIND").unwrap_or_else(|_| "0.0.0.0:8888".into());
-    // Invariant sécurité SPEC.md : le token SCIM vient de l'environnement,
-    // jamais du dépôt. Absent → refus de démarrer (M3 : Bearer exigé).
-    let scim_bearer_token = std::env::var("SCIM_BEARER_TOKEN").map_err(|_| {
-        "SCIM_BEARER_TOKEN n'est pas défini : impossible de démarrer la vue \
-         SCIM sans token Bearer (définissez-le dans l'environnement, hors du dépôt)."
-    })?;
+    tracing_subscriber::fmt()
+        .with_env_filter(match &config.log_level {
+            // RUST_LOG, s'il est défini, a déjà été repris dans
+            // log_level par Config::load (l'env écrase le fichier).
+            Some(level) => EnvFilter::new(level),
+            None => EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info")),
+        })
+        .init();
 
     let pool = PgPoolOptions::new()
         .max_connections(10)
-        .connect(&database_url)
+        .connect(&config.database_url)
         .await?;
     sqlx::migrate!("../../migrations").run(&pool).await?;
     tracing::info!("migrations applied");
 
-    // Vue SCIM (HTTP). Deux instances du Core partagent le même pool : les
-    // vues ne partagent que le Core, jamais d'état propre.
-    let scim_app = ldap_scim_scim::router(
+    // Hook métriques (M6) partagé : la vue LDAP incrémente, /metrics lit.
+    let ldap_metrics = Arc::new(LdapMetrics::new());
+    let metrics = Arc::new(Metrics::new(Arc::clone(&ldap_metrics)));
+
+    // Vue SCIM (HTTP) + /metrics (non protégé par le Bearer :
+    // endpoint d'infrastructure, voir metrics.rs).
+    let scim_app = http_app(
         PgDirectory::new(pool.clone()),
-        &scim_bearer_token,
+        &config.scim_bearer_token,
+        Arc::clone(&metrics),
     );
-    let scim_listener = tokio::net::TcpListener::bind(&scim_bind).await?;
-    tracing::info!("SCIM view listening on {scim_bind}");
-    let scim = tokio::spawn(async move {
-        axum::serve(scim_listener, scim_app).await
-    });
+    let scim_listener = tokio::net::TcpListener::bind(&config.scim_bind).await?;
+    tracing::info!("SCIM view listening on {}", config.scim_bind);
+    let scim = tokio::spawn(async move { axum::serve(scim_listener, scim_app).await });
 
     // Vue LDAP (TCP, D2 : compte de service readonly exigé).
-    let ldap_bind = std::env::var("LDAP_BIND").unwrap_or_else(|_| "0.0.0.0:1389".into());
-    let config = LdapConfig {
-        bind: ldap_bind.parse()?,
-        base_dn: std::env::var("LDAP_BASE_DN")
-            .unwrap_or_else(|_| "dc=example,dc=org".into()),
-        readonly_dn: std::env::var("LDAP_READONLY_DN")
-            .unwrap_or_else(|_| "cn=readonly,dc=example,dc=org".into()),
-        readonly_password: std::env::var("LDAP_READONLY_PASSWORD").map_err(|_| {
-            "LDAP_READONLY_PASSWORD n'est pas défini : la vue LDAP exige le \
-             mot de passe du compte de service readonly (D2, hors du dépôt)."
-        })?,
+    let ldap_config = LdapConfig {
+        bind: config
+            .ldap_bind
+            .parse()
+            .map_err(|e| format!("LDAP_BIND invalide ({}) : {e}", config.ldap_bind))?,
+        base_dn: config.ldap_base_dn.clone(),
+        readonly_dn: config.ldap_readonly_dn.clone(),
+        readonly_password: config.ldap_readonly_password.clone(),
+        metrics: Some(Arc::clone(&ldap_metrics)),
         ..LdapConfig::default()
     };
-    let addr = serve_ldap(Arc::new(PgDirectory::new(pool)), config).await?;
+    let addr = serve_ldap(
+        Arc::new(PgDirectory::new(pool.clone())),
+        ldap_config.clone(),
+    )
+    .await?;
     tracing::info!("LDAP view listening on {addr}");
 
-    // Les deux vues servent jusqu'à l'arrêt du processus.
+    // Vue LDAPS (D5 : TLS natif dès la connexion), uniquement si le
+    // couple cert+clé est fourni. Le port standard 636 exige des
+    // privilèges : le défaut de dev reste un port non privilégié.
+    if config.tls_enabled() {
+        let tls = TlsConfig {
+            cert_path: config.ldap_tls_cert.clone().expect("validé par Config::validate"),
+            key_path: config.ldap_tls_key.clone().expect("validé par Config::validate"),
+        };
+        let bind: std::net::SocketAddr = config.ldap_tls_bind.parse().map_err(|e| {
+            format!("LDAP_TLS_BIND invalide ({}) : {e}", config.ldap_tls_bind)
+        })?;
+        let addr = serve_tls(
+            Arc::new(PgDirectory::new(pool)),
+            LdapConfig {
+                bind,
+                tls: Some(tls),
+                ..ldap_config
+            },
+        )
+        .await?;
+        tracing::info!("LDAPS view listening on {addr}");
+    } else {
+        tracing::info!(
+            "LDAPS désactivé (LDAP_TLS_CERT/LDAP_TLS_KEY absents du fichier et de l'environnement)"
+        );
+    }
+
+    // Les vues servent jusqu'à l'arrêt du processus.
     let (scim, _) = tokio::join!(scim, tokio::signal::ctrl_c());
     scim??;
     Ok(())

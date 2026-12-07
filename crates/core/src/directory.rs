@@ -170,4 +170,20 @@ pub trait Directory: Send + Sync {
     ) -> Result<Option<User>, DirectoryError> {
         Err(DirectoryError::Invalid("non implémenté".into()))
     }
+
+    // --- M6 : audit -------------------------------------------------------
+    // Ajout additif : les adapters sans journal d'audit gardent cette no-op.
+
+    /// Journalise la tentative de bind d'un compte de service (ex. le
+    /// readonly LDAP, qui n'est PAS un utilisateur de l'annuaire et ne
+    /// passe donc pas par [`Directory::verify_bind`]). Le Core est le seul
+    /// à écrire dans `audit_log` ; `actor` est le DN tenté,
+    /// `resource_id` reste `None` (choix M6 documenté).
+    async fn audit_service_bind(
+        &self,
+        _actor: &str,
+        _success: bool,
+    ) -> Result<(), DirectoryError> {
+        Ok(())
+    }
 }

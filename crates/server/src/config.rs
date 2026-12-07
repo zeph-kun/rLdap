@@ -1,0 +1,358 @@
+//! Configuration du binaire unique (M6) : fichier TOML optionnel +
+//! variables d'environnement.
+//!
+//! Ordre de priorité (12-factor : l'environnement l'emporte sur le
+//! fichier, le fichier sur les défauts) :
+//!
+//! 1. défauts (ports non privilégiés, `dc=example,dc=org`, ...) ;
+//! 2. fichier TOML dont le chemin est donné par `LDAP_SCIM_CONFIG` ;
+//! 3. variables d'environnement (`DATABASE_URL`, `SCIM_BIND`,
+//!    `SCIM_BEARER_TOKEN`, `LDAP_BIND`, `LDAP_READONLY_DN`,
+//!    `LDAP_READONLY_PASSWORD`, `RUST_LOG`, ...), une variable définie
+//!    et non vide écrase le fichier.
+//!
+//! Invariant sécurité SPEC.md : les secrets viennent de l'environnement
+//! (ou du fichier, hors du dépôt) ; absence de token SCIM ou de mot de
+//! passe readonly => erreur de démarrage claire.
+
+use serde::{Deserialize, Serialize};
+
+/// Erreur de configuration : message destiné à l'opérateur au démarrage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "configuration invalide : {}", self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Configuration complète du binaire (SCIM + LDAP + LDAPS).
+///
+/// Sérialisable : un `config.toml` minimal ne fixe que les champs
+/// voulus, les autres gardent leurs défauts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// PostgreSQL (secret d'accès : `DATABASE_URL`).
+    #[serde(skip_serializing)]
+    pub database_url: String,
+    /// Adresse d'écoute de la vue SCIM (défaut `0.0.0.0:8888`).
+    pub scim_bind: String,
+    /// Adresse d'écoute de la vue LDAP PLAIN (défaut `0.0.0.0:1389`).
+    pub ldap_bind: String,
+    /// Adresse d'écoute LDAPS (défaut `0.0.0.0:1636`, non privilégié ;
+    /// le port standard 636 exige des privilèges ou `CAP_NET_BIND_SERVICE`).
+    pub ldap_tls_bind: String,
+    /// Racine de l'annuaire (défaut `dc=example,dc=org`).
+    pub ldap_base_dn: String,
+    /// DN du compte de service en lecture seule (défaut
+    /// `cn=readonly,dc=example,dc=org`, décision D2).
+    pub ldap_readonly_dn: String,
+    /// Mot de passe du compte readonly. Secret.
+    #[serde(skip_serializing)]
+    pub ldap_readonly_password: String,
+    /// Token Bearer exigé sur toute la vue SCIM (M3). Secret.
+    #[serde(skip_serializing)]
+    pub scim_bearer_token: String,
+    /// Certificat PEM du LDAPS : `Some` avec `ldap_tls_key` => LDAPS actif.
+    pub ldap_tls_cert: Option<String>,
+    /// Clé privée PEM du LDAPS.
+    pub ldap_tls_key: Option<String>,
+    /// Niveau de log (`RUST_LOG`, ex. `ldap_scim=debug,tower_http=info`).
+    pub log_level: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            database_url: String::new(),
+            scim_bind: "0.0.0.0:8888".to_string(),
+            ldap_bind: "0.0.0.0:1389".to_string(),
+            ldap_tls_bind: "0.0.0.0:1636".to_string(),
+            ldap_base_dn: "dc=example,dc=org".to_string(),
+            ldap_readonly_dn: "cn=readonly,dc=example,dc=org".to_string(),
+            ldap_readonly_password: String::new(),
+            scim_bearer_token: String::new(),
+            ldap_tls_cert: None,
+            ldap_tls_key: None,
+            log_level: None,
+        }
+    }
+}
+
+impl Config {
+    /// Analyse un document TOML (les clés en `snake_case`).
+    pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
+        toml::from_str(raw)
+            .map_err(|e| ConfigError(format!("TOML illisible : {e}")))
+    }
+
+    /// Charge le fichier TOML du chemin donné (secret : chemin fixé par
+    /// l'opérateur via `LDAP_SCIM_CONFIG`, jamais commis dans le dépôt).
+    pub fn from_toml_file(path: &str) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError(format!("lecture de {path} impossible : {e}")))?;
+        Self::from_toml_str(&raw)
+    }
+
+    /// Applique les variables d'environnement PAR-DESSUS la configuration
+    /// courante. `get` retourne la valeur d'une variable : définie et non
+    /// vide => écrase ; indéfinie ou vide => la valeur du fichier reste.
+    /// `get` est un paramètre pour que les tests injectent leur table
+    /// sans toucher à l'environnement du processus.
+    pub fn apply_env_overrides(&mut self, get: impl Fn(&str) -> Option<String>) {
+        // Une variable d'environnement définie mais vide est ignorée :
+        // elle ne doit pas écraser une valeur venue du fichier.
+        let get = |key: &str| get(key).filter(|v| !v.is_empty());
+        let set = |key: &str, slot: &mut String| {
+            if let Some(v) = get(key) {
+                *slot = v;
+            }
+        };
+        set("DATABASE_URL", &mut self.database_url);
+        set("SCIM_BIND", &mut self.scim_bind);
+        set("LDAP_BIND", &mut self.ldap_bind);
+        set("LDAP_TLS_BIND", &mut self.ldap_tls_bind);
+        set("LDAP_BASE_DN", &mut self.ldap_base_dn);
+        set("LDAP_READONLY_DN", &mut self.ldap_readonly_dn);
+        set("LDAP_READONLY_PASSWORD", &mut self.ldap_readonly_password);
+        set("SCIM_BEARER_TOKEN", &mut self.scim_bearer_token);
+        if let Some(v) = get("LDAP_TLS_CERT") {
+            self.ldap_tls_cert = Some(v);
+        }
+        if let Some(v) = get("LDAP_TLS_KEY") {
+            self.ldap_tls_key = Some(v);
+        }
+        if let Some(v) = get("RUST_LOG") {
+            self.log_level = Some(v);
+        }
+    }
+
+    /// Chargement complet : défauts, puis fichier `LDAP_SCIM_CONFIG`
+    /// s'il est défini, puis variables d'environnement, puis validation.
+    pub fn load() -> Result<Self, ConfigError> {
+        let mut config = Config::default();
+        match std::env::var("LDAP_SCIM_CONFIG") {
+            Ok(path) if !path.is_empty() => config = Config::from_toml_file(&path)?,
+            _ => {}
+        }
+        config.apply_env_overrides(|key| {
+            std::env::var(key).ok().filter(|v| !v.is_empty())
+        });
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Invariants de démarrage : secrets obligatoires (comportement
+    /// conservé depuis M3/M4), cohérence du couple TLS. Les messages
+    /// sont rédigés pour l'opérateur.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.database_url.is_empty() {
+            return Err(ConfigError(
+                "DATABASE_URL n'est pas défini : le Core exige une base \
+                 PostgreSQL (fichier LDAP_SCIM_CONFIG ou environnement)."
+                    .to_string(),
+            ));
+        }
+        if self.scim_bearer_token.is_empty() {
+            return Err(ConfigError(
+                "SCIM_BEARER_TOKEN n'est pas défini : impossible de démarrer \
+                 la vue SCIM sans token Bearer (définissez-le dans \
+                 l'environnement, hors du dépôt)."
+                    .to_string(),
+            ));
+        }
+        if self.ldap_readonly_password.is_empty() {
+            return Err(ConfigError(
+                "LDAP_READONLY_PASSWORD n'est pas défini : la vue LDAP exige \
+                 le mot de passe du compte de service readonly (D2, hors du \
+                 dépôt)."
+                    .to_string(),
+            ));
+        }
+        match (&self.ldap_tls_cert, &self.ldap_tls_key) {
+            (Some(_), None) => {
+                return Err(ConfigError(
+                    "LDAP_TLS_CERT est défini sans LDAP_TLS_KEY : le LDAPS \
+                     exige le couple certificat + clé privée."
+                        .to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError(
+                    "LDAP_TLS_KEY est défini sans LDAP_TLS_CERT : le LDAPS \
+                     exige le couple certificat + clé privée."
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Le LDAPS est-il configuré ? (couplet cert + clé complet)
+    pub fn tls_enabled(&self) -> bool {
+        self.ldap_tls_cert.is_some() && self.ldap_tls_key.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests unitaires : valeurs factices uniquement, aucun secret réel.
+// L'environnement du processus n'est jamais manipulé — `apply_env_overrides`
+// reçoit une table de test.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn valid() -> Config {
+        Config {
+            database_url: "postgresql://factice:factice@localhost:55432/factice".into(),
+            scim_bearer_token: "token-factice".into(),
+            ldap_readonly_password: "pw-factice".into(),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn toml_minimal_garde_les_defauts() {
+        let raw = r#"
+            database_url = "postgresql://factice@h/db"
+            scim_bearer_token = "tok"
+            ldap_readonly_password = "pw"
+        "#;
+        let config = Config::from_toml_str(raw).unwrap();
+        assert_eq!(config.scim_bind, "0.0.0.0:8888", "champ absent => défaut");
+        assert_eq!(config.ldap_bind, "0.0.0.0:1389");
+        assert_eq!(config.ldap_tls_bind, "0.0.0.0:1636");
+        assert_eq!(config.ldap_base_dn, "dc=example,dc=org");
+        assert_eq!(config.ldap_readonly_dn, "cn=readonly,dc=example,dc=org");
+        assert!(!config.tls_enabled(), "cert + clé absents => LDAPS désactivé");
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn toml_complet_est_charge() {
+        let raw = r#"
+            database_url = "postgresql://factice@h/db2"
+            scim_bind = "127.0.0.1:9000"
+            ldap_bind = "127.0.0.1:2389"
+            ldap_tls_bind = "127.0.0.1:2636"
+            ldap_base_dn = "dc=acme,dc=fr"
+            ldap_readonly_dn = "cn=ro,dc=acme,dc=fr"
+            ldap_readonly_password = "pw"
+            scim_bearer_token = "tok"
+            ldap_tls_cert = "/etc/ssl/cert.pem"
+            ldap_tls_key = "/etc/ssl/key.pem"
+            log_level = "debug"
+        "#;
+        let config = Config::from_toml_str(raw).unwrap();
+        assert_eq!(config.scim_bind, "127.0.0.1:9000");
+        assert_eq!(config.ldap_base_dn, "dc=acme,dc=fr");
+        assert_eq!(config.ldap_tls_cert.as_deref(), Some("/etc/ssl/cert.pem"));
+        assert!(config.tls_enabled(), "cert + clé => LDAPS configuré");
+        assert_eq!(config.log_level.as_deref(), Some("debug"));
+    }
+
+    #[test]
+    fn l_environnement_ecrase_le_fichier() {
+        let mut config = valid();
+        config.scim_bind = "127.0.0.1:9000".into(); // valeur « fichier »
+        let env: HashMap<&str, String> = [
+            ("SCIM_BIND", "127.0.0.1:9999".to_string()),
+            ("SCIM_BEARER_TOKEN", "env-token".to_string()),
+            ("RUST_LOG", "debug".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        assert_eq!(config.scim_bind, "127.0.0.1:9999", "env > fichier");
+        assert_eq!(config.scim_bearer_token, "env-token");
+        assert_eq!(config.log_level.as_deref(), Some("debug"));
+    }
+
+    #[test]
+    fn une_variable_vide_ou_absente_ne_touche_pas_le_fichier() {
+        let mut config = valid();
+        let env: HashMap<&str, String> = [("SCIM_BIND", String::new())]
+            .into_iter()
+            .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        assert_eq!(
+            config.scim_bind, "0.0.0.0:8888",
+            "variable vide => ignorée, la valeur du fichier (défaut ici) reste"
+        );
+        assert_eq!(config.database_url, valid().database_url, "absente => intact");
+    }
+
+    #[test]
+    fn toml_illisible_est_une_erreur_claire() {
+        let err = Config::from_toml_str("pas = du toml {{{").unwrap_err();
+        assert!(err.0.contains("TOML"), "message explicite : {err}");
+    }
+
+    #[test]
+    fn secrets_manquants_refusent_le_demarrage() {
+        valid().validate().expect("une config complète démarre");
+
+        // Sans token SCIM.
+        let mut config = valid();
+        config.scim_bearer_token.clear();
+        let err = config.validate().unwrap_err();
+        assert!(err.0.contains("SCIM_BEARER_TOKEN"), "message : {err}");
+
+        // Sans mot de passe readonly.
+        let mut config = valid();
+        config.ldap_readonly_password.clear();
+        let err = config.validate().unwrap_err();
+        assert!(err.0.contains("LDAP_READONLY_PASSWORD"), "message : {err}");
+
+        // Sans DATABASE_URL.
+        let mut config = valid();
+        config.database_url.clear();
+        let err = config.validate().unwrap_err();
+        assert!(err.0.contains("DATABASE_URL"), "message : {err}");
+    }
+
+    #[test]
+    fn tls_incoherent_refuse_le_demarrage() {
+        let mut config = valid();
+        config.ldap_tls_cert = Some("/x/cert.pem".into());
+        assert!(config.validate().is_err(), "cert sans clé => refus");
+        let mut config = valid();
+        config.ldap_tls_key = Some("/x/key.pem".into());
+        assert!(config.validate().is_err(), "clé sans cert => refus");
+    }
+
+    #[test]
+    fn la_serialisation_ne_fuit_pas_les_secrets() {
+        let json = serde_json::to_string(&valid()).unwrap();
+        assert!(!json.contains("token-factice"), "token absent : {json}");
+        assert!(!json.contains("pw-factice"), "mot de passe absent : {json}");
+        assert!(!json.contains("factice@h"), "DSN absente : {json}");
+    }
+
+    #[test]
+    fn from_toml_file_lit_un_fichier_reel() {
+        let path = std::env::temp_dir().join(format!(
+            "ldap_scim_config_test_{}.toml",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(
+            &path,
+            "database_url = \"postgresql://factice@h/db\"\n\
+             scim_bearer_token = \"tok\"\n\
+             ldap_readonly_password = \"pw\"\n",
+        )
+        .unwrap();
+        let config = Config::from_toml_file(path.to_str().unwrap()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.scim_bind, "0.0.0.0:8888");
+        let _ = std::fs::remove_file(&path);
+    }
+}

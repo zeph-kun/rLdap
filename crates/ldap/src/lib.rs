@@ -26,5 +26,5 @@ pub mod entry;
 pub mod filter;
 mod server;
 
-pub use config::LdapConfig;
-pub use server::serve;
+pub use config::{LdapConfig, LdapMetrics, TlsConfig};
+pub use server::{serve, serve_tls};

@@ -15,8 +15,16 @@ chrono = { workspace = true }
 # mais pas les utilitaires de framing : dépendances locales à la vue LDAP).
 tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3"
+# M6/D5 : LDAPS natif — TLS dès la connexion (rustls, sans client auth).
+# Provider crypto « ring » fixé explicitement : le graphe workspace
+# embarque aussi aws-lc-rs (via tokio-rustls par défaut) et rustls
+# n'en choisit aucun tout seul quand plusieurs sont disponibles.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = "0.26"
 
 [dev-dependencies]
 ldap3 = { workspace = true }
 sqlx = { workspace = true }
 serde_json = { workspace = true }
+# M6 : certificat auto-signé pour les tests LDAPS (dev uniquement).
+rcgen = "0.13"

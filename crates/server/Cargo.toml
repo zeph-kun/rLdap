@@ -17,6 +17,9 @@ sqlx = { workspace = true }
 axum = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# M6 : configuration par fichier TOML (LDAP_SCIM_CONFIG).
+toml = "0.9"
+serde = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
@@ -25,3 +28,5 @@ http-body-util = { workspace = true }
 uuid = { workspace = true }
 sqlx = { workspace = true }
 chrono = { workspace = true }
+# M6 : test métriques — un bind LDAP réel contre le serveur de test.
+ldap3 = { workspace = true }

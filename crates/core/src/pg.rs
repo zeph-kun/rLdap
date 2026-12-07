@@ -427,6 +427,37 @@ fn invalid(msg: &str) -> DirectoryError {
     DirectoryError::Invalid(msg.into())
 }
 
+// ---------------------------------------------------------------------------
+// M6 : audit. Chaque écriture journalise son événement DANS LA MÊME
+// TRANSACTION que l'écriture : un échec roule les deux back ensemble.
+// Aucune donnée secrète ne transite par l'audit (invariant sécurité
+// SPEC.md) : ni mot de passe, ni hash, ni rien qui en dérive.
+// ---------------------------------------------------------------------------
+
+/// Insère une entrée d'audit d'écriture dans la transaction ouverte.
+/// Source `scim`, actor `scim-client` : la vue SCIM est le seul auteur
+/// d'écritures (l'annuaire LDAP est en lecture seule, invariant SPEC.md),
+/// le Core n'a donc pas besoin qu'on lui passe l'auteur.
+async fn audit_write(
+    tx: &mut PgConnection,
+    action: &str,
+    resource_type: &str,
+    resource_id: Uuid,
+    detail: Option<Value>,
+) -> Result<(), DirectoryError> {
+    sqlx::query(
+        "INSERT INTO audit_log (source, actor, action, resource_type, resource_id, detail) \
+         VALUES ('scim', 'scim-client', $1, $2, $3, $4)",
+    )
+    .bind(action)
+    .bind(resource_type)
+    .bind(resource_id)
+    .bind(detail.map(Json))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 // ------------------------------------------------------------- PATCH : états
 
 /// État modifiable d'une ligne `users`, chargé sous verrou `FOR UPDATE`,
@@ -1037,6 +1068,74 @@ impl PgDirectory {
         Self { pool }
     }
 
+    /// Journalise une tentative de bind (source `ldap`, M6). L'actor est le
+    /// userName tenté : le Core ne connaît pas le DN, la vue LDAP calcule
+    /// le userName depuis le DN avant de l'appeler. `resource_type` est
+    /// 'user' quand la cible existe, NULL sinon (un simple INSERT est
+    /// atomique en soi). Le mot de passe n'y transite jamais.
+    async fn audit_bind(
+        &self,
+        actor: &str,
+        success: bool,
+        resource_id: Option<Uuid>,
+    ) -> Result<(), DirectoryError> {
+        sqlx::query(
+            "INSERT INTO audit_log (source, actor, action, resource_type, resource_id, detail) \
+             VALUES ('ldap', $1, $2, \
+                     CASE WHEN $3::uuid IS NULL THEN NULL ELSE 'user' END, $3, NULL)",
+        )
+        .bind(actor)
+        .bind(if success { "bind_success" } else { "bind_failure" })
+        .bind(resource_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Vérifie un simple bind SANS écrire l'audit : renvoie l'utilisateur
+    /// (`Some` si succès) et l'id visé quand il existe. Mêmes issues que
+    /// [`Directory::verify_bind`] (rien n'est divulgué au client) ;
+    /// l'audit interne, lui, sait qui a été visé.
+    async fn check_bind(
+        &self,
+        user_name: &str,
+        password: &str,
+    ) -> Result<(Option<User>, Option<Uuid>), DirectoryError> {
+        // Mot de passe vide : refusé sans consultation de la base.
+        if password.is_empty() {
+            return Ok((None, None));
+        }
+        // Une seule requête : utilisateur (insensible à la casse) + état +
+        // hash. Toutes les issues suivantes renvoient le même `None` sans
+        // distinction : utilisateur inconnu, compte inactif, hash absent,
+        // hash illisible ou mot de passe erroné — rien n'est divulgué.
+        let row = sqlx::query(
+            "SELECT id, active, password_hash FROM users \
+             WHERE lower(user_name) = lower($1)",
+        )
+        .bind(user_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok((None, None));
+        };
+        let id: Uuid = row.get("id");
+        let hash: Option<String> = row.get("password_hash");
+        let verified = match hash.as_deref().and_then(|h| PasswordHash::new(h).ok()) {
+            Some(parsed) => {
+                row.get::<bool, _>("active")
+                    && Argon2::default()
+                        .verify_password(password.as_bytes(), &parsed)
+                        .is_ok()
+            }
+            None => false,
+        };
+        if !verified {
+            return Ok((None, Some(id)));
+        }
+        Ok((self.get_user(id).await?, Some(id)))
+    }
+
     /// `User.groups` des utilisateurs d'une page, en une requête groupée.
     /// Un attribut multi-valué omis signifierait « non assigné » (RFC 7643
     /// §2.5) : les listes doivent donc charger les références réelles.
@@ -1339,10 +1438,13 @@ impl Directory for PgDirectory {
 
         let mut created = false;
         for _ in 0..POSIX_ID_ATTEMPTS {
+            // Transaction : attribution POSIX, INSERT et entrée d'audit
+            // (M6) sont atomiques ; une collision roule tout back.
+            let mut tx = self.pool.begin().await?;
             // uid_number = nextval('uid_number_seq'), gid_number = même
             // valeur (SPEC.md : attribués par le Core, persistés, stables).
             let (n,): (i32,) = sqlx::query_as("SELECT nextval('uid_number_seq')::int")
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
             let result = sqlx::query(
                 "INSERT INTO users (id, external_id, user_name, formatted_name, family_name, \
@@ -1365,17 +1467,28 @@ impl Directory for PgDirectory {
             .bind(manager_id)
             .bind(n)
             .bind(format!("/home/{}", input.user_name))
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await;
             match result {
                 Ok(_) => {
+                    // M6 : l'audit part avec l'écriture, dans la même
+                    // transaction. Aucun secret dans `detail`.
+                    audit_write(
+                        &mut tx,
+                        "create",
+                        "user",
+                        id,
+                        Some(serde_json::json!({ "userName": input.user_name })),
+                    )
+                    .await?;
+                    tx.commit().await?;
                     created = true;
                     break;
                 }
                 Err(e) => {
                     let mapped = map_write_error(e);
                     if is_posix_collision(&mapped) {
-                        continue; // séquence en retard sur des lignes existantes
+                        continue; // tx abandonnée => rollback, on retente
                     }
                     return Err(mapped);
                 }
@@ -1393,13 +1506,15 @@ impl Directory for PgDirectory {
     async fn replace_user(&self, id: Uuid, input: UserInput) -> Result<User, DirectoryError> {
         // RFC 7644 §3.5.1 : tout attribut modifiable omis est effacé, SAUF
         // `password` et `active`, conservés quand ils valent `None` (SPEC M2).
+        // Transaction : l'UPDATE et l'entrée d'audit (M6) sont atomiques.
+        let mut tx = self.pool.begin().await?;
         let existing: Option<(bool, Option<String>)> =
             sqlx::query_as("SELECT active, password_hash FROM users WHERE id = $1")
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
         let Some((current_active, current_hash)) = existing else {
-            return Err(DirectoryError::NotFound);
+            return Err(DirectoryError::NotFound); // tx abandonnée => rollback
         };
         let active = input.active.unwrap_or(current_active);
         let password_hash = match &input.password {
@@ -1429,13 +1544,23 @@ impl Directory for PgDirectory {
         .bind(&department)
         .bind(manager_id)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await;
         match result {
             Ok(r) if r.rows_affected() == 0 => return Err(DirectoryError::NotFound),
             Ok(_) => {}
             Err(e) => return Err(map_write_error(e)),
         }
+        // M6 : audit dans la même transaction que l'écriture.
+        audit_write(
+            &mut tx,
+            "replace",
+            "user",
+            id,
+            Some(serde_json::json!({ "userName": input.user_name })),
+        )
+        .await?;
+        tx.commit().await?;
         tracing::info!(resource = "User", id = %id, operation = "replace", "utilisateur remplacé");
         self.get_user(id).await?.ok_or(DirectoryError::NotFound)
     }
@@ -1463,6 +1588,20 @@ impl Directory for PgDirectory {
         }
         if !ops.is_empty() {
             state.write(&mut tx, id).await?;
+            // M6 : audit dans la même transaction que l'écriture ; un
+            // PATCH en échec (erreur d'opération ou d'écriture) ne laisse
+            // AUCUNE trace d'audit, la transaction roule back entière.
+            audit_write(
+                &mut tx,
+                "patch",
+                "user",
+                id,
+                Some(serde_json::json!({
+                    "userName": state.user_name,
+                    "ops": ops.len(),
+                })),
+            )
+            .await?;
         }
         tx.commit().await?;
         tracing::info!(
@@ -1473,15 +1612,19 @@ impl Directory for PgDirectory {
     }
 
     async fn delete_user(&self, id: Uuid) -> Result<(), DirectoryError> {
-        // Les memberships partent par cascade (ON DELETE CASCADE).
+        // Transaction : la suppression (memberships en cascade) et
+        // l'entrée d'audit (M6) sont atomiques.
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_write_error)?;
         if result.rows_affected() == 0 {
-            return Err(DirectoryError::NotFound);
+            return Err(DirectoryError::NotFound); // tx abandonnée => rollback
         }
+        audit_write(&mut tx, "delete", "user", id, None).await?;
+        tx.commit().await?;
         tracing::info!(resource = "User", id = %id, operation = "delete", "utilisateur supprimé");
         Ok(())
     }
@@ -1518,6 +1661,15 @@ impl Directory for PgDirectory {
                             .await
                             .map_err(map_write_error)?;
                     }
+                    // M6 : audit dans la même transaction que la création.
+                    audit_write(
+                        &mut tx,
+                        "create",
+                        "group",
+                        id,
+                        Some(serde_json::json!({ "displayName": input.display_name })),
+                    )
+                    .await?;
                     tx.commit().await?;
                     created = true;
                     break;
@@ -1571,6 +1723,15 @@ impl Directory for PgDirectory {
                 .await
                 .map_err(map_write_error)?;
         }
+        // M6 : audit dans la même transaction que le remplacement.
+        audit_write(
+            &mut tx,
+            "replace",
+            "group",
+            id,
+            Some(serde_json::json!({ "displayName": input.display_name })),
+        )
+        .await?;
         tx.commit().await?;
         tracing::info!(resource = "Group", id = %id, operation = "replace", "groupe remplacé");
         self.get_group(id).await?.ok_or(DirectoryError::NotFound)
@@ -1602,6 +1763,18 @@ impl Directory for PgDirectory {
         }
         if !ops.is_empty() {
             state.write(&mut tx, id).await?;
+            // M6 : audit dans la même transaction que l'écriture.
+            audit_write(
+                &mut tx,
+                "patch",
+                "group",
+                id,
+                Some(serde_json::json!({
+                    "displayName": state.display_name,
+                    "ops": ops.len(),
+                })),
+            )
+            .await?;
         }
         tx.commit().await?;
         tracing::info!(
@@ -1612,14 +1785,19 @@ impl Directory for PgDirectory {
     }
 
     async fn delete_group(&self, id: Uuid) -> Result<(), DirectoryError> {
+        // Transaction : la suppression (memberships en cascade) et
+        // l'entrée d'audit (M6) sont atomiques.
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM groups WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_write_error)?;
         if result.rows_affected() == 0 {
-            return Err(DirectoryError::NotFound);
+            return Err(DirectoryError::NotFound); // tx abandonnée => rollback
         }
+        audit_write(&mut tx, "delete", "group", id, None).await?;
+        tx.commit().await?;
         tracing::info!(resource = "Group", id = %id, operation = "delete", "groupe supprimé");
         Ok(())
     }
@@ -1707,41 +1885,23 @@ impl Directory for PgDirectory {
         user_name: &str,
         password: &str,
     ) -> Result<Option<User>, DirectoryError> {
-        // Mot de passe vide : refus sans consultation de la base.
-        if password.is_empty() {
-            return Ok(None);
-        }
-        // Une seule requête : utilisateur (insensible à la casse) + état +
-        // hash. Toutes les issues suivantes renvoient le même `None` sans
-        // distinction : utilisateur inconnu, compte inactif, hash absent,
-        // hash illisible ou mot de passe erroné — rien n'est divulgué.
-        let row = sqlx::query(
-            "SELECT id, active, password_hash FROM users \
-             WHERE lower(user_name) = lower($1)",
-        )
-        .bind(user_name)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let id: Uuid = row.get("id");
-        if !row.get::<bool, _>("active") {
-            return Ok(None);
-        }
-        let hash: Option<String> = row.get("password_hash");
-        let Some(hash) = hash else {
-            return Ok(None);
-        };
-        let Ok(parsed) = PasswordHash::new(&hash) else {
-            return Ok(None);
-        };
-        if Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_err()
-        {
-            return Ok(None);
-        }
-        Ok(self.get_user(id).await?)
+        // M6 : chaque tentative de bind (réussie OU échouée) est auditée.
+        // L'actor est le userName tenté, le `detail` reste NULL : le mot de
+        // passe n'y transite jamais, et l'échec ne divulgue rien non plus.
+        let (user, resource_id) = self.check_bind(user_name, password).await?;
+        self.audit_bind(user_name, user.is_some(), resource_id)
+            .await?;
+        Ok(user)
+    }
+
+    async fn audit_service_bind(
+        &self,
+        actor: &str,
+        success: bool,
+    ) -> Result<(), DirectoryError> {
+        // Bind d'un compte de service (readonly LDAP) : le compte n'est pas
+        // un utilisateur du Core, l'événement est quand même journalisé
+        // avec resource_id NULL (choix M6 documenté dans SPEC/README).
+        self.audit_bind(actor, success, None).await
     }
 }
