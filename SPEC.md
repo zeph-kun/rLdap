@@ -204,6 +204,10 @@ Consignés à la fin du projet, après revue :
 - LDAPS écoute par défaut sur 1636 en dev (D5 vise 636) : 636 est un port privilégié ; configurable via `LDAP_TLS_BIND`.
 - La limite de taille des messages LDAP (M4) est celle du codec `ldap3_proto` (32 Kio BER), non configurable.
 - `compare` LDAP (RFC 4511 §4.10) est implémenté bien qu'hors du texte de M4 (lecture pure).
+
+## Critères [humain] vérifiés
+
+- **M4** — vérifié le 2026-10-13 avec les outils OpenLDAP 2.7.2 (paquet Arch `openldap`) contre le serveur réel : `ldapwhoami` en bind utilisateur (créé par SCIM) et bind readonly ; `ldapsearch` en scopes base (root DSE), one (`ou=people`), sub, filtres égalité / sous-chaîne / composé `(&(objectClass=groupOfNames)(member=…))`, attributs opérationnels (`entryUUID`, `pwdAccountLockedTime`) ; `ldapadd` refusé (53 `unwillingToPerform`) ; bind à mot de passe vide refusé (53).
 - Un groupe vide omet `member` (D3) : un `groupOfNames` strict l'exigerait (écart RFC assumé).
 
 ## Décisions
