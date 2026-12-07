@@ -8,7 +8,7 @@ use crate::dn::Dn;
 use ldap3_proto::proto::LdapPartialAttribute;
 use ldap_scim_core::directory::Directory;
 use ldap_scim_core::error::DirectoryError;
-use ldap_scim_core::model::{Group, User};
+use ldap_scim_core::model::{Group, PosixAccount, User};
 
 /// Attribut d'une entrée, avec son statut opérationnel (RFC 4511 §4.5.1 :
 /// `*` = attributs utilisateur, `+` = opérationnels).
@@ -144,6 +144,18 @@ pub async fn user_entry(
     user: &User,
 ) -> Result<LdapEntry, DirectoryError> {
     let posix = dir.get_posix_account(user.id).await?;
+    user_entry_with_posix(dir, base, user, posix).await
+}
+
+/// Comme [`user_entry`], mais les attributs POSIX sont fournis par
+/// l'appelant : les parcours paginés de la vue les chargent par lot
+/// (une requête par page, pas une par utilisateur).
+pub async fn user_entry_with_posix(
+    dir: &dyn Directory,
+    base: &Dn,
+    user: &User,
+    posix: Option<PosixAccount>,
+) -> Result<LdapEntry, DirectoryError> {
     let mut attrs = vec![
         user_attr("objectClass", ["inetOrgPerson", "posixAccount"]),
         user_attr("uid", [user.user_name.clone()]),
@@ -232,6 +244,17 @@ pub async fn group_entry(
     group: &Group,
 ) -> Result<LdapEntry, DirectoryError> {
     let gid = dir.get_group_gid_number(group.id).await?;
+    group_entry_with_gid(dir, base, group, gid).await
+}
+
+/// Comme [`group_entry`], mais le `gidNumber` est fourni par l'appelant
+/// (chargement par lot côté vue).
+pub async fn group_entry_with_gid(
+    dir: &dyn Directory,
+    base: &Dn,
+    group: &Group,
+    gid: Option<i64>,
+) -> Result<LdapEntry, DirectoryError> {
     let mut attrs = vec![
         user_attr("objectClass", ["groupOfNames", "posixGroup"]),
         user_attr("cn", [group.display_name.clone()]),

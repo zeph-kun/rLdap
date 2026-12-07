@@ -178,15 +178,33 @@ async fn assert_users_equiv(
 ) {
     let pg_f = parse_filter(pg_filter).expect("filtre pg parsable");
     let fake_f = parse_filter(fake_filter).expect("filtre fake parsable");
-    match (
-        pg.list_users_filtered(&pg_f, page()).await,
-        fake.list_users_filtered(&fake_f, page()).await,
-    ) {
-        (Ok(a), Ok(b)) => {
-            // Seuls les fixtures de CE run doivent s'accorder ; la base pg
-            // peut contenir les fixtures d'autres exécutions.
-            let mut na: Vec<_> = a
-                .items
+    // La base pg est partagée entre les exécutions : elle accumule les
+    // fixtures des runs précédents. On consomme donc TOUTES les pages SQL
+    // (sinon, au-delà de 100 users, la première page omet les fixtures du
+    // run courant alors que le fake, vide au départ, les renvoie toutes).
+    let mut pg_items = Vec::new();
+    let mut pg_err = None;
+    let mut start = 1i64;
+    loop {
+        match pg.list_users_filtered(&pg_f, PageReq { start_index: start, count: 100 }).await {
+            Ok(p) => {
+                let n = p.items.len() as i64;
+                pg_items.extend(p.items);
+                if n == 0 || start + n > p.total_results {
+                    break;
+                }
+                start += n;
+            }
+            Err(e) => {
+                pg_err = Some(e);
+                break;
+            }
+        }
+    }
+    match (pg_err, fake.list_users_filtered(&fake_f, page()).await) {
+        (None, Ok(b)) => {
+            // Seuls les fixtures de CE run doivent s'accorder.
+            let mut na: Vec<_> = pg_items
                 .iter()
                 .filter(|u| u.user_name.ends_with(s))
                 .map(|u| u.user_name.clone())
@@ -201,7 +219,7 @@ async fn assert_users_equiv(
             nb.sort();
             assert_eq!(na, nb, "divergence SQL/eval pour {pg_filter}");
         }
-        (Err(DirectoryError::Invalid(_)), Err(DirectoryError::Invalid(_))) => {}
+        (Some(DirectoryError::Invalid(_)), Err(DirectoryError::Invalid(_))) => {}
         (a, b) => panic!("divergence d'issue pour {pg_filter} : pg={a:?} fake={b:?}"),
     }
 }
@@ -215,13 +233,29 @@ async fn assert_groups_equiv(
 ) {
     let pg_f = parse_filter(pg_filter).expect("filtre pg parsable");
     let fake_f = parse_filter(fake_filter).expect("filtre fake parsable");
-    match (
-        pg.list_groups_filtered(&pg_f, page()).await,
-        fake.list_groups_filtered(&fake_f, page()).await,
-    ) {
-        (Ok(a), Ok(b)) => {
-            let mut na: Vec<_> = a
-                .items
+    // Même raison que assert_users_equiv : paginer tout le côté SQL.
+    let mut pg_items = Vec::new();
+    let mut pg_err = None;
+    let mut start = 1i64;
+    loop {
+        match pg.list_groups_filtered(&pg_f, PageReq { start_index: start, count: 100 }).await {
+            Ok(p) => {
+                let n = p.items.len() as i64;
+                pg_items.extend(p.items);
+                if n == 0 || start + n > p.total_results {
+                    break;
+                }
+                start += n;
+            }
+            Err(e) => {
+                pg_err = Some(e);
+                break;
+            }
+        }
+    }
+    match (pg_err, fake.list_groups_filtered(&fake_f, page()).await) {
+        (None, Ok(b)) => {
+            let mut na: Vec<_> = pg_items
                 .iter()
                 .filter(|g| g.display_name.ends_with(s))
                 .map(|g| g.display_name.clone())
@@ -236,7 +270,7 @@ async fn assert_groups_equiv(
             nb.sort();
             assert_eq!(na, nb, "divergence SQL/eval pour {pg_filter}");
         }
-        (Err(DirectoryError::Invalid(_)), Err(DirectoryError::Invalid(_))) => {}
+        (Some(DirectoryError::Invalid(_)), Err(DirectoryError::Invalid(_))) => {}
         (a, b) => panic!("divergence d'issue pour {pg_filter} : pg={a:?} fake={b:?}"),
     }
 }

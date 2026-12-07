@@ -23,6 +23,7 @@ use ldap3_proto::proto::{
 use ldap3_proto::simple::DisconnectionNotice;
 use ldap3_proto::LdapCodec;
 use ldap_scim_core::directory::{Directory, PageReq};
+use uuid::Uuid;
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
 use ldap_scim_core::model::Group;
@@ -696,6 +697,45 @@ impl Session {
         limit: usize,
         out: &mut Vec<LdapEntry>,
     ) -> Result<(), SearchError> {
+        // Chemin rapide : égalité sur un attribut indexé (`uid` via
+        // get_user_by_user_name, `entryUUID` par id) — une requête au lieu
+        // d'un parcours complet de l'annuaire.
+        if let LdapFilter::Equality(attr, value) = f {
+            match attr.to_ascii_lowercase().as_str() {
+                "uid" => {
+                    if let Some(user) = self
+                        .app
+                        .directory
+                        .get_user_by_user_name(value)
+                        .await
+                        .map_err(internal)?
+                    {
+                        let e = entry::user_entry(&*self.app.directory, &self.app.base, &user)
+                            .await
+                            .map_err(internal)?;
+                        if filter::matches(f, &e) {
+                            out.push(e);
+                        }
+                    }
+                    return Ok(());
+                }
+                "entryuuid" => {
+                    if let Ok(id) = Uuid::parse_str(value) {
+                        if let Some(user) = self.app.directory.get_user(id).await.map_err(internal)? {
+                            let e = entry::user_entry(&*self.app.directory, &self.app.base, &user)
+                                .await
+                                .map_err(internal)?;
+                            if filter::matches(f, &e) {
+                                out.push(e);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         let mut start = 1i64;
         loop {
             let page = self
@@ -705,10 +745,23 @@ impl Session {
                 .await
                 .map_err(internal)?;
             let n = page.items.len() as i64;
+            // Attributs POSIX de la page en une requête (pas de N+1).
+            let ids: Vec<Uuid> = page.items.iter().map(|u| u.id).collect();
+            let posix = self
+                .app
+                .directory
+                .get_posix_accounts(&ids)
+                .await
+                .map_err(internal)?;
             for user in &page.items {
-                let e = entry::user_entry(&*self.app.directory, &self.app.base, user)
-                    .await
-                    .map_err(internal)?;
+                let e = entry::user_entry_with_posix(
+                    &*self.app.directory,
+                    &self.app.base,
+                    user,
+                    posix.get(&user.id).cloned(),
+                )
+                .await
+                .map_err(internal)?;
                 if filter::matches(f, &e) {
                     out.push(e);
                     if out.len() > limit {
@@ -730,6 +783,38 @@ impl Session {
         limit: usize,
         out: &mut Vec<LdapEntry>,
     ) -> Result<(), SearchError> {
+        // Chemin rapide : égalité sur `cn` (displayName unique, RDN du
+        // groupe) ou `entryUUID` (id) — une requête au lieu d'un parcours.
+        if let LdapFilter::Equality(attr, value) = f {
+            match attr.to_ascii_lowercase().as_str() {
+                "cn" => {
+                    if let Some(group) = self.group_by_display(value).await.map_err(internal)? {
+                        let e = entry::group_entry(&*self.app.directory, &self.app.base, &group)
+                            .await
+                            .map_err(internal)?;
+                        if filter::matches(f, &e) {
+                            out.push(e);
+                        }
+                    }
+                    return Ok(());
+                }
+                "entryuuid" => {
+                    if let Ok(id) = Uuid::parse_str(value) {
+                        if let Some(group) = self.app.directory.get_group(id).await.map_err(internal)? {
+                            let e = entry::group_entry(&*self.app.directory, &self.app.base, &group)
+                                .await
+                                .map_err(internal)?;
+                            if filter::matches(f, &e) {
+                                out.push(e);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
         let mut start = 1i64;
         loop {
             let page = self
@@ -739,10 +824,23 @@ impl Session {
                 .await
                 .map_err(internal)?;
             let n = page.items.len() as i64;
+            // gidNumber de la page en une requête (pas de N+1).
+            let ids: Vec<Uuid> = page.items.iter().map(|g| g.id).collect();
+            let gids = self
+                .app
+                .directory
+                .get_group_gid_numbers(&ids)
+                .await
+                .map_err(internal)?;
             for group in &page.items {
-                let e = entry::group_entry(&*self.app.directory, &self.app.base, group)
-                    .await
-                    .map_err(internal)?;
+                let e = entry::group_entry_with_gid(
+                    &*self.app.directory,
+                    &self.app.base,
+                    group,
+                    gids.get(&group.id).copied(),
+                )
+                .await
+                .map_err(internal)?;
                 if filter::matches(f, &e) {
                     out.push(e);
                     if out.len() > limit {

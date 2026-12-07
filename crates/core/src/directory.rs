@@ -158,6 +158,24 @@ pub trait Directory: Send + Sync {
         Err(DirectoryError::Invalid("non implémenté".into()))
     }
 
+    /// Comptes POSIX d'un lot d'utilisateurs en une seule requête : la vue
+    /// LDAP évite ainsi un N+1 sur les parcours paginés. Les ids absents de
+    /// la carte sont des utilisateurs inconnus ou sans attributs POSIX.
+    async fn get_posix_accounts(
+        &self,
+        _ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, PosixAccount>, DirectoryError> {
+        Err(DirectoryError::Invalid("non implémenté".into()))
+    }
+
+    /// `gidNumber` d'un lot de groupes en une seule requête.
+    async fn get_group_gid_numbers(
+        &self,
+        _ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, i64>, DirectoryError> {
+        Err(DirectoryError::Invalid("non implémenté".into()))
+    }
+
     /// Vérification d'un simple bind. `None` si l'utilisateur est inconnu,
     /// si le mot de passe est erroné ou vide, si le compte est inactif ou
     /// sans mot de passe. `Some(user)` si le hachage argon2 vérifie et que

@@ -425,6 +425,58 @@ impl Directory for PgDirectory {
         Ok(row.and_then(|(gid,)| gid.map(i64::from)))
     }
 
+    async fn get_posix_accounts(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, PosixAccount>, DirectoryError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, uid_number, gid_number, home_directory \
+             FROM users WHERE id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let uid_number: Option<i32> = row.get("uid_number");
+            let gid_number: Option<i32> = row.get("gid_number");
+            if let (Some(uid), Some(gid)) = (uid_number, gid_number) {
+                map.insert(
+                    row.get("id"),
+                    PosixAccount {
+                        uid_number: i64::from(uid),
+                        gid_number: i64::from(gid),
+                        home_directory: row.get("home_directory"),
+                    },
+                );
+            }
+        }
+        Ok(map)
+    }
+
+    async fn get_group_gid_numbers(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, i64>, DirectoryError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query("SELECT id, gid_number FROM groups WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let gid: Option<i32> = row.get("gid_number");
+                gid.map(|g| (row.get::<Uuid, _>("id"), i64::from(g)))
+            })
+            .collect())
+    }
+
     // --- M2 : écritures (délégation vers `write` et `patch`) ------------
 
     async fn create_user(&self, input: crate::model::UserInput) -> Result<User, DirectoryError> {
