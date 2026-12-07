@@ -3,9 +3,11 @@
 //! `groups` devient un [`User`] / [`Group`] ; les chargements groupés
 //! (`groups_for_users`, `members_for_groups`) vivent dans `mod.rs`.
 
-use crate::model::{Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User};
-use sqlx::postgres::PgRow;
+use crate::model::{
+    Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User,
+};
 use sqlx::Row;
+use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
 /// Construit un [`Group`] depuis une ligne de `groups`. `members` est passé

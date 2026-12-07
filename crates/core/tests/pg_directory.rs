@@ -7,15 +7,19 @@
 
 use ldap_scim_core::directory::{Directory, PageReq, PgDirectory};
 use ldap_scim_core::model::{Email, EnterpriseUser, GroupRef, Name};
-use uuid::Uuid;
 use sqlx::PgPool;
+use uuid::Uuid;
 
-const DATABASE_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
+const DATABASE_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
 
 async fn pool() -> PgPool {
     PgPool::connect(DATABASE_URL)
         .await
-        .expect("PostgreSQL doit être joignable sur localhost:55432")
+        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)")
 }
 
 async fn count_users(pool: &PgPool) -> i64 {
@@ -61,7 +65,11 @@ async fn list_users_start_index_zero_est_traite_comme_page_1() {
     // Même page que start_index = 1 : les deux premiers par user_name.
     let reference = dir.list_users(PageReq::new(1, 2)).await.unwrap();
     let names: Vec<&str> = page.items.iter().map(|u| u.user_name.as_str()).collect();
-    let expected: Vec<&str> = reference.items.iter().map(|u| u.user_name.as_str()).collect();
+    let expected: Vec<&str> = reference
+        .items
+        .iter()
+        .map(|u| u.user_name.as_str())
+        .collect();
     assert_eq!(names, expected);
 }
 
@@ -83,7 +91,10 @@ async fn list_users_page_au_dela_de_la_fin_renvoie_vide_avec_le_total() {
     let dir = PgDirectory::new(pool.clone());
     let total = count_users(&pool).await;
 
-    let page = dir.list_users(PageReq::new(total + 1000, 10)).await.unwrap();
+    let page = dir
+        .list_users(PageReq::new(total + 1000, 10))
+        .await
+        .unwrap();
 
     assert!(page.items.is_empty());
     assert_eq!(page.total_results, total);
@@ -121,7 +132,11 @@ async fn get_user_alice_charge_le_mapping_complet_et_ses_groupes() {
     let pool = pool().await;
     let dir = PgDirectory::new(pool.clone());
 
-    let alice = dir.get_user(ALICE_ID).await.unwrap().expect("alice est seedée");
+    let alice = dir
+        .get_user(ALICE_ID)
+        .await
+        .unwrap()
+        .expect("alice est seedée");
 
     assert_eq!(alice.user_name, "alice");
     assert_eq!(alice.display_name.as_deref(), Some("Alice Martin"));
@@ -176,10 +191,17 @@ async fn get_user_carol_sans_emails_name_partiel_et_inactive() {
     let pool = pool().await;
     let dir = PgDirectory::new(pool.clone());
 
-    let carol = dir.get_user(CAROL_ID).await.unwrap().expect("carol est seedée");
+    let carol = dir
+        .get_user(CAROL_ID)
+        .await
+        .unwrap()
+        .expect("carol est seedée");
 
     assert!(!carol.active, "carol est inactive dans le seed");
-    assert!(carol.emails.is_empty(), "carol n'a aucun email (jsonb '[]')");
+    assert!(
+        carol.emails.is_empty(),
+        "carol n'a aucun email (jsonb '[]')"
+    );
     // formatted_name NULL, family/given renseignés : name reste présent,
     // avec formatted = None.
     assert_eq!(
@@ -262,11 +284,11 @@ async fn get_group_engineering_charge_ses_membres_avec_user_name_en_display() {
         .map(|m| (m.value, m.display.as_deref()))
         .collect();
     members.sort();
-    let expected = vec![
-        (ALICE_ID, Some("alice")),
-        (BOB_ID, Some("bob")),
-    ];
-    assert_eq!(members, expected, "value = id utilisateur, display = user_name");
+    let expected = vec![(ALICE_ID, Some("alice")), (BOB_ID, Some("bob"))];
+    assert_eq!(
+        members, expected,
+        "value = id utilisateur, display = user_name"
+    );
 }
 
 #[tokio::test]
@@ -301,7 +323,10 @@ async fn list_users_charge_les_groupes_de_chaque_utilisateur() {
         .find(|u| u.id == CAROL_ID)
         .expect("carol dans la page");
     assert!(
-        carol.groups.iter().any(|g| g.display.as_deref() == Some("sales")),
+        carol
+            .groups
+            .iter()
+            .any(|g| g.display.as_deref() == Some("sales")),
         "carol est dans sales d'après le seed"
     );
 }
@@ -325,10 +350,12 @@ async fn list_groups_charge_les_membres_de_chaque_groupe() {
 #[tokio::test]
 async fn list_users_filtered_user_name_eq_insensible_a_la_casse() {
     let dir = PgDirectory::new(pool().await);
-    let filter =
-        ldap_scim_core::filter::parse_filter(r#"userName eq "ALICE""#).unwrap();
+    let filter = ldap_scim_core::filter::parse_filter(r#"userName eq "ALICE""#).unwrap();
 
-    let page = dir.list_users_filtered(&filter, PageReq::new(1, 100)).await.unwrap();
+    let page = dir
+        .list_users_filtered(&filter, PageReq::new(1, 100))
+        .await
+        .unwrap();
 
     assert_eq!(page.total_results, 1);
     assert_eq!(page.items[0].user_name, "alice");
@@ -338,12 +365,13 @@ async fn list_users_filtered_user_name_eq_insensible_a_la_casse() {
 async fn list_groups_filtered_members_value_eq() {
     let dir = PgDirectory::new(pool().await);
     // alice ∈ engineering : le filtre par membre renvoie engineering mais pas sales.
-    let filter = ldap_scim_core::filter::parse_filter(&format!(
-        r#"members.value eq "{ALICE_ID}""#
-    ))
-    .unwrap();
+    let filter =
+        ldap_scim_core::filter::parse_filter(&format!(r#"members.value eq "{ALICE_ID}""#)).unwrap();
 
-    let page = dir.list_groups_filtered(&filter, PageReq::new(1, 100)).await.unwrap();
+    let page = dir
+        .list_groups_filtered(&filter, PageReq::new(1, 100))
+        .await
+        .unwrap();
 
     assert_eq!(page.total_results, 1);
     assert_eq!(page.items[0].display_name, "engineering");

@@ -154,27 +154,19 @@ impl UserPayload {
         let mut body = body.clone();
         let mut enterprise = None;
         if let Json::Object(map) = &mut body {
-            let urn_keys: Vec<String> = map
-                .keys()
-                .filter(|k| k.contains(':'))
-                .cloned()
-                .collect();
+            let urn_keys: Vec<String> = map.keys().filter(|k| k.contains(':')).cloned().collect();
             for key in urn_keys {
                 if key.eq_ignore_ascii_case(ldap_scim_core::model::ENTERPRISE_USER_SCHEMA) {
                     let value = map
                         .remove(&key)
                         .expect("la clé vient d'être lue dans ce objet");
-                    enterprise = Some(
-                        serde_json::from_value(value).map_err(|e| {
-                            ScimError::invalid_value(format!(
-                                "invalid enterprise extension payload: {e}"
-                            ))
-                        })?,
-                    );
+                    enterprise = Some(serde_json::from_value(value).map_err(|e| {
+                        ScimError::invalid_value(format!(
+                            "invalid enterprise extension payload: {e}"
+                        ))
+                    })?);
                 } else {
-                    return Err(ScimError::invalid_value(format!(
-                        "unknown field: {key}"
-                    )));
+                    return Err(ScimError::invalid_value(format!("unknown field: {key}")));
                 }
             }
         }
@@ -200,9 +192,9 @@ impl UserPayload {
             .into_iter()
             .map(|e| {
                 Ok(Email {
-                    value: e.value.ok_or_else(|| {
-                        ScimError::invalid_value("emails.value is required.")
-                    })?,
+                    value: e
+                        .value
+                        .ok_or_else(|| ScimError::invalid_value("emails.value is required."))?,
                     email_type: e.email_type,
                     primary: e.primary,
                 })
@@ -224,7 +216,10 @@ impl UserPayload {
                         .map_err(|_| {
                             ScimError::invalid_value("manager.value must be a valid UUID.")
                         })?;
-                        Ok::<ManagerRef, ScimError>(ManagerRef { value, display: None })
+                        Ok::<ManagerRef, ScimError>(ManagerRef {
+                            value,
+                            display: None,
+                        })
                     })
                     .transpose()?;
                 Some(EnterpriseUser {
@@ -392,9 +387,9 @@ impl PatchRequest {
                     Some("remove") => Ok(ldap_scim_core::PatchOp::Remove { path }),
                     Some("add") => Ok(ldap_scim_core::PatchOp::Add {
                         path,
-                        value: operation
-                            .value
-                            .ok_or_else(|| ScimError::invalid_value("value is required for add."))?,
+                        value: operation.value.ok_or_else(|| {
+                            ScimError::invalid_value("value is required for add.")
+                        })?,
                     }),
                     Some("replace") => Ok(ldap_scim_core::PatchOp::Replace {
                         path,

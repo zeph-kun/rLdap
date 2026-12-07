@@ -138,101 +138,109 @@ impl GroupState {
     }
 }
 
-    pub(super) async fn patch_user(dir: &PgDirectory, id: Uuid, ops: Vec<PatchOp>) -> Result<User, DirectoryError> {
-        // RFC 7644 §3.5.2 + SPEC M2 : atomique. La ligne est verrouillée
-        // FOR UPDATE, les opérations s'appliquent en mémoire, l'état final
-        // est écrit en une fois ; toute erreur (d'opération ou d'écriture)
-        // fait rouler la transaction back : aucune opération appliquée.
-        let mut tx = dir.pool.begin().await?;
-        let row = sqlx::query(
-            "SELECT external_id, user_name, formatted_name, family_name, given_name, \
+pub(super) async fn patch_user(
+    dir: &PgDirectory,
+    id: Uuid,
+    ops: Vec<PatchOp>,
+) -> Result<User, DirectoryError> {
+    // RFC 7644 §3.5.2 + SPEC M2 : atomique. La ligne est verrouillée
+    // FOR UPDATE, les opérations s'appliquent en mémoire, l'état final
+    // est écrit en une fois ; toute erreur (d'opération ou d'écriture)
+    // fait rouler la transaction back : aucune opération appliquée.
+    let mut tx = dir.pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT external_id, user_name, formatted_name, family_name, given_name, \
              display_name, emails, active, password_hash, employee_number, department, \
              manager_id FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Err(DirectoryError::NotFound); // tx abandonnée => rollback
+    };
+    let current_hash: Option<String> = row.get("password_hash");
+    let mut state = user_state_from_row(&row);
+    // Sémantique RFC 7644 §3.5.2 dans `core::patch` : l'état est
+    // modifié en mémoire, persisté en une requête (atomicité).
+    patch::apply_user_ops(&mut state, &ops)?;
+    if !ops.is_empty() {
+        let password_hash = password_hash_of(&state.password, current_hash)?;
+        state.write(&mut tx, id, &password_hash).await?;
+        // M6 : audit dans la même transaction que l'écriture ; un
+        // PATCH en échec (erreur d'opération ou d'écriture) ne laisse
+        // AUCUNE trace d'audit, la transaction roule back entière.
+        audit_write(
+            &mut tx,
+            "patch",
+            "user",
+            id,
+            Some(serde_json::json!({
+                "userName": state.user_name,
+                "ops": ops.len(),
+            })),
         )
+        .await?;
+        // A2 : l'annonce part avec l'écriture, dans la même transaction.
+        notify(&mut tx, "user", id, "upsert").await?;
+    }
+    tx.commit().await?;
+    tracing::info!(
+        resource = "User", id = %id, operation = "patch", ops = ops.len(),
+        "utilisateur patché"
+    );
+    dir.get_user(id).await?.ok_or(DirectoryError::NotFound)
+}
+
+pub(super) async fn patch_group(
+    dir: &PgDirectory,
+    id: Uuid,
+    ops: Vec<PatchOp>,
+) -> Result<Group, DirectoryError> {
+    // Atomique comme patch_user : FOR UPDATE, état en mémoire, une seule
+    // réécriture (ligne + membership exacte) avant commit.
+    let mut tx = dir.pool.begin().await?;
+    let row = sqlx::query("SELECT external_id, display_name FROM groups WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(row) = row else {
-            return Err(DirectoryError::NotFound); // tx abandonnée => rollback
-        };
-        let current_hash: Option<String> = row.get("password_hash");
-        let mut state = user_state_from_row(&row);
-        // Sémantique RFC 7644 §3.5.2 dans `core::patch` : l'état est
-        // modifié en mémoire, persisté en une requête (atomicité).
-        patch::apply_user_ops(&mut state, &ops)?;
-        if !ops.is_empty() {
-            let password_hash = password_hash_of(&state.password, current_hash)?;
-            state.write(&mut tx, id, &password_hash).await?;
-            // M6 : audit dans la même transaction que l'écriture ; un
-            // PATCH en échec (erreur d'opération ou d'écriture) ne laisse
-            // AUCUNE trace d'audit, la transaction roule back entière.
-            audit_write(
-                &mut tx,
-                "patch",
-                "user",
-                id,
-                Some(serde_json::json!({
-                    "userName": state.user_name,
-                    "ops": ops.len(),
-                })),
-            )
-            .await?;
-            // A2 : l'annonce part avec l'écriture, dans la même transaction.
-            notify(&mut tx, "user", id, "upsert").await?;
-        }
-        tx.commit().await?;
-        tracing::info!(
-            resource = "User", id = %id, operation = "patch", ops = ops.len(),
-            "utilisateur patché"
-        );
-        dir.get_user(id).await?.ok_or(DirectoryError::NotFound)
-    }
-
-    pub(super) async fn patch_group(dir: &PgDirectory, id: Uuid, ops: Vec<PatchOp>) -> Result<Group, DirectoryError> {
-        // Atomique comme patch_user : FOR UPDATE, état en mémoire, une seule
-        // réécriture (ligne + membership exacte) avant commit.
-        let mut tx = dir.pool.begin().await?;
-        let row = sqlx::query("SELECT external_id, display_name FROM groups WHERE id = $1 FOR UPDATE")
+    let Some(row) = row else {
+        return Err(DirectoryError::NotFound);
+    };
+    let members: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM memberships WHERE group_id = $1")
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
-        let Some(row) = row else {
-            return Err(DirectoryError::NotFound);
-        };
-        let members: Vec<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM memberships WHERE group_id = $1")
-                .bind(id)
-                .fetch_all(&mut *tx)
-                .await?;
-        let mut state = GroupState {
-            external_id: row.get("external_id"),
-            display_name: row.get("display_name"),
-            members,
-        };
-        // Sémantique RFC 7644 §3.5.2 dans `core::patch` (mêmes règles que
-        // `patch_user` : état en mémoire, une réécriture avant commit).
-        patch::apply_group_ops(&mut state, &ops)?;
-        if !ops.is_empty() {
-            state.write(&mut tx, id).await?;
-            // M6 : audit dans la même transaction que l'écriture.
-            audit_write(
-                &mut tx,
-                "patch",
-                "group",
-                id,
-                Some(serde_json::json!({
-                    "displayName": state.display_name,
-                    "ops": ops.len(),
-                })),
-            )
-            .await?;
-            // A2 : l'annonce part avec l'écriture, dans la même transaction.
-            notify(&mut tx, "group", id, "upsert").await?;
-        }
-        tx.commit().await?;
-        tracing::info!(
-            resource = "Group", id = %id, operation = "patch", ops = ops.len(),
-            "groupe patché"
-        );
-        dir.get_group(id).await?.ok_or(DirectoryError::NotFound)
+    let mut state = GroupState {
+        external_id: row.get("external_id"),
+        display_name: row.get("display_name"),
+        members,
+    };
+    // Sémantique RFC 7644 §3.5.2 dans `core::patch` (mêmes règles que
+    // `patch_user` : état en mémoire, une réécriture avant commit).
+    patch::apply_group_ops(&mut state, &ops)?;
+    if !ops.is_empty() {
+        state.write(&mut tx, id).await?;
+        // M6 : audit dans la même transaction que l'écriture.
+        audit_write(
+            &mut tx,
+            "patch",
+            "group",
+            id,
+            Some(serde_json::json!({
+                "displayName": state.display_name,
+                "ops": ops.len(),
+            })),
+        )
+        .await?;
+        // A2 : l'annonce part avec l'écriture, dans la même transaction.
+        notify(&mut tx, "group", id, "upsert").await?;
     }
+    tx.commit().await?;
+    tracing::info!(
+        resource = "Group", id = %id, operation = "patch", ops = ops.len(),
+        "groupe patché"
+    );
+    dir.get_group(id).await?.ok_or(DirectoryError::NotFound)
+}

@@ -331,11 +331,15 @@ mod tests {
             Target::Base
         );
         assert_eq!(
-            Dn::parse("ou=people,dc=example,dc=org").unwrap().classify(&base),
+            Dn::parse("ou=people,dc=example,dc=org")
+                .unwrap()
+                .classify(&base),
             Target::PeopleOu
         );
         assert_eq!(
-            Dn::parse("ou=groups,dc=example,dc=org").unwrap().classify(&base),
+            Dn::parse("ou=groups,dc=example,dc=org")
+                .unwrap()
+                .classify(&base),
             Target::GroupsOu
         );
         assert_eq!(
@@ -394,12 +398,23 @@ mod tests {
         // après re-parsing (round-trip complet).
         let value = "Doe, John \"JD\" <boss>";
         let dn = Dn::user(value, &base);
-        let expected = format!("uid={},ou=people,dc=example,dc=org", escape_rdn_value(value));
+        let expected = format!(
+            "uid={},ou=people,dc=example,dc=org",
+            escape_rdn_value(value)
+        );
         assert_eq!(dn.to_string(), expected);
         let re = Dn::parse(&dn.to_string()).unwrap();
         assert_eq!(re, dn, "parse ∘ display = identité");
-        assert_eq!(re.to_string(), dn.to_string(), "display ∘ parse ∘ display = idempotent");
-        assert_eq!(re.rdns()[0].value, value, "la valeur stockée est déséchappée");
+        assert_eq!(
+            re.to_string(),
+            dn.to_string(),
+            "display ∘ parse ∘ display = idempotent"
+        );
+        assert_eq!(
+            re.rdns()[0].value,
+            value,
+            "la valeur stockée est déséchappée"
+        );
 
         // Même chose côté groupes.
         let g = Dn::group("dev ops", &base);
@@ -446,10 +461,9 @@ mod tests {
         assert!(dn.ends_with(&base));
         assert!(dn.ends_with(&Dn::parse("ou=people,DC=example,DC=org").unwrap()));
         assert!(!dn.ends_with(&Dn::parse("dc=example,dc=com").unwrap()));
-        assert!(!dn.ends_with(&Dn::parse(
-            "uid=alice,ou=people,dc=example,dc=org,dc=plus"
-        )
-        .unwrap()));
+        assert!(
+            !dn.ends_with(&Dn::parse("uid=alice,ou=people,dc=example,dc=org,dc=plus").unwrap())
+        );
         // Tout DN se termine par le DN vide (suffixe implicite).
         assert!(dn.ends_with(&Dn::root()));
 
@@ -457,11 +471,7 @@ mod tests {
         let ancestors: Vec<String> = dn.ancestors().map(|a| a.to_string()).collect();
         assert_eq!(
             ancestors,
-            [
-                "ou=people,dc=example,dc=org",
-                "dc=example,dc=org",
-                "dc=org",
-            ]
+            ["ou=people,dc=example,dc=org", "dc=example,dc=org", "dc=org",]
         );
         // Le DN vide n'a pas d'ancêtre.
         assert_eq!(Dn::root().ancestors().count(), 0);

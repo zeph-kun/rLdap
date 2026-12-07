@@ -27,8 +27,16 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_cache";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_cache"
+);
 
 static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -42,9 +50,9 @@ async fn locked() -> tokio::sync::MutexGuard<'static, ()> {
 /// repositionnées (le seed insère des numéros fixes sans les consommer).
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_cache")
             .execute(&admin)
             .await;
@@ -227,7 +235,12 @@ async fn equivalence_champ_par_champ_avec_pg_apres_ecritures_via_le_cache() {
             "get_user_by_user_name({query})"
         );
         assert_eq!(
-            cache.get_user_by_user_name(&query).await.unwrap().unwrap().id,
+            cache
+                .get_user_by_user_name(&query)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             zulu.id
         );
     }
@@ -289,21 +302,31 @@ async fn pagination_meme_semantique_que_pg_les_cas_limites_inclus() {
     let (pool, cache) = cache().await;
 
     for i in 0..4 {
-        cache.create_user(user_input(&unique(&format!("page-u{i}")))).await.unwrap();
+        cache
+            .create_user(user_input(&unique(&format!("page-u{i}"))))
+            .await
+            .unwrap();
     }
     for i in 0..3 {
-        cache.create_group(group_input(&unique(&format!("page-g{i}")))).await.unwrap();
+        cache
+            .create_group(group_input(&unique(&format!("page-g{i}"))))
+            .await
+            .unwrap();
     }
     let pg = PgDirectory::new(pool.clone());
 
-    let total = cache.list_users(PageReq::new(1, 0)).await.unwrap().total_results;
+    let total = cache
+        .list_users(PageReq::new(1, 0))
+        .await
+        .unwrap()
+        .total_results;
     for req in [
         PageReq::new(1, 2),
-        PageReq::new(0, 2),   // start_index < 1 => page 1
-        PageReq::new(-5, 3),  // idem, négatif
-        PageReq::new(1, 0),   // count = 0 => aucun item, total exact
-        PageReq::new(0, 0),   // les deux cas limites combinés
-        PageReq::new(2, 1),   // la page 2 n répète pas la page 1
+        PageReq::new(0, 2),             // start_index < 1 => page 1
+        PageReq::new(-5, 3),            // idem, négatif
+        PageReq::new(1, 0),             // count = 0 => aucun item, total exact
+        PageReq::new(0, 0),             // les deux cas limites combinés
+        PageReq::new(2, 1),             // la page 2 n répète pas la page 1
         PageReq::new(total + 1000, 10), // au-delà de la fin => vide + total
         PageReq::new(1, 1000),
     ] {
@@ -367,7 +390,10 @@ async fn write_through_create_est_visible_dans_la_ram() {
 
     // POSIX attribué à la création : servi depuis l'entrée RAM.
     let posix = cache.get_posix_account(created.id).await.unwrap().unwrap();
-    assert_eq!(posix.home_directory.as_deref(), Some(format!("/home/{name}").as_str()));
+    assert_eq!(
+        posix.home_directory.as_deref(),
+        Some(format!("/home/{name}").as_str())
+    );
     assert_eq!(posix.uid_number, posix.gid_number);
 
     // Le groupe créé via le cache apparaît dans les deux sens : le
@@ -406,8 +432,14 @@ async fn write_through_rename_deplace_l_index_user_name_et_restaure_les_groupes(
     // Un membre « aaa » avant « zzz » : le renommage vers « zzzz » doit
     // le déplacer APRÈS « zzz » dans Group.members (ordre = user_name
     // brut, comme ORDER BY u.user_name côté pg ; « wt-zzz- » < « wt-zzzz- »).
-    let aaa = cache.create_user(user_input(&unique("wt-aaa"))).await.unwrap();
-    let zzz = cache.create_user(user_input(&unique("wt-zzz"))).await.unwrap();
+    let aaa = cache
+        .create_user(user_input(&unique("wt-aaa")))
+        .await
+        .unwrap();
+    let zzz = cache
+        .create_user(user_input(&unique("wt-zzz")))
+        .await
+        .unwrap();
     let g = cache
         .create_group(GroupInput {
             members: vec![member(aaa.id), member(zzz.id)],
@@ -511,8 +543,14 @@ async fn write_through_delete_user_le_retire_de_tout_en_ram() {
     let (pool, cache) = cache().await;
     let pg = PgDirectory::new(pool.clone());
 
-    let u1 = cache.create_user(user_input(&unique("wt-del1"))).await.unwrap();
-    let u2 = cache.create_user(user_input(&unique("wt-del2"))).await.unwrap();
+    let u1 = cache
+        .create_user(user_input(&unique("wt-del1")))
+        .await
+        .unwrap();
+    let u2 = cache
+        .create_user(user_input(&unique("wt-del2")))
+        .await
+        .unwrap();
     let g1name = unique("wt-del-team1");
     let g2name = unique("wt-del-team2");
     let g1 = cache
@@ -535,18 +573,28 @@ async fn write_through_delete_user_le_retire_de_tout_en_ram() {
 
     // Disparu par id, par nom, et côté POSIX.
     assert!(cache.get_user(u1.id).await.unwrap().is_none());
-    assert!(cache.get_user_by_user_name(&u1.user_name).await.unwrap().is_none());
+    assert!(
+        cache
+            .get_user_by_user_name(&u1.user_name)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(cache.get_posix_account(u1.id).await.unwrap().is_none());
-    assert!(cache
-        .get_posix_accounts(&[u1.id, u2.id])
-        .await
-        .unwrap()
-        .contains_key(&u2.id));
-    assert!(!cache
-        .get_posix_accounts(&[u1.id, u2.id])
-        .await
-        .unwrap()
-        .contains_key(&u1.id));
+    assert!(
+        cache
+            .get_posix_accounts(&[u1.id, u2.id])
+            .await
+            .unwrap()
+            .contains_key(&u2.id)
+    );
+    assert!(
+        !cache
+            .get_posix_accounts(&[u1.id, u2.id])
+            .await
+            .unwrap()
+            .contains_key(&u1.id)
+    );
 
     // Disparu des members de TOUS les groupes RAM ; u2 reste en place.
     let got_g1 = cache.get_group(g1.id).await.unwrap().unwrap();
@@ -574,7 +622,10 @@ async fn write_through_delete_user_le_retire_de_tout_en_ram() {
     );
 
     // Double suppression => NotFound (déléguée à pg).
-    assert!(matches!(cache.delete_user(u1.id).await, Err(DirectoryError::NotFound)));
+    assert!(matches!(
+        cache.delete_user(u1.id).await,
+        Err(DirectoryError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -583,9 +634,18 @@ async fn write_through_group_suivent_les_deltas_de_membres() {
     let (pool, cache) = cache().await;
     let pg = PgDirectory::new(pool.clone());
 
-    let u1 = cache.create_user(user_input(&unique("wt-g1"))).await.unwrap();
-    let u2 = cache.create_user(user_input(&unique("wt-g2"))).await.unwrap();
-    let u3 = cache.create_user(user_input(&unique("wt-g3"))).await.unwrap();
+    let u1 = cache
+        .create_user(user_input(&unique("wt-g1")))
+        .await
+        .unwrap();
+    let u2 = cache
+        .create_user(user_input(&unique("wt-g2")))
+        .await
+        .unwrap();
+    let u3 = cache
+        .create_user(user_input(&unique("wt-g3")))
+        .await
+        .unwrap();
 
     // create_group [u1, u2].
     let g = cache
@@ -619,8 +679,14 @@ async fn write_through_group_suivent_les_deltas_de_membres() {
         )
         .await
         .unwrap();
-    assert!(!belongs_to_group(&cache, u1.id, g.id).await, "u1 retiré de l'index inverse");
-    assert!(belongs_to_group(&cache, u3.id, g.id).await, "u3 ajouté à l'index inverse");
+    assert!(
+        !belongs_to_group(&cache, u1.id, g.id).await,
+        "u1 retiré de l'index inverse"
+    );
+    assert!(
+        belongs_to_group(&cache, u3.id, g.id).await,
+        "u3 ajouté à l'index inverse"
+    );
     assert_eq!(
         cache.get_group(g.id).await.unwrap().unwrap(),
         pg.get_group(g.id).await.unwrap().unwrap()
@@ -645,8 +711,14 @@ async fn write_through_group_suivent_les_deltas_de_membres() {
     cache.delete_group(g.id).await.unwrap();
     assert!(cache.get_group(g.id).await.unwrap().is_none());
     let got_u1 = cache.get_user(u1.id).await.unwrap().unwrap();
-    assert!(got_u1.groups.is_empty(), "user.groups vidé après delete_group");
-    assert!(matches!(cache.delete_group(g.id).await, Err(DirectoryError::NotFound)));
+    assert!(
+        got_u1.groups.is_empty(),
+        "user.groups vidé après delete_group"
+    );
+    assert!(matches!(
+        cache.delete_group(g.id).await,
+        Err(DirectoryError::NotFound)
+    ));
 }
 
 // ------------------------------------------- 4. suppression puis re-création
@@ -666,8 +738,14 @@ async fn delete_puis_recreation_du_meme_user_name_ne_ressuscite_rien() {
     assert_ne!(second.id, first.id);
 
     let by_name = cache.get_user_by_user_name(&name).await.unwrap().unwrap();
-    assert_eq!(by_name.id, second.id, "l'index lower() pointe vers la nouvelle entrée");
-    assert!(cache.get_user(first.id).await.unwrap().is_none(), "l'ancien id est mort");
+    assert_eq!(
+        by_name.id, second.id,
+        "l'index lower() pointe vers la nouvelle entrée"
+    );
+    assert!(
+        cache.get_user(first.id).await.unwrap().is_none(),
+        "l'ancien id est mort"
+    );
 
     // Un seul « name » dans la liste RAM, et identique à pg.
     assert_pages_equal(
@@ -685,7 +763,10 @@ async fn delete_puis_recreation_du_meme_user_name_ne_ressuscite_rien() {
     let third = cache.create_user(user_input(&cased)).await.unwrap();
     let found = cache.get_user_by_user_name(&name).await.unwrap().unwrap();
     assert_eq!(found.id, third.id, "recherche insensible à la casse");
-    assert!(matches!(cache.create_user(user_input(&name)).await, Err(DirectoryError::Uniqueness(_))));
+    assert!(matches!(
+        cache.create_user(user_input(&name)).await,
+        Err(DirectoryError::Uniqueness(_))
+    ));
 }
 
 // -------------------------------------------------------------- 5. reload
@@ -708,7 +789,10 @@ async fn reload_reflete_les_changements_faits_en_sql_derriere_le_dos_du_cache() 
         .unwrap();
     assert!(cache.get_user(ghost_id).await.unwrap().is_none());
     assert!(cache.get_user_by_user_name(&ghost).await.unwrap().is_none());
-    assert!(pg.get_user(ghost_id).await.unwrap().is_some(), "pg voit le fantôme");
+    assert!(
+        pg.get_user(ghost_id).await.unwrap().is_some(),
+        "pg voit le fantôme"
+    );
 
     // reload() : le fantôme entre dans les index, cohérent avec pg.
     cache.reload().await.unwrap();
@@ -723,16 +807,28 @@ async fn reload_reflete_les_changements_faits_en_sql_derriere_le_dos_du_cache() 
 
     // DELETE direct d'un utilisateur créé via le cache : périmé en RAM
     // jusqu'au reload.
-    let victim = cache.create_user(user_input(&unique("victim"))).await.unwrap();
+    let victim = cache
+        .create_user(user_input(&unique("victim")))
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(victim.id)
         .execute(&pool)
         .await
         .unwrap();
-    assert!(cache.get_user(victim.id).await.unwrap().is_some(), "périmé tant que pas rechargé");
+    assert!(
+        cache.get_user(victim.id).await.unwrap().is_some(),
+        "périmé tant que pas rechargé"
+    );
     cache.reload().await.unwrap();
     assert!(cache.get_user(victim.id).await.unwrap().is_none());
-    assert!(cache.get_user_by_user_name(&victim.user_name).await.unwrap().is_none());
+    assert!(
+        cache
+            .get_user_by_user_name(&victim.user_name)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Les listes rechargées redeviennent équivalentes à pg.
     assert_pages_equal(
@@ -751,14 +847,19 @@ async fn deux_clones_partagent_le_meme_etat_interne() {
 
     // Le clone partage l'état : une écriture via A est visible via B.
     let view_b = cache.clone();
-    let written_by_a = cache.create_user(user_input(&unique("clone-a"))).await.unwrap();
+    let written_by_a = cache
+        .create_user(user_input(&unique("clone-a")))
+        .await
+        .unwrap();
     let seen_by_b = view_b.get_user(written_by_a.id).await.unwrap().unwrap();
     assert_eq!(seen_by_b, written_by_a);
-    assert!(view_b
-        .get_user_by_user_name(&written_by_a.user_name)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        view_b
+            .get_user_by_user_name(&written_by_a.user_name)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // Et dans l'autre sens : une écriture via B est visible via A.
     let g = view_b
@@ -777,8 +878,16 @@ async fn deux_clones_partagent_le_meme_etat_interne() {
     );
 
     // Même total des deux côtés (même état, pas deux copies).
-    let total_a = cache.list_users(PageReq::new(1, 0)).await.unwrap().total_results;
-    let total_b = view_b.list_users(PageReq::new(1, 0)).await.unwrap().total_results;
+    let total_a = cache
+        .list_users(PageReq::new(1, 0))
+        .await
+        .unwrap()
+        .total_results;
+    let total_b = view_b
+        .list_users(PageReq::new(1, 0))
+        .await
+        .unwrap()
+        .total_results;
     assert_eq!(total_a, total_b);
 }
 
@@ -811,7 +920,10 @@ async fn lectures_concurrentes_pendant_les_ecritures_sans_deadlock() {
         readers.push(tokio::spawn(async move {
             for i in 0..25 {
                 for id in &ids {
-                    assert!(c.get_user(*id).await.unwrap().is_some(), "lecteur {r} itération {i}");
+                    assert!(
+                        c.get_user(*id).await.unwrap().is_some(),
+                        "lecteur {r} itération {i}"
+                    );
                 }
                 for n in &names {
                     assert!(c.get_user_by_user_name(n).await.unwrap().is_some());
@@ -914,33 +1026,69 @@ async fn sw_displayname_insensible_a_la_casse_ram_et_pg_toujours_daccord() {
 
     // Préfixe en MINUSCULES : les deux groupes, pas l'autre — et le RAM
     // d'accord avec le PG (total_results compris).
-    let ram = cache.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
-    let sql = pg.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
-    assert_eq!(ids_in(&ram), expected, "RAM : préfixe minuscule trouve tout");
-    assert_eq!(ram.total_results, sql.total_results, "total RAM == total SQL");
+    let ram = cache
+        .list_groups_filtered(&sw, PageReq::new(1, 1000))
+        .await
+        .unwrap();
+    let sql = pg
+        .list_groups_filtered(&sw, PageReq::new(1, 1000))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_in(&ram),
+        expected,
+        "RAM : préfixe minuscule trouve tout"
+    );
+    assert_eq!(
+        ram.total_results, sql.total_results,
+        "total RAM == total SQL"
+    );
 
     // Préfixe en MAJUSCULES : même sémantique (lower des deux côtés).
-    let sw_upper = ScimFilter::Sw(
-        path("displayname"),
-        ScimValue::Str(prefix.to_uppercase()),
+    let sw_upper = ScimFilter::Sw(path("displayname"), ScimValue::Str(prefix.to_uppercase()));
+    let ram = cache
+        .list_groups_filtered(&sw_upper, PageReq::new(1, 1000))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_in(&ram),
+        expected,
+        "RAM : préfixe majuscule trouve tout"
     );
-    let ram = cache.list_groups_filtered(&sw_upper, PageReq::new(1, 1000)).await.unwrap();
-    assert_eq!(ids_in(&ram), expected, "RAM : préfixe majuscule trouve tout");
 
     // Renommage de g1 : l'ancienne clé lower disparaît de la plage.
     cache
         .replace_group(g1.id, group_input(&format!("Renamed{tag}Alpha")))
         .await
         .unwrap();
-    let ram = cache.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
-    let sql = pg.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
-    assert_eq!(ids_in(&ram), vec![g2.id], "RAM : g1 renommé sort de la plage");
-    assert_eq!(ram.total_results, sql.total_results, "total RAM == total SQL après renommage");
+    let ram = cache
+        .list_groups_filtered(&sw, PageReq::new(1, 1000))
+        .await
+        .unwrap();
+    let sql = pg
+        .list_groups_filtered(&sw, PageReq::new(1, 1000))
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_in(&ram),
+        vec![g2.id],
+        "RAM : g1 renommé sort de la plage"
+    );
+    assert_eq!(
+        ram.total_results, sql.total_results,
+        "total RAM == total SQL après renommage"
+    );
 
     // Suppression de g2 : plage vide.
     cache.delete_group(g2.id).await.unwrap();
-    let ram = cache.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
-    assert!(ram.items.is_empty() && ram.total_results == 0, "RAM : plage vide après delete");
+    let ram = cache
+        .list_groups_filtered(&sw, PageReq::new(1, 1000))
+        .await
+        .unwrap();
+    assert!(
+        ram.items.is_empty() && ram.total_results == 0,
+        "RAM : plage vide après delete"
+    );
 
     cache.delete_group(g1.id).await.unwrap();
     cache.delete_group(_other.id).await.unwrap();
@@ -968,12 +1116,32 @@ async fn load_avec_home_directory_null_ne_panique_pas() {
     .unwrap();
 
     // Le chargement complet (eager load) ne doit pas paniquer.
-    let reloaded = CachedDirectory::load(PgDirectory::new(pool.clone())).await.unwrap();
+    let reloaded = CachedDirectory::load(PgDirectory::new(pool.clone()))
+        .await
+        .unwrap();
     let page = reloaded.list_users(PageReq::new(1, 1000)).await.unwrap();
-    assert!(page.items.iter().any(|u| u.user_name == name), "l'utilisateur est listé");
-    let u = reloaded.get_user_by_user_name(&name).await.unwrap().expect("présent");
-    let posix = reloaded.get_posix_account(u.id).await.unwrap().expect("uid/gid présents => posix");
-    assert_eq!(posix.home_directory, None, "home_directory NULL => None, pas de panique");
+    assert!(
+        page.items.iter().any(|u| u.user_name == name),
+        "l'utilisateur est listé"
+    );
+    let u = reloaded
+        .get_user_by_user_name(&name)
+        .await
+        .unwrap()
+        .expect("présent");
+    let posix = reloaded
+        .get_posix_account(u.id)
+        .await
+        .unwrap()
+        .expect("uid/gid présents => posix");
+    assert_eq!(
+        posix.home_directory, None,
+        "home_directory NULL => None, pas de panique"
+    );
 
-    sqlx::query("DELETE FROM users WHERE user_name = $1").bind(&name).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM users WHERE user_name = $1")
+        .bind(&name)
+        .execute(&pool)
+        .await
+        .unwrap();
 }

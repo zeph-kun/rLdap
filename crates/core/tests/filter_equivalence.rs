@@ -20,16 +20,24 @@ use ldap_scim_core::model::{Email, GroupInput, MemberRef, UserInput};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_equiv";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_equiv"
+);
 
 static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_equiv")
             .execute(&admin)
             .await;
@@ -146,7 +154,11 @@ async fn populate<D: Directory>(dir: &D, s: &str) -> Fix {
         display_name: name,
         members: members
             .into_iter()
-            .map(|value| MemberRef { value, display: None, ref_: None })
+            .map(|value| MemberRef {
+                value,
+                display: None,
+                ref_: None,
+            })
             .collect(),
     };
     let eng = dir
@@ -158,11 +170,21 @@ async fn populate<D: Directory>(dir: &D, s: &str) -> Fix {
         .await
         .unwrap();
 
-    Fix { alice: alice.id, bob: bob.id, carol: carol.id, dave: dave.id, eng: eng.id, sales: sales.id }
+    Fix {
+        alice: alice.id,
+        bob: bob.id,
+        carol: carol.id,
+        dave: dave.id,
+        eng: eng.id,
+        sales: sales.id,
+    }
 }
 
 fn page() -> PageReq {
-    PageReq { start_index: 1, count: 100 }
+    PageReq {
+        start_index: 1,
+        count: 100,
+    }
 }
 
 /// Compare les réponses des deux adapters pour un filtre : soit les deux
@@ -186,7 +208,16 @@ async fn assert_users_equiv(
     let mut pg_err = None;
     let mut start = 1i64;
     loop {
-        match pg.list_users_filtered(&pg_f, PageReq { start_index: start, count: 100 }).await {
+        match pg
+            .list_users_filtered(
+                &pg_f,
+                PageReq {
+                    start_index: start,
+                    count: 100,
+                },
+            )
+            .await
+        {
             Ok(p) => {
                 let n = p.items.len() as i64;
                 pg_items.extend(p.items);
@@ -238,7 +269,16 @@ async fn assert_groups_equiv(
     let mut pg_err = None;
     let mut start = 1i64;
     loop {
-        match pg.list_groups_filtered(&pg_f, PageReq { start_index: start, count: 100 }).await {
+        match pg
+            .list_groups_filtered(
+                &pg_f,
+                PageReq {
+                    start_index: start,
+                    count: 100,
+                },
+            )
+            .await
+        {
             Ok(p) => {
                 let n = p.items.len() as i64;
                 pg_items.extend(p.items);
@@ -290,33 +330,96 @@ async fn filtres_users_liste_blanche() {
     // (filtre pour pg, filtre pour le fake) — identiques sauf UUIDs.
     let cases: Vec<(String, String)> = vec![
         // ---- caseIgnore : eq / co / sw sans la casse
-        (format!(r#"userName eq "ALICE-{s}""#), format!(r#"userName eq "ALICE-{s}""#)),
-        (format!(r#"userName co "ICE-{s}""#), format!(r#"userName co "ICE-{s}""#)),
-        (r#"userName sw "AL""#.to_string(), r#"userName sw "AL""#.to_string()),
-        (r#"userName sw "zzz""#.to_string(), r#"userName sw "zzz""#.to_string()),
+        (
+            format!(r#"userName eq "ALICE-{s}""#),
+            format!(r#"userName eq "ALICE-{s}""#),
+        ),
+        (
+            format!(r#"userName co "ICE-{s}""#),
+            format!(r#"userName co "ICE-{s}""#),
+        ),
+        (
+            r#"userName sw "AL""#.to_string(),
+            r#"userName sw "AL""#.to_string(),
+        ),
+        (
+            r#"userName sw "zzz""#.to_string(),
+            r#"userName sw "zzz""#.to_string(),
+        ),
         // ---- caseExact : externalId / employeeNumber binaires
-        (format!(r#"externalId eq "ext-alice-{s}""#), format!(r#"externalId eq "ext-alice-{s}""#)),
-        (format!(r#"externalId eq "EXT-ALICE-{s}""#), format!(r#"externalId eq "EXT-ALICE-{s}""#)),
-        (r#"externalId co "alice""#.to_string(), r#"externalId co "alice""#.to_string()),
-        (format!(r#"employeeNumber eq "E-42-{s}""#), format!(r#"employeeNumber eq "E-42-{s}""#)),
-        (format!(r#"employeeNumber eq "e-42-{s}""#), format!(r#"employeeNumber eq "e-42-{s}""#)),
+        (
+            format!(r#"externalId eq "ext-alice-{s}""#),
+            format!(r#"externalId eq "ext-alice-{s}""#),
+        ),
+        (
+            format!(r#"externalId eq "EXT-ALICE-{s}""#),
+            format!(r#"externalId eq "EXT-ALICE-{s}""#),
+        ),
+        (
+            r#"externalId co "alice""#.to_string(),
+            r#"externalId co "alice""#.to_string(),
+        ),
+        (
+            format!(r#"employeeNumber eq "E-42-{s}""#),
+            format!(r#"employeeNumber eq "E-42-{s}""#),
+        ),
+        (
+            format!(r#"employeeNumber eq "e-42-{s}""#),
+            format!(r#"employeeNumber eq "e-42-{s}""#),
+        ),
         // ---- booléens
         (r#"active eq true"#.into(), r#"active eq true"#.into()),
         (r#"active eq false"#.into(), r#"active eq false"#.into()),
         // ---- champs texte
-        (format!(r#"displayName eq "alice display {s}""#), format!(r#"displayName eq "alice display {s}""#)),
-        (r#"displayName co "DISPLAY""#.to_string(), r#"displayName co "DISPLAY""#.to_string()),
-        (r#"name.formatted sw "Alice""#.to_string(), r#"name.formatted sw "Alice""#.to_string()),
-        (r#"name.givenName co "li""#.to_string(), r#"name.givenName co "li""#.to_string()),
-        (r#"name.familyName eq "doe""#.into(), r#"name.familyName eq "doe""#.into()),
-        (r#"department eq "engineering""#.to_string(), r#"department eq "engineering""#.to_string()),
-        (r#"department sw "ENG""#.to_string(), r#"department sw "ENG""#.to_string()),
+        (
+            format!(r#"displayName eq "alice display {s}""#),
+            format!(r#"displayName eq "alice display {s}""#),
+        ),
+        (
+            r#"displayName co "DISPLAY""#.to_string(),
+            r#"displayName co "DISPLAY""#.to_string(),
+        ),
+        (
+            r#"name.formatted sw "Alice""#.to_string(),
+            r#"name.formatted sw "Alice""#.to_string(),
+        ),
+        (
+            r#"name.givenName co "li""#.to_string(),
+            r#"name.givenName co "li""#.to_string(),
+        ),
+        (
+            r#"name.familyName eq "doe""#.into(),
+            r#"name.familyName eq "doe""#.into(),
+        ),
+        (
+            r#"department eq "engineering""#.to_string(),
+            r#"department eq "engineering""#.to_string(),
+        ),
+        (
+            r#"department sw "ENG""#.to_string(),
+            r#"department sw "ENG""#.to_string(),
+        ),
         // ---- emails : EXISTS autonomes (éléments indépendants)
-        (r#"emails.value co "CORP""#.into(), r#"emails.value co "CORP""#.into()),
-        (r#"emails.type eq "work""#.into(), r#"emails.type eq "work""#.into()),
-        (r#"emails.type eq "home""#.into(), r#"emails.type eq "home""#.into()),
-        (r#"emails.primary eq true"#.into(), r#"emails.primary eq true"#.into()),
-        (r#"emails.primary eq false"#.into(), r#"emails.primary eq false"#.into()),
+        (
+            r#"emails.value co "CORP""#.into(),
+            r#"emails.value co "CORP""#.into(),
+        ),
+        (
+            r#"emails.type eq "work""#.into(),
+            r#"emails.type eq "work""#.into(),
+        ),
+        (
+            r#"emails.type eq "home""#.into(),
+            r#"emails.type eq "home""#.into(),
+        ),
+        (
+            r#"emails.primary eq true"#.into(),
+            r#"emails.primary eq true"#.into(),
+        ),
+        (
+            r#"emails.primary eq false"#.into(),
+            r#"emails.primary eq false"#.into(),
+        ),
         // ---- valuePath : TOUTES les conditions sur le MÊME élément
         (
             format!(r#"emails[type eq "work"].value sw "alice-{s}""#),
@@ -398,8 +501,14 @@ async fn filtres_groups_liste_blanche() {
             format!(r#"displayName eq "ENGINEERING-{s}""#),
             format!(r#"displayName eq "ENGINEERING-{s}""#),
         ),
-        (r#"displayName co "GINEER""#.into(), r#"displayName co "GINEER""#.into()),
-        (r#"displayName sw "sales""#.into(), r#"displayName sw "sales""#.into()),
+        (
+            r#"displayName co "GINEER""#.into(),
+            r#"displayName co "GINEER""#.into(),
+        ),
+        (
+            r#"displayName sw "sales""#.into(),
+            r#"displayName sw "sales""#.into(),
+        ),
         (
             format!(r#"externalId eq "ext-engineering-{s}""#),
             format!(r#"externalId eq "ext-engineering-{s}""#),
@@ -453,7 +562,7 @@ async fn filtres_invalides_refuses_identiquement() {
         r#"emails eq "x""#,
         r#"name eq "x""#,
         r#"emails.unknownSub eq "x""#,
-        r#"members.value eq "x""#,       // members n'existe pas côté User
+        r#"members.value eq "x""#, // members n'existe pas côté User
         r#"userName[type eq "work"] eq true"#,
         r#"groups.type eq "x""#,
         r#"emails[type eq "work"].unknown eq true"#,

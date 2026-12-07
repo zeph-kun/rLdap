@@ -4,9 +4,9 @@
 //! les autres agents ; aucune base de données requise — le bind readonly
 //! ne consulte pas le Core, l'annuaire de test est en mémoire.
 
-use ldap3::{LdapConnAsync, LdapConnSettings};
 use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_ldap::{LdapConfig, TlsConfig, serve_tls_with_shutdown, serve_with_shutdown};
+use ldap3::{LdapConnAsync, LdapConnSettings};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,10 +92,9 @@ async fn shutdown_referme_le_listener_ldaps() {
 
     // Le serveur vit : un bind readonly passe en LDAPS.
     let settings = LdapConnSettings::new().set_no_tls_verify(true);
-    let (conn, mut ldap) =
-        LdapConnAsync::with_settings(settings, &format!("ldaps://{addr}"))
-            .await
-            .expect("connexion LDAPS");
+    let (conn, mut ldap) = LdapConnAsync::with_settings(settings, &format!("ldaps://{addr}"))
+        .await
+        .expect("connexion LDAPS");
     ldap3::drive!(conn);
     ldap.simple_bind(RO_DN, RO_PW)
         .await

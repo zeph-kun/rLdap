@@ -4,8 +4,7 @@
 
 use serde::Serialize;
 
-pub(crate) const LIST_RESPONSE: &str =
-    "urn:ietf:params:scim:api:messages:2.0:ListResponse";
+pub(crate) const LIST_RESPONSE: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,11 +20,7 @@ pub(crate) struct ListResponse<T> {
 }
 
 impl<T> ListResponse<T> {
-    pub(crate) fn new(
-        total_results: i64,
-        start_index: i64,
-        items: Vec<T>,
-    ) -> Self {
+    pub(crate) fn new(total_results: i64, start_index: i64, items: Vec<T>) -> Self {
         let items_per_page = items.len();
         Self {
             schemas: [LIST_RESPONSE],

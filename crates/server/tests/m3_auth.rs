@@ -12,7 +12,7 @@
 
 use http_body_util::BodyExt;
 use ldap_scim_core::directory::PgDirectory;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
@@ -21,10 +21,16 @@ const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 /// Token Bearer accepté par le router sous test (M3 : exigé partout).
 const TOKEN: &str = "token-de-test-m3";
 
-const DATABASE_URL_ADMIN: &str =
-    "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const DATABASE_URL_M3: &str =
-    "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_m3";
+const DATABASE_URL_ADMIN: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const DATABASE_URL_M3: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_m3"
+);
 
 const ERROR_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
 
@@ -89,17 +95,17 @@ async fn oneshot(
         }
         None => axum::body::Body::empty(),
     };
-    let response = app
-        .oneshot(builder.body(body).unwrap())
-        .await
-        .unwrap();
+    let response = app.oneshot(builder.body(body).unwrap()).await.unwrap();
     let status = response.status().as_u16();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let json: Value = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            panic!("corps doit être du JSON SCIM : {}", String::from_utf8_lossy(&bytes))
+            panic!(
+                "corps doit être du JSON SCIM : {}",
+                String::from_utf8_lossy(&bytes)
+            )
         })
     };
     (status, json)
@@ -137,7 +143,8 @@ fn assert_error_envelope(expected_status: u16, scim_type: Option<&str>, body: &V
         "schemas[0] doit être le schema Error : {body}"
     );
     assert_eq!(
-        body["status"], json!(expected_status.to_string()),
+        body["status"],
+        json!(expected_status.to_string()),
         "status doit être la chaîne « {expected_status} » : {body}"
     );
     assert!(
@@ -174,10 +181,7 @@ fn urlencode(s: &str) -> String {
 fn sans_last_modified(v: &Value) -> Value {
     let mut copy = v.clone();
     if copy["meta"].is_object() {
-        copy["meta"]
-            .as_object_mut()
-            .unwrap()
-            .remove("lastModified");
+        copy["meta"].as_object_mut().unwrap().remove("lastModified");
     }
     copy
 }
@@ -232,7 +236,8 @@ async fn put_rejoue_le_meme_corps_deux_fois_200_etat_identique() {
     let (status, put2) = request("PUT", &format!("/scim/v2/Users/{id}"), Some(body)).await;
     assert_eq!(status, 200, "rejeu du PUT : 200 : {put2}");
     assert_eq!(
-        sans_last_modified(&put1), sans_last_modified(&put2),
+        sans_last_modified(&put1),
+        sans_last_modified(&put2),
         "l'état renvoyé par les deux PUT doit être identique (hors lastModified)"
     );
 
@@ -281,7 +286,13 @@ async fn post_concurrent_meme_username_exactement_un_201_et_un_409() {
     let app = app().await;
     let auth = format!("Bearer {TOKEN}");
     let (first, second) = tokio::join!(
-        oneshot(app.clone(), "POST", "/scim/v2/Users", Some(body.clone()), Some(&auth)),
+        oneshot(
+            app.clone(),
+            "POST",
+            "/scim/v2/Users",
+            Some(body.clone()),
+            Some(&auth)
+        ),
         oneshot(app, "POST", "/scim/v2/Users", Some(body), Some(&auth)),
     );
 
@@ -291,7 +302,8 @@ async fn post_concurrent_meme_username_exactement_un_201_et_un_409() {
         statuses,
         vec![201, 409],
         "exactement un 201 et un 409, reçu {:?} / {:?}",
-        first.1, second.1
+        first.1,
+        second.1
     );
     let loser = if first.0 == 409 { &first.1 } else { &second.1 };
     assert_error_envelope(409, Some("uniqueness"), loser);
@@ -306,10 +318,7 @@ async fn post_concurrent_meme_username_exactement_un_201_et_un_409() {
 async fn erreur_400_filtre_invalide_au_format_scim() {
     let (status, err) = request(
         "GET",
-        &format!(
-            "/scim/v2/Users?filter={}",
-            urlencode("userName eq")
-        ),
+        &format!("/scim/v2/Users?filter={}", urlencode("userName eq")),
         None,
     )
     .await;

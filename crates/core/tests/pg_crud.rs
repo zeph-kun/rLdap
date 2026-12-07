@@ -11,13 +11,23 @@
 use ldap_scim_core::directory::{Directory, PgDirectory};
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
-use ldap_scim_core::model::{Email, EnterpriseUser, GroupInput, MemberRef, Name, PatchOp, UserInput};
+use ldap_scim_core::model::{
+    Email, EnterpriseUser, GroupInput, MemberRef, Name, PatchOp, UserInput,
+};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_crud";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_crud"
+);
 
 static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
@@ -28,9 +38,9 @@ static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// runtime du test appelant.
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_crud")
             .execute(&admin)
             .await;
@@ -177,13 +187,14 @@ async fn create_user_alloue_id_uid_gid_home_et_hache_le_mot_de_passe() {
     assert_ne!(u1.id, u2.id);
     assert!(u1.active, "active omis => true");
 
-    let (uid1, gid1, home, hash): (i32, i32, Option<String>, Option<String>) =
-        sqlx::query_as("SELECT uid_number, gid_number, home_directory, password_hash \
-                        FROM users WHERE id = $1")
-            .bind(u1.id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let (uid1, gid1, home, hash): (i32, i32, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT uid_number, gid_number, home_directory, password_hash \
+                        FROM users WHERE id = $1",
+    )
+    .bind(u1.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
     assert_eq!(uid1, gid1, "gid_number = uid_number à la création");
     assert_eq!(
         home.as_deref(),
@@ -256,7 +267,10 @@ async fn create_group_avec_un_membre_inconnu_est_invalide() {
         "membre inexistant => Invalid (FK)"
     );
     // Le groupe n'a pas été créé à moitié.
-    let page = dir.list_groups(ldap_scim_core::directory::PageReq::new(1, 0)).await.unwrap();
+    let page = dir
+        .list_groups(ldap_scim_core::directory::PageReq::new(1, 0))
+        .await
+        .unwrap();
     assert!(
         page.items.is_empty() || !page.items.iter().any(|g| g.display_name == name),
         "échec membres => pas de groupe résiduel"
@@ -301,7 +315,10 @@ async fn replace_user_efface_les_attributs_omis_mais_conserve_password_et_active
 
     // PUT sans emails, name, displayName, externalId, enterprise,
     // password, active : tout est effacé SAUF password et active.
-    let replaced = dir.replace_user(created.id, user_input(&name)).await.unwrap();
+    let replaced = dir
+        .replace_user(created.id, user_input(&name))
+        .await
+        .unwrap();
     assert_eq!(replaced.name, None, "name omis => effacé");
     assert!(replaced.emails.is_empty(), "emails omis => '[]'");
     assert_eq!(replaced.display_name, None);
@@ -432,9 +449,17 @@ async fn patch_user_replace_la_sous_valeur_des_emails_filtres() {
 
     let u = dir.get_user(created.id).await.unwrap().unwrap();
     assert_eq!(u.emails.len(), 2);
-    let work = u.emails.iter().find(|e| e.email_type.as_deref() == Some("work")).unwrap();
+    let work = u
+        .emails
+        .iter()
+        .find(|e| e.email_type.as_deref() == Some("work"))
+        .unwrap();
     assert_eq!(work.value, "new-work@example.org", "sous-valeur remplacée");
-    let home = u.emails.iter().find(|e| e.email_type.as_deref() == Some("home")).unwrap();
+    let home = u
+        .emails
+        .iter()
+        .find(|e| e.email_type.as_deref() == Some("home"))
+        .unwrap();
     assert_eq!(home.value, "home@example.org", "l'autre email est intact");
 }
 
@@ -444,9 +469,21 @@ async fn patch_user_remove_les_emails_matchant_le_filtre() {
     let created = dir
         .create_user(UserInput {
             emails: vec![
-                Email { value: "w@example.org".into(), email_type: Some("work".into()), primary: None },
-                Email { value: "h@example.org".into(), email_type: Some("home".into()), primary: None },
-                Email { value: "o@example.org".into(), email_type: Some("other".into()), primary: None },
+                Email {
+                    value: "w@example.org".into(),
+                    email_type: Some("work".into()),
+                    primary: None,
+                },
+                Email {
+                    value: "h@example.org".into(),
+                    email_type: Some("home".into()),
+                    primary: None,
+                },
+                Email {
+                    value: "o@example.org".into(),
+                    email_type: Some("other".into()),
+                    primary: None,
+                },
             ],
             ..user_input(&unique("rm-mail"))
         })
@@ -463,13 +500,22 @@ async fn patch_user_remove_les_emails_matchant_le_filtre() {
     .unwrap();
 
     let u = dir.get_user(created.id).await.unwrap().unwrap();
-    let types: Vec<&str> = u.emails.iter().filter_map(|e| e.email_type.as_deref()).collect();
+    let types: Vec<&str> = u
+        .emails
+        .iter()
+        .filter_map(|e| e.email_type.as_deref())
+        .collect();
     assert_eq!(types, ["work", "other"], "seul l'email « home » est retiré");
 
     // remove sans filtre vide tout le tableau.
-    dir.patch_user(created.id, vec![PatchOp::Remove { path: Some(path("emails")) }])
-        .await
-        .unwrap();
+    dir.patch_user(
+        created.id,
+        vec![PatchOp::Remove {
+            path: Some(path("emails")),
+        }],
+    )
+    .await
+    .unwrap();
     let u = dir.get_user(created.id).await.unwrap().unwrap();
     assert!(u.emails.is_empty());
 }
@@ -501,16 +547,27 @@ async fn patch_user_replace_sans_path_fusionne_les_attributs_fournis() {
     .unwrap();
 
     let u = dir.get_user(created.id).await.unwrap().unwrap();
-    assert_eq!(u.display_name.as_deref(), Some("New"), "attribut fourni remplacé");
+    assert_eq!(
+        u.display_name.as_deref(),
+        Some("New"),
+        "attribut fourni remplacé"
+    );
     assert!(!u.active, "attribut fourni remplacé");
-    assert_eq!(u.name.as_ref().unwrap().family_name.as_deref(), Some("Martin"), "attribut omis conservé");
+    assert_eq!(
+        u.name.as_ref().unwrap().family_name.as_deref(),
+        Some("Martin"),
+        "attribut omis conservé"
+    );
     assert_eq!(u.user_name, created.user_name, "attribut omis conservé");
 }
 
 #[tokio::test]
 async fn patch_user_add_sans_path_ajoute_les_attributs_fournis() {
     let dir = PgDirectory::new(pool().await.clone());
-    let created = dir.create_user(user_input(&unique("add-nopath"))).await.unwrap();
+    let created = dir
+        .create_user(user_input(&unique("add-nopath")))
+        .await
+        .unwrap();
 
     dir.patch_user(
         created.id,
@@ -552,22 +609,27 @@ async fn patch_user_est_atomique_une_operation_invalide_annule_tout() {
         },
     ];
     let err = dir.patch_user(created.id, ops).await;
-    assert!(matches!(err, Err(DirectoryError::Invalid(_))), "attribut inconnu => Invalid");
+    assert!(
+        matches!(err, Err(DirectoryError::Invalid(_))),
+        "attribut inconnu => Invalid"
+    );
 
     // Vérification en base : la première opération n'a PAS été appliquée.
-    let (dn,): (Option<String>,) =
-        sqlx::query_as("SELECT display_name FROM users WHERE id = $1")
-            .bind(created.id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
+    let (dn,): (Option<String>,) = sqlx::query_as("SELECT display_name FROM users WHERE id = $1")
+        .bind(created.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
     assert_eq!(dn.as_deref(), Some("Before"), "aucune opération appliquée");
 }
 
 #[tokio::test]
 async fn patch_user_sur_groups_est_rejete() {
     let dir = PgDirectory::new(pool().await.clone());
-    let created = dir.create_user(user_input(&unique("ro-groups"))).await.unwrap();
+    let created = dir
+        .create_user(user_input(&unique("ro-groups")))
+        .await
+        .unwrap();
 
     let err = dir
         .patch_user(
@@ -624,7 +686,13 @@ async fn patch_user_manager_valide_puis_inconnu() {
     .unwrap();
     let u = dir.get_user(emp.id).await.unwrap().unwrap();
     assert_eq!(
-        u.enterprise.as_ref().unwrap().manager.as_ref().unwrap().value,
+        u.enterprise
+            .as_ref()
+            .unwrap()
+            .manager
+            .as_ref()
+            .unwrap()
+            .value,
         boss.id
     );
 
@@ -642,7 +710,13 @@ async fn patch_user_manager_valide_puis_inconnu() {
     // Et le manager valide est toujours en place (atomicité).
     let u = dir.get_user(emp.id).await.unwrap().unwrap();
     assert_eq!(
-        u.enterprise.as_ref().unwrap().manager.as_ref().unwrap().value,
+        u.enterprise
+            .as_ref()
+            .unwrap()
+            .manager
+            .as_ref()
+            .unwrap()
+            .value,
         boss.id
     );
 }
@@ -650,7 +724,10 @@ async fn patch_user_manager_valide_puis_inconnu() {
 #[tokio::test]
 async fn patch_user_remove_sans_path_est_invalide() {
     let dir = PgDirectory::new(pool().await.clone());
-    let created = dir.create_user(user_input(&unique("rm-nopath"))).await.unwrap();
+    let created = dir
+        .create_user(user_input(&unique("rm-nopath")))
+        .await
+        .unwrap();
 
     let err = dir
         .patch_user(created.id, vec![PatchOp::Remove { path: None }])
@@ -662,7 +739,12 @@ async fn patch_user_remove_sans_path_est_invalide() {
 async fn patch_user_sur_un_id_absent_est_not_found() {
     let dir = PgDirectory::new(pool().await.clone());
     let err = dir
-        .patch_user(Uuid::new_v4(), vec![PatchOp::Remove { path: Some(path("emails")) }])
+        .patch_user(
+            Uuid::new_v4(),
+            vec![PatchOp::Remove {
+                path: Some(path("emails")),
+            }],
+        )
         .await;
     assert!(matches!(err, Err(DirectoryError::NotFound)));
 }
@@ -800,12 +882,20 @@ async fn patch_group_ajoute_dedoublonne_puis_retire_les_membres() {
     .await
     .unwrap();
     let g3 = dir.get_group(g.id).await.unwrap().unwrap();
-    assert_eq!(g3.members.iter().map(|m| m.value).collect::<Vec<_>>(), vec![u2.id]);
+    assert_eq!(
+        g3.members.iter().map(|m| m.value).collect::<Vec<_>>(),
+        vec![u2.id]
+    );
 
     // remove members sans filtre => tous.
-    dir.patch_group(g.id, vec![PatchOp::Remove { path: Some(path("members")) }])
-        .await
-        .unwrap();
+    dir.patch_group(
+        g.id,
+        vec![PatchOp::Remove {
+            path: Some(path("members")),
+        }],
+    )
+    .await
+    .unwrap();
     let g4 = dir.get_group(g.id).await.unwrap().unwrap();
     assert!(g4.members.is_empty());
 
@@ -820,7 +910,12 @@ async fn patch_group_ajoute_dedoublonne_puis_retire_les_membres() {
     .await
     .unwrap();
     let err = dir
-        .patch_group(g.id, vec![PatchOp::Remove { path: Some(path("displayname")) }])
+        .patch_group(
+            g.id,
+            vec![PatchOp::Remove {
+                path: Some(path("displayname")),
+            }],
+        )
         .await;
     assert!(matches!(err, Err(DirectoryError::Invalid(_))));
 }
@@ -860,8 +955,14 @@ async fn patch_group_avec_membre_inconnu_est_invalide_et_atomique() {
 #[tokio::test]
 async fn delete_user_absent_est_not_found() {
     let dir = PgDirectory::new(pool().await.clone());
-    assert!(matches!(dir.delete_user(Uuid::new_v4()).await, Err(DirectoryError::NotFound)));
-    assert!(matches!(dir.delete_group(Uuid::new_v4()).await, Err(DirectoryError::NotFound)));
+    assert!(matches!(
+        dir.delete_user(Uuid::new_v4()).await,
+        Err(DirectoryError::NotFound)
+    ));
+    assert!(matches!(
+        dir.delete_group(Uuid::new_v4()).await,
+        Err(DirectoryError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -883,7 +984,11 @@ async fn delete_user_supprime_les_memberships_et_libere_le_user_name() {
     dir.delete_user(u.id).await.unwrap();
 
     assert!(dir.get_user(u.id).await.unwrap().is_none());
-    assert_eq!(memberships_of_user(pool, u.id).await, 0, "memberships en cascade");
+    assert_eq!(
+        memberships_of_user(pool, u.id).await,
+        0,
+        "memberships en cascade"
+    );
     let g_after = dir.get_group(g.id).await.unwrap().unwrap();
     assert!(g_after.members.is_empty(), "le groupe survit, vidé");
 
@@ -909,9 +1014,16 @@ async fn delete_group_supprime_ses_memberships() {
     dir.delete_group(g.id).await.unwrap();
 
     assert!(dir.get_group(g.id).await.unwrap().is_none());
-    assert_eq!(memberships_of_group(pool, g.id).await, 0, "memberships en cascade");
+    assert_eq!(
+        memberships_of_group(pool, g.id).await,
+        0,
+        "memberships en cascade"
+    );
     // L'utilisateur survit.
     assert!(dir.get_user(u.id).await.unwrap().is_some());
     // Double suppression => NotFound.
-    assert!(matches!(dir.delete_group(g.id).await, Err(DirectoryError::NotFound)));
+    assert!(matches!(
+        dir.delete_group(g.id).await,
+        Err(DirectoryError::NotFound)
+    ));
 }

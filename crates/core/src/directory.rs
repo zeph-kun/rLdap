@@ -23,10 +23,7 @@ pub struct PageReq {
 
 impl PageReq {
     pub fn new(start_index: i64, count: i64) -> Self {
-        Self {
-            start_index,
-            count,
-        }
+        Self { start_index, count }
     }
 }
 
@@ -78,27 +75,23 @@ pub trait Directory: Send + Sync {
 
     /// Remplace : attribut modifiable omis = effacé, sauf `password` et
     /// `active` conservés quand `None`. `NotFound` si l'id n'existe pas.
-    async fn replace_user(
-        &self,
-        _id: Uuid,
-        _input: UserInput,
-    ) -> Result<User, DirectoryError> {
-        Err(DirectoryError::Invalid("remplacement non implémenté".into()))
+    async fn replace_user(&self, _id: Uuid, _input: UserInput) -> Result<User, DirectoryError> {
+        Err(DirectoryError::Invalid(
+            "remplacement non implémenté".into(),
+        ))
     }
 
     /// Applique des opérations PATCH de façon atomique (transaction) :
     /// toutes réussissent ou aucune n'est appliquée.
-    async fn patch_user(
-        &self,
-        _id: Uuid,
-        _ops: Vec<PatchOp>,
-    ) -> Result<User, DirectoryError> {
+    async fn patch_user(&self, _id: Uuid, _ops: Vec<PatchOp>) -> Result<User, DirectoryError> {
         Err(DirectoryError::Invalid("patch non implémenté".into()))
     }
 
     /// `NotFound` si absent ; supprime aussi les appartenances.
     async fn delete_user(&self, _id: Uuid) -> Result<(), DirectoryError> {
-        Err(DirectoryError::Invalid("suppression non implémentée".into()))
+        Err(DirectoryError::Invalid(
+            "suppression non implémentée".into(),
+        ))
     }
 
     /// Crée un groupe : `gidNumber` attribué ; `displayName` en doublon
@@ -108,24 +101,20 @@ pub trait Directory: Send + Sync {
         Err(DirectoryError::Invalid("création non implémentée".into()))
     }
 
-    async fn replace_group(
-        &self,
-        _id: Uuid,
-        _input: GroupInput,
-    ) -> Result<Group, DirectoryError> {
-        Err(DirectoryError::Invalid("remplacement non implémenté".into()))
+    async fn replace_group(&self, _id: Uuid, _input: GroupInput) -> Result<Group, DirectoryError> {
+        Err(DirectoryError::Invalid(
+            "remplacement non implémenté".into(),
+        ))
     }
 
-    async fn patch_group(
-        &self,
-        _id: Uuid,
-        _ops: Vec<PatchOp>,
-    ) -> Result<Group, DirectoryError> {
+    async fn patch_group(&self, _id: Uuid, _ops: Vec<PatchOp>) -> Result<Group, DirectoryError> {
         Err(DirectoryError::Invalid("patch non implémenté".into()))
     }
 
     async fn delete_group(&self, _id: Uuid) -> Result<(), DirectoryError> {
-        Err(DirectoryError::Invalid("suppression non implémentée".into()))
+        Err(DirectoryError::Invalid(
+            "suppression non implémentée".into(),
+        ))
     }
 
     // --- M4 : vue LDAP (bind + attributs POSIX) ---------------------------
@@ -143,10 +132,7 @@ pub trait Directory: Send + Sync {
     /// Attributs `posixAccount` (RFC 2307) d'un utilisateur : attribués par
     /// le Core à la création, persistés, stables. `None` si l'utilisateur
     /// n'existe pas ou n'a pas d'attributs POSIX.
-    async fn get_posix_account(
-        &self,
-        _id: Uuid,
-    ) -> Result<Option<PosixAccount>, DirectoryError> {
+    async fn get_posix_account(&self, _id: Uuid) -> Result<Option<PosixAccount>, DirectoryError> {
         Err(DirectoryError::Invalid("non implémenté".into()))
     }
 
@@ -197,11 +183,7 @@ pub trait Directory: Send + Sync {
     /// passe donc pas par [`Directory::verify_bind`]). Le Core est le seul
     /// à écrire dans `audit_log` ; `actor` est le DN tenté,
     /// `resource_id` reste `None` (choix M6 documenté).
-    async fn audit_service_bind(
-        &self,
-        _actor: &str,
-        _success: bool,
-    ) -> Result<(), DirectoryError> {
+    async fn audit_service_bind(&self, _actor: &str, _success: bool) -> Result<(), DirectoryError> {
         Ok(())
     }
 

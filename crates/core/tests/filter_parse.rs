@@ -10,11 +10,19 @@ use ldap_scim_core::{AttrPath, ScimFilter, ScimValue};
 // ------------------------------------------------------------------ helpers
 
 fn path(attr: &str) -> AttrPath {
-    AttrPath { attr: attr.into(), sub_attr: None, value_filter: None }
+    AttrPath {
+        attr: attr.into(),
+        sub_attr: None,
+        value_filter: None,
+    }
 }
 
 fn sub_path(attr: &str, sub: &str) -> AttrPath {
-    AttrPath { attr: attr.into(), sub_attr: Some(sub.into()), value_filter: None }
+    AttrPath {
+        attr: attr.into(),
+        sub_attr: Some(sub.into()),
+        value_filter: None,
+    }
 }
 
 fn eq(attr: &str, v: &str) -> ScimFilter {
@@ -68,8 +76,14 @@ fn eq_simple_canonise_lattribut_et_preserve_la_valeur() {
 
 #[test]
 fn operateurs_et_attributs_insensibles_a_la_casse() {
-    assert_eq!(parse_filter(r#"UserName EQ "a""#).unwrap(), eq("username", "a"));
-    assert_eq!(parse_filter(r#"UserName Eq "a""#).unwrap(), eq("username", "a"));
+    assert_eq!(
+        parse_filter(r#"UserName EQ "a""#).unwrap(),
+        eq("username", "a")
+    );
+    assert_eq!(
+        parse_filter(r#"UserName Eq "a""#).unwrap(),
+        eq("username", "a")
+    );
     assert_eq!(
         parse_filter(r#"NAME.Formatted EQ "x""#).unwrap(),
         sub_eq("name", "formatted", "x")
@@ -80,7 +94,10 @@ fn operateurs_et_attributs_insensibles_a_la_casse() {
 fn mot_cle_trop_long_nest_pas_un_operateur() {
     // « EQu » n'est pas l'opérateur eq (frontière de mot exigée) : refus.
     assert_invalid(parse_filter(r#"UserName EQu "a""#), r#"UserName EQu "a""#);
-    assert_invalid(parse_filter(r#"userName eq "a" andd b eq "c""#), "userName eq \"a\" andd b eq \"c\"");
+    assert_invalid(
+        parse_filter(r#"userName eq "a" andd b eq "c""#),
+        "userName eq \"a\" andd b eq \"c\"",
+    );
 }
 
 #[test]
@@ -102,7 +119,13 @@ fn and_est_plus_prioritaire_que_or() {
     assert_eq!(f, or(eq("a", "1"), and(eq("b", "2"), eq("c", "3"))));
 
     let f = parse_filter(r#"a eq "1" and b eq "2" or c eq "3" and d eq "4""#).unwrap();
-    assert_eq!(f, or(and(eq("a", "1"), eq("b", "2")), and(eq("c", "3"), eq("d", "4"))));
+    assert_eq!(
+        f,
+        or(
+            and(eq("a", "1"), eq("b", "2")),
+            and(eq("c", "3"), eq("d", "4"))
+        )
+    );
 }
 
 #[test]
@@ -207,8 +230,7 @@ fn value_path_avec_and_sur_sous_attributs() {
 fn value_path_avec_or_et_parentheses_internes() {
     // Errata 4690/7322 : les filtres de valeur peuvent imbriquer et/ou
     // parenthéser leurs conditions.
-    let f = parse_filter(r#"emails[(type eq "work" or type eq "home") and value sw "a"]"#)
-        .unwrap();
+    let f = parse_filter(r#"emails[(type eq "work" or type eq "home") and value sw "a"]"#).unwrap();
     let inner = and(
         or(
             ScimFilter::Eq(path("type"), ScimValue::Str("work".into())),
@@ -261,7 +283,10 @@ fn refuse_null_et_not_hors_perimetre_m2() {
     // compValue admet null en RFC, mais le contrat AST (ScimValue) n'a pas
     // de littéral Null au M2 : refusé. Idem « not », pas au périmètre M2.
     assert_invalid(parse_filter(r#"userName eq null"#), r#"userName eq null"#);
-    assert_invalid(parse_filter(r#"not (userName eq "a")"#), "not (userName eq \"a\")");
+    assert_invalid(
+        parse_filter(r#"not (userName eq "a")"#),
+        "not (userName eq \"a\")",
+    );
 }
 
 #[test]
@@ -297,7 +322,10 @@ fn espaces_flexibles_entre_les_jetons() {
 #[test]
 fn path_attribut_simple_et_sous_attribut() {
     assert_eq!(parse_path("members").unwrap(), path("members"));
-    assert_eq!(parse_path("name.givenName").unwrap(), sub_path("name", "givenname"));
+    assert_eq!(
+        parse_path("name.givenName").unwrap(),
+        sub_path("name", "givenname")
+    );
     assert_eq!(parse_path("NAME").unwrap(), path("name"));
 }
 
@@ -330,19 +358,30 @@ fn path_filtre_de_valeur_avec_and_or_internes() {
     let p = parse_path(r#"emails[type eq "work" and value co "x"]"#).unwrap();
     let inner = and(
         ScimFilter::Eq(
-            AttrPath { attr: "type".into(), sub_attr: None, value_filter: None },
+            AttrPath {
+                attr: "type".into(),
+                sub_attr: None,
+                value_filter: None,
+            },
             ScimValue::Str("work".into()),
         ),
         ScimFilter::Co(
-            AttrPath { attr: "value".into(), sub_attr: None, value_filter: None },
+            AttrPath {
+                attr: "value".into(),
+                sub_attr: None,
+                value_filter: None,
+            },
             ScimValue::Str("x".into()),
         ),
     );
-    assert_eq!(p, AttrPath {
-        attr: "emails".into(),
-        sub_attr: None,
-        value_filter: Some(Box::new(inner)),
-    });
+    assert_eq!(
+        p,
+        AttrPath {
+            attr: "emails".into(),
+            sub_attr: None,
+            value_filter: Some(Box::new(inner)),
+        }
+    );
 }
 
 #[test]

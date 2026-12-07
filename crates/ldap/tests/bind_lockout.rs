@@ -11,18 +11,25 @@
 //! - bind réussi => compteur remis à zéro ; lockout expiré => retour à
 //!   la normale ; le compte readonly est couvert aussi.
 
-use ldap3::LdapConnAsync;
 use ldap_scim_core::directory::{Directory, PgDirectory};
 use ldap_scim_core::model::UserInput;
 use ldap_scim_ldap::{LdapConfig, serve};
+use ldap3::LdapConnAsync;
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use std::time::Duration;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const LOCK_URL: &str =
-    "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_a3_lock";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const LOCK_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_a3_lock"
+);
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const RO_DN: &str = "cn=readonly,dc=example,dc=org";
 const RO_PW: &str = "ro-secret-pw";
@@ -33,9 +40,9 @@ static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// alignement des séquences POSIX (même harnais que ldap_view.rs).
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_a3_lock")
             .execute(&admin)
             .await;
@@ -147,10 +154,11 @@ async fn clean_audit() {
 /// Nombre de lignes d'audit dont le `detail` jsonb vaut "locked".
 async fn locked_rows() -> i64 {
     let pool = pool().await;
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE detail #>> '{}' = 'locked'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE detail #>> '{}' = 'locked'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     n
 }
 
@@ -194,7 +202,10 @@ async fn lockout_apres_max_echecs_refuse_meme_le_bon_mot_de_passe() {
         locked.rc, normal.rc,
         "même code qu'un échec ordinaire (pas de divulgation)"
     );
-    assert_eq!(locked.text, normal.text, "même texte : rien ne distingue le lockout");
+    assert_eq!(
+        locked.text, normal.text,
+        "même texte : rien ne distingue le lockout"
+    );
 }
 
 #[tokio::test]
@@ -218,7 +229,10 @@ async fn bind_reussi_remet_le_compteur_a_zero() {
         let _ = bind(addr, &user_dn(&name), MAUVAIS).await;
     }
     let res = bind(addr, &user_dn(&name), PW).await;
-    assert_eq!(res.rc, 0, "4 échecs au total MAIS 2 seulement depuis le reset");
+    assert_eq!(
+        res.rc, 0,
+        "4 échecs au total MAIS 2 seulement depuis le reset"
+    );
 
     // Sans le reset, le 5e échec historique aurait verrouillé : preuve
     // contraire par 3 échecs consécutifs qui verrouillent, eux.
@@ -244,7 +258,10 @@ async fn le_lockout_expire_automatiquement() {
 
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let res = bind(addr, &user_dn(&name), PW).await;
-    assert_eq!(res.rc, 0, "lockout expiré : le bon mot de passe passe à nouveau");
+    assert_eq!(
+        res.rc, 0,
+        "lockout expiré : le bon mot de passe passe à nouveau"
+    );
 }
 
 #[tokio::test]
@@ -266,7 +283,10 @@ async fn fenetre_glissante_les_echecs_trop_vieux_ne_comptent_plus() {
     // 4 échecs au total, mais 2 seulement dans la fenêtre : pas de
     // lockout, le bind réussi passe.
     let res = bind(addr, &user_dn(&name), PW).await;
-    assert_eq!(res.rc, 0, "les échecs hors fenêtre ont glissé hors compteur");
+    assert_eq!(
+        res.rc, 0,
+        "les échecs hors fenêtre ont glissé hors compteur"
+    );
 }
 
 #[tokio::test]
@@ -291,8 +311,16 @@ async fn rejet_lockout_audite_une_ligne_locked_sans_appeler_verify_bind() {
     // appelé.
     let res = bind(addr, &user_dn(&name), PW).await;
     assert_eq!(res.rc, 49, "verrouillé");
-    assert_eq!(audit_rows(&name).await, 1, "verify_bind toujours pas appelé (pas d'argon2)");
-    assert_eq!(locked_rows().await, 1, "exactement UNE ligne 'locked' pour le rejet");
+    assert_eq!(
+        audit_rows(&name).await,
+        1,
+        "verify_bind toujours pas appelé (pas d'argon2)"
+    );
+    assert_eq!(
+        locked_rows().await,
+        1,
+        "exactement UNE ligne 'locked' pour le rejet"
+    );
 
     let dn = user_dn(&name);
     let row = locked_row_text(&dn).await;
@@ -303,8 +331,14 @@ async fn rejet_lockout_audite_une_ligne_locked_sans_appeler_verify_bind() {
     assert_eq!(fields[3], "~", "resource_type NULL : {row}");
     assert_eq!(fields[4], "~", "resource_id NULL : {row}");
     assert_eq!(fields[5], "\"locked\"", "detail = locked : {row}");
-    assert!(!row.contains(PW), "jamais le mot de passe dans la ligne : {row}");
-    assert!(!row.contains(MAUVAIS), "jamais de secret dans la ligne : {row}");
+    assert!(
+        !row.contains(PW),
+        "jamais le mot de passe dans la ligne : {row}"
+    );
+    assert!(
+        !row.contains(MAUVAIS),
+        "jamais de secret dans la ligne : {row}"
+    );
 
     // Un second bind verrouillé ajoute une seconde ligne 'locked' (une
     // par tentative rejetée), toujours sans toucher verify_bind.
@@ -326,7 +360,11 @@ async fn echec_ordinaire_reste_audite_comme_avant_sans_doublon() {
     // userName, detail NULL — exactement le comportement M6 d'avant.
     let res = bind(addr, &user_dn(&name), MAUVAIS).await;
     assert_eq!(res.rc, 49);
-    assert_eq!(audit_rows(&name).await, 1, "une ligne d'échec, pas de doublon");
+    assert_eq!(
+        audit_rows(&name).await,
+        1,
+        "une ligne d'échec, pas de doublon"
+    );
     assert_eq!(locked_rows().await, 0, "aucune ligne 'locked' hors lockout");
 
     let pool = pool().await;
@@ -336,7 +374,10 @@ async fn echec_ordinaire_reste_audite_comme_avant_sans_doublon() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert!(detail.is_none(), "l'échec ordinaire a detail NULL : {detail:?}");
+    assert!(
+        detail.is_none(),
+        "l'échec ordinaire a detail NULL : {detail:?}"
+    );
 }
 
 #[tokio::test]
@@ -349,8 +390,16 @@ async fn bind_reussi_n_ecrit_pas_de_ligne_locked() {
 
     let res = bind(addr, &user_dn(&name), PW).await;
     assert_eq!(res.rc, 0, "bind réussi");
-    assert_eq!(locked_rows().await, 0, "jamais de ligne 'locked' sur un succès");
-    assert_eq!(audit_rows(&name).await, 1, "succès audité par verify_bind (bind_success)");
+    assert_eq!(
+        locked_rows().await,
+        0,
+        "jamais de ligne 'locked' sur un succès"
+    );
+    assert_eq!(
+        audit_rows(&name).await,
+        1,
+        "succès audité par verify_bind (bind_success)"
+    );
 }
 
 #[tokio::test]
@@ -375,7 +424,10 @@ async fn reponse_du_rejet_lockout_identique_a_un_echec_ordinaire() {
     // octet-identique (hors msgid, propre à chaque requête).
     assert_eq!(verrouille.rc, ordinaire.rc, "même code");
     assert_eq!(verrouille.matched, ordinaire.matched, "même matched DN");
-    assert_eq!(verrouille.text, ordinaire.text, "même texte (vide) : pas de divulgation du lockout");
+    assert_eq!(
+        verrouille.text, ordinaire.text,
+        "même texte (vide) : pas de divulgation du lockout"
+    );
     assert_eq!(verrouille.refs, ordinaire.refs, "mêmes refs");
 }
 #[tokio::test]

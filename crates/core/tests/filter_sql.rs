@@ -5,16 +5,20 @@
 //! une transaction puis supprimé (cas crucial b : deux emails différents
 //! peuvent matcher des conditions indépendantes).
 
-use ldap_scim_core::filter::{compile_group_filter, compile_user_filter, parse_filter, SqlBind};
+use ldap_scim_core::filter::{SqlBind, compile_group_filter, compile_user_filter, parse_filter};
 use sqlx::{Executor, PgPool, Postgres};
 use uuid::Uuid;
 
-const DATABASE_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
+const DATABASE_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
 
 async fn pool() -> PgPool {
     PgPool::connect(DATABASE_URL)
         .await
-        .expect("PostgreSQL doit être joignable sur localhost:55432")
+        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)")
 }
 
 /// Exécute « SELECT COUNT(*) FROM users u WHERE <clause> » avec les binds.
@@ -110,11 +114,7 @@ async fn cas_crucial_b_deux_emails_differents_peuvent_matcher() {
     .unwrap();
 
     // (a) même élément : le tmp n'a AUCUN email work contenant "bob@".
-    let a = count_user_filter(
-        &mut *tx,
-        r#"emails[type eq "work" and value co "bob@"]"#,
-    )
-    .await;
+    let a = count_user_filter(&mut *tx, r#"emails[type eq "work" and value co "bob@"]"#).await;
     // (b) deux EXISTS indépendants : le tmp a un email work (zz@) ET un
     // email contenant "bob@" (home) → il matche, en plus de bob.
     let b = count_user_filter(
@@ -124,7 +124,10 @@ async fn cas_crucial_b_deux_emails_differents_peuvent_matcher() {
     .await;
 
     assert_eq!(a, 1, "(a) un seul EXISTS : seul bob (même email)");
-    assert_eq!(b, 2, "(b) deux EXISTS : bob ET le temporaire (deux emails différents)");
+    assert_eq!(
+        b, 2,
+        "(b) deux EXISTS : bob ET le temporaire (deux emails différents)"
+    );
 
     // Nettoyage : DELETE explicite puis ROLLBACK (double sécurité).
     sqlx::query("DELETE FROM users WHERE id = $1")
@@ -157,7 +160,10 @@ async fn priorite_and_sur_or_est_visible_en_base() {
         r#"userName sw "a" or userName sw "b" and active eq false"#,
     )
     .await;
-    assert_eq!(n, 1, "alice (sw a) ; bob est actif ; carol ne commence ni par a ni par b");
+    assert_eq!(
+        n, 1,
+        "alice (sw a) ; bob est actif ; carol ne commence ni par a ni par b"
+    );
 
     // Vérité en base : la sémantique attendue du bon parenthésage.
     let (correct,): (i64,) = sqlx::query_as(
@@ -178,7 +184,10 @@ async fn priorite_and_sur_or_est_visible_en_base() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(wrong, 0, "carol (le seul inactif) ne commence ni par a ni par b");
+    assert_eq!(
+        wrong, 0,
+        "carol (le seul inactif) ne commence ni par a ni par b"
+    );
 }
 
 // --------------------------------------------------- injection SQL (d)
@@ -187,7 +196,10 @@ async fn priorite_and_sur_or_est_visible_en_base() {
 async fn injection_via_eq_reste_liee_et_ne_matche_rien() {
     let pool = pool().await;
     let n = count_user_filter(&pool, r#"userName eq "alice' OR '1'='1""#).await;
-    assert_eq!(n, 0, "la charge SQL est une valeur littérale liée, pas du SQL");
+    assert_eq!(
+        n, 0,
+        "la charge SQL est une valeur littérale liée, pas du SQL"
+    );
 }
 
 #[tokio::test]
@@ -210,7 +222,10 @@ async fn eq_insensible_a_la_casse_sur_username_et_valeur() {
 async fn emails_type_et_primary_en_jsonb() {
     let pool = pool().await;
     // alice et bob ont un email work ; carol n'a aucun email.
-    assert_eq!(count_user_filter(&pool, r#"emails.type eq "work""#).await, 2);
+    assert_eq!(
+        count_user_filter(&pool, r#"emails.type eq "work""#).await,
+        2
+    );
     // Seul l'email d'alice est primary.
     assert_eq!(count_user_filter(&pool, "emails.primary eq true").await, 1);
     // Filtre de valeur : un email work ET primary → alice.
@@ -223,33 +238,81 @@ async fn emails_type_et_primary_en_jsonb() {
 #[tokio::test]
 async fn case_exact_sur_externalid_et_employeenumber() {
     let pool = pool().await;
-    assert_eq!(count_user_filter(&pool, r#"employeeNumber eq "E0001""#).await, 1);
+    assert_eq!(
+        count_user_filter(&pool, r#"employeeNumber eq "E0001""#).await,
+        1
+    );
     // Sensible à la casse : "e0001" ≠ "E0001".
-    assert_eq!(count_user_filter(&pool, r#"employeeNumber eq "e0001""#).await, 0);
-    assert_eq!(count_user_filter(&pool, r#"employeeNumber co "000""#).await, 2);
+    assert_eq!(
+        count_user_filter(&pool, r#"employeeNumber eq "e0001""#).await,
+        0
+    );
+    assert_eq!(
+        count_user_filter(&pool, r#"employeeNumber co "000""#).await,
+        2
+    );
 }
 
 #[tokio::test]
 async fn sous_attributs_name_et_department() {
     let pool = pool().await;
-    assert_eq!(count_user_filter(&pool, r#"name.familyName eq "MARTIN""#).await, 1);
-    assert_eq!(count_user_filter(&pool, r#"name.formatted sw "bob""#).await, 1);
-    assert_eq!(count_user_filter(&pool, r#"department co "ngineering""#).await, 1);
-    assert_eq!(count_user_filter(&pool, r#"displayName eq "Alice Martin""#).await, 1);
+    assert_eq!(
+        count_user_filter(&pool, r#"name.familyName eq "MARTIN""#).await,
+        1
+    );
+    assert_eq!(
+        count_user_filter(&pool, r#"name.formatted sw "bob""#).await,
+        1
+    );
+    assert_eq!(
+        count_user_filter(&pool, r#"department co "ngineering""#).await,
+        1
+    );
+    assert_eq!(
+        count_user_filter(&pool, r#"displayName eq "Alice Martin""#).await,
+        1
+    );
 }
 
 #[tokio::test]
 async fn uuid_et_appartenance_de_groupe() {
     let pool = pool().await;
     // id : UUID lié et casté.
-    assert_eq!(count_user_filter(&pool, r#"id eq "11111111-1111-1111-1111-111111111111""#).await, 1);
-    assert_eq!(count_user_filter(&pool, r#"id eq "AAAAAAAA-1111-1111-1111-111111111111""#).await, 0);
+    assert_eq!(
+        count_user_filter(&pool, r#"id eq "11111111-1111-1111-1111-111111111111""#).await,
+        1
+    );
+    assert_eq!(
+        count_user_filter(&pool, r#"id eq "AAAAAAAA-1111-1111-1111-111111111111""#).await,
+        0
+    );
     // groups.value eq engineering : alice et bob.
-    assert_eq!(count_user_filter(&pool, r#"groups.value eq "aaaa1111-1111-1111-1111-111111111111""#).await, 2);
+    assert_eq!(
+        count_user_filter(
+            &pool,
+            r#"groups.value eq "aaaa1111-1111-1111-1111-111111111111""#
+        )
+        .await,
+        2
+    );
     // Filtre de valeur sur groups : même sémantique.
-    assert_eq!(count_user_filter(&pool, r#"groups[value eq "aaaa1111-1111-1111-1111-111111111111"]"#).await, 2);
+    assert_eq!(
+        count_user_filter(
+            &pool,
+            r#"groups[value eq "aaaa1111-1111-1111-1111-111111111111"]"#
+        )
+        .await,
+        2
+    );
     // manager : personne n'en a un dans le seed.
-    assert_eq!(count_user_filter(&pool, r#"manager.value eq "11111111-1111-1111-1111-111111111111""#).await, 0);
+    assert_eq!(
+        count_user_filter(
+            &pool,
+            r#"manager.value eq "11111111-1111-1111-1111-111111111111""#
+        )
+        .await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -266,17 +329,38 @@ async fn booleen_active() {
 #[tokio::test]
 async fn filtres_de_groupes() {
     let pool = pool().await;
-    assert_eq!(count_group_filter(&pool, r#"displayName eq "engineering""#).await, 1);
-    assert_eq!(count_group_filter(&pool, r#"displayName EQ "ENGINEERING""#).await, 1);
-    assert_eq!(count_group_filter(&pool, r#"displayName co "sal""#).await, 1);
+    assert_eq!(
+        count_group_filter(&pool, r#"displayName eq "engineering""#).await,
+        1
+    );
+    assert_eq!(
+        count_group_filter(&pool, r#"displayName EQ "ENGINEERING""#).await,
+        1
+    );
+    assert_eq!(
+        count_group_filter(&pool, r#"displayName co "sal""#).await,
+        1
+    );
     assert_eq!(count_group_filter(&pool, r#"displayName sw "s""#).await, 1);
-    assert_eq!(count_group_filter(&pool, r#"externalId eq "grp-1""#).await, 0);
+    assert_eq!(
+        count_group_filter(&pool, r#"externalId eq "grp-1""#).await,
+        0
+    );
 
     // members.value : engineering contient alice (et bob).
-    assert_eq!(count_group_filter(&pool, &format!(r#"members.value eq "{ALICE_ID}""#)).await, 1);
-    assert_eq!(count_group_filter(&pool, &format!(r#"members.value eq "{ENGINEERING_ID}""#)).await, 0);
+    assert_eq!(
+        count_group_filter(&pool, &format!(r#"members.value eq "{ALICE_ID}""#)).await,
+        1
+    );
+    assert_eq!(
+        count_group_filter(&pool, &format!(r#"members.value eq "{ENGINEERING_ID}""#)).await,
+        0
+    );
     // id : UUID insensible à la casse côté valeur.
-    assert_eq!(count_group_filter(&pool, &format!(r#"id eq "{SALES_ID}""#)).await, 1);
+    assert_eq!(
+        count_group_filter(&pool, &format!(r#"id eq "{SALES_ID}""#)).await,
+        1
+    );
     assert_eq!(
         count_group_filter(&pool, r#"id eq "AAAA2222-2222-2222-2222-222222222222""#).await,
         1

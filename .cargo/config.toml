@@ -1,0 +1,5 @@
+# Adresse PostgreSQL des tests d'intégration (lue à la compilation par
+# `env!`). Une variable d'environnement du même nom l'emporte : chaque
+# agent/CI peut viser sa propre instance sans toucher au code.
+[env]
+LDAP_SCIM_TEST_PG = "localhost:55432"

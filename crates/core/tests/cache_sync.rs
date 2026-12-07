@@ -27,8 +27,16 @@ use sqlx::postgres::PgPoolOptions;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_sync";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_sync"
+);
 
 static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// Verrou global du fichier : un test tue les connexions LISTEN de la
@@ -44,9 +52,9 @@ async fn locked() -> tokio::sync::MutexGuard<'static, ()> {
 /// POSIX repositionnées (le seed insère des numéros fixes).
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_sync")
             .execute(&admin)
             .await;
@@ -199,7 +207,10 @@ async fn instance_b_voit_les_ecritures_de_a_sans_reload() {
     .await
     .expect("B voit l'appartenance au groupe");
     let b_group = b.get_group(g.id).await.unwrap().unwrap();
-    assert_eq!(b_group.members.iter().map(|m| m.value).collect::<Vec<_>>(), vec![created.id]);
+    assert_eq!(
+        b_group.members.iter().map(|m| m.value).collect::<Vec<_>>(),
+        vec![created.id]
+    );
 
     // Renommage (changement de DN, D4) : l'ancienne clé lower(userName)
     // disparaît, la nouvelle apparaît, et le display du MemberRef suit.
@@ -214,9 +225,7 @@ async fn instance_b_voit_les_ecritures_de_a_sans_reload() {
     .await
     .unwrap();
     until(
-        || async {
-            b.get_user_by_user_name(&renamed).await.unwrap()
-        },
+        || async { b.get_user_by_user_name(&renamed).await.unwrap() },
         UNE_SECONDE,
     )
     .await
@@ -228,7 +237,11 @@ async fn instance_b_voit_les_ecritures_de_a_sans_reload() {
     let (_, _) = until(
         || async {
             let grp = b.get_group(g.id).await.unwrap()?;
-            if grp.members.iter().any(|m| m.display.as_deref() == Some(renamed.as_str())) {
+            if grp
+                .members
+                .iter()
+                .any(|m| m.display.as_deref() == Some(renamed.as_str()))
+            {
                 Some(())
             } else {
                 None
@@ -275,11 +288,7 @@ async fn instance_b_voit_les_ecritures_de_a_sans_reload() {
     let (_, _) = until(
         || async {
             let u = b.get_user(created.id).await.unwrap()?;
-            if u.groups.is_empty() {
-                Some(())
-            } else {
-                None
-            }
+            if u.groups.is_empty() { Some(()) } else { None }
         },
         UNE_SECONDE,
     )
@@ -437,7 +446,10 @@ async fn rafales_decriture_et_renommages_convergent() {
     );
 
     // Rafale de membres : add puis remove du même utilisateur.
-    let other = a.create_user(user_input(&unique("sync-burst-u2"))).await.unwrap();
+    let other = a
+        .create_user(user_input(&unique("sync-burst-u2")))
+        .await
+        .unwrap();
     let g = a
         .create_group(GroupInput {
             members: vec![member(created.id)],
@@ -536,7 +548,10 @@ async fn une_instance_demarree_en_retard_est_resynchronisee_au_branchement() {
         "resynchronisée par le snapshot du watch"
     );
     let group = b.get_group(g.id).await.unwrap().unwrap();
-    assert_eq!(group.members.iter().map(|m| m.value).collect::<Vec<_>>(), vec![created.id]);
+    assert_eq!(
+        group.members.iter().map(|m| m.value).collect::<Vec<_>>(),
+        vec![created.id]
+    );
 
     // Et elle vit désormais en temps réel : la prochaine écriture arrive
     // par le canal, pas par un nouveau snapshot.

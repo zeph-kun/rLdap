@@ -10,11 +10,11 @@
 //! direct), chaque test ici construit le harnais avec le CACHE.
 
 use http_body_util::BodyExt;
-use ldap3::{Ldap, LdapConnAsync, Scope};
 use ldap_scim_core::cache::CachedDirectory;
 use ldap_scim_core::directory::PgDirectory;
 use ldap_scim_ldap::{LdapConfig, serve};
-use serde_json::{json, Value};
+use ldap3::{Ldap, LdapConnAsync, Scope};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -24,8 +24,16 @@ use uuid::Uuid;
 const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
 const TOKEN: &str = "token-de-test-cache";
-const ADMIN_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_cachewired";
+const ADMIN_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_cachewired"
+);
 const RO_DN: &str = "cn=readonly,dc=example,dc=org";
 const RO_PW: &str = "ro-secret-cachewired";
 
@@ -42,8 +50,9 @@ async fn harness(prefix: &str) -> Harness {
     let pool = pool(prefix).await;
 
     // Un seul index RAM pour les deux vues, exactement comme main.rs.
-    let directory =
-        CachedDirectory::load(PgDirectory::new(pool)).await.expect("cache chargé");
+    let directory = CachedDirectory::load(PgDirectory::new(pool))
+        .await
+        .expect("cache chargé");
 
     let app = ldap_scim_scim::router(directory.clone(), TOKEN);
 
@@ -75,11 +84,13 @@ async fn pool(prefix: &str) -> PgPool {
     MIGRATIONS.run(&pool).await.expect("migrations");
     // users d'abord (CASCADE memberships), puis groups.
     for (table, column) in [("users", "user_name"), ("groups", "display_name")] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE {column} LIKE $1 || '%'"))
-            .bind(format!("{prefix}%"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE {column} LIKE $1 || '%'"
+        ))
+        .bind(format!("{prefix}%"))
+        .execute(&pool)
+        .await
+        .unwrap();
     }
     pool
 }
@@ -115,7 +126,11 @@ async fn request(app: &axum::Router, method: &str, uri: &str, body: Option<Value
 async fn ro_bound(addr: SocketAddr) -> Ldap {
     let (conn, mut ldap) = LdapConnAsync::new(&format!("ldap://{addr}")).await.unwrap();
     ldap3::drive!(conn);
-    ldap.simple_bind(RO_DN, RO_PW).await.unwrap().success().unwrap();
+    ldap.simple_bind(RO_DN, RO_PW)
+        .await
+        .unwrap()
+        .success()
+        .unwrap();
     ldap
 }
 
@@ -174,7 +189,10 @@ async fn ecriture_scim_visible_immediatement_cote_ldap() {
     .await
     .expect("créé via SCIM, visible côté LDAP");
     assert_eq!(
-        entry.attrs.get("entryUUID").and_then(|v| v.first().map(String::as_str)),
+        entry
+            .attrs
+            .get("entryUUID")
+            .and_then(|v| v.first().map(String::as_str)),
         Some(id.as_str())
     );
 }
@@ -231,7 +249,10 @@ async fn renommage_scim_suivi_par_l_index_ram() {
     .await
     .expect("nouveau userName visible immédiatement");
     assert_eq!(
-        entry.attrs.get("entryUUID").and_then(|v| v.first().map(String::as_str)),
+        entry
+            .attrs
+            .get("entryUUID")
+            .and_then(|v| v.first().map(String::as_str)),
         Some(id.as_str()),
         "identité stable par entryUUID"
     );
@@ -273,7 +294,9 @@ async fn membres_de_groupe_suivis_par_le_cache_partage() {
     .await
     .expect("groupe visible");
     assert_eq!(
-        g.attrs.get("member").and_then(|v| v.first().map(String::as_str)),
+        g.attrs
+            .get("member")
+            .and_then(|v| v.first().map(String::as_str)),
         Some(format!("uid={uname},ou=people,dc=example,dc=org").as_str())
     );
     let u = ldap_search_one(
@@ -285,7 +308,9 @@ async fn membres_de_groupe_suivis_par_le_cache_partage() {
     .await
     .expect("utilisateur visible");
     assert_eq!(
-        u.attrs.get("memberOf").and_then(|v| v.first().map(String::as_str)),
+        u.attrs
+            .get("memberOf")
+            .and_then(|v| v.first().map(String::as_str)),
         Some(format!("cn={gname},ou=groups,dc=example,dc=org").as_str())
     );
 

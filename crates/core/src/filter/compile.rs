@@ -89,7 +89,9 @@ fn push(binds: &mut Vec<SqlBind>, bind: SqlBind) -> usize {
 
 /// Échappe les jokers LIKE : la valeur filtrée est un littéral.
 fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// Libellé lisible d'un chemin, pour les messages d'erreur.
@@ -167,12 +169,7 @@ fn resolve(scope: Scope, path: &AttrPath) -> Result<Place, DirectoryError> {
         (Scope::GroupsElem, "value", None) => col("mg.group_id", Ty::Uuid),
         // members[...] : sous-attributs de l'élément m (memberships).
         (Scope::MembersElem, "value", None) => col("m.user_id", Ty::Uuid),
-        _ => {
-            return Err(invalid(format!(
-                "attribut inconnu : {}",
-                label(path)
-            )))
-        }
+        _ => return Err(invalid(format!("attribut inconnu : {}", label(path)))),
     };
     Ok(place)
 }
@@ -188,7 +185,12 @@ fn exists(
     sql: &'static str,
     ty: Ty,
 ) -> Place {
-    Place::Exists { from, alias, join, field: Field { sql, ty } }
+    Place::Exists {
+        from,
+        alias,
+        join,
+        field: Field { sql, ty },
+    }
 }
 
 /// Vérifie qu'une comparaison est possible sur ce type SANS rien lier :
@@ -205,7 +207,9 @@ fn validate(op: Op, ty: Ty, value: &ScimValue, label: &str) -> Result<(), Direct
     if ok {
         Ok(())
     } else {
-        Err(invalid(format!("valeur ou opérateur invalide pour {label}")))
+        Err(invalid(format!(
+            "valeur ou opérateur invalide pour {label}"
+        )))
     }
 }
 
@@ -238,11 +242,17 @@ fn simple_cmp(
                 Op::Co | Op::Sw => {
                     let folded = if ci { s.to_lowercase() } else { s.clone() };
                     let needle = escape_like(&folded);
-                    let pattern =
-                        if op == Op::Co { format!("%{needle}%") } else { format!("{needle}%") };
+                    let pattern = if op == Op::Co {
+                        format!("%{needle}%")
+                    } else {
+                        format!("{needle}%")
+                    };
                     let n = push(binds, SqlBind::Text(pattern));
-                    let column =
-                        if ci { format!("lower({})", field.sql) } else { field.sql.to_string() };
+                    let column = if ci {
+                        format!("lower({})", field.sql)
+                    } else {
+                        field.sql.to_string()
+                    };
                     Ok(format!("{column} LIKE ${n} ESCAPE '\\'"))
                 }
             }
@@ -264,7 +274,9 @@ fn simple_cmp(
                 return Err(invalid(format!("eq uniquement pour {label}")));
             }
             let ScimValue::Str(s) = value else {
-                return Err(invalid(format!("valeur UUID (chaîne) attendue pour {label}")));
+                return Err(invalid(format!(
+                    "valeur UUID (chaîne) attendue pour {label}"
+                )));
             };
             let uuid = Uuid::parse_str(s)
                 .map_err(|_| invalid(format!("UUID invalide pour {label} : {s}")))?;
@@ -311,12 +323,24 @@ fn compile_cmp(
         // Filtre de valeur : UN SEUL EXISTS, toutes les conditions
         // portent sur le MÊME élément de la collection.
         let (elem_scope, from, alias, join) = match (scope, path.attr.as_str()) {
-            (Scope::User, "emails") =>
-                (Scope::EmailsElem, "jsonb_array_elements(u.emails)", "e", None),
-            (Scope::User, "groups") =>
-                (Scope::GroupsElem, "memberships", "mg", Some("mg.user_id = u.id")),
-            (Scope::Group, "members") =>
-                (Scope::MembersElem, "memberships", "m", Some("m.group_id = g.id")),
+            (Scope::User, "emails") => (
+                Scope::EmailsElem,
+                "jsonb_array_elements(u.emails)",
+                "e",
+                None,
+            ),
+            (Scope::User, "groups") => (
+                Scope::GroupsElem,
+                "memberships",
+                "mg",
+                Some("mg.user_id = u.id"),
+            ),
+            (Scope::Group, "members") => (
+                Scope::MembersElem,
+                "memberships",
+                "m",
+                Some("m.group_id = g.id"),
+            ),
             _ => return Err(invalid(format!("filtre de valeur interdit sur {label}"))),
         };
         // Toute erreur sur la comparaison externe (marqueur invalide,
@@ -324,8 +348,11 @@ fn compile_cmp(
         // internes : aucun bind ne fuit en cas d'erreur.
         let outer: Option<(Field, String)> = match &path.sub_attr {
             Some(sub) => {
-                let sub_path =
-                    AttrPath { attr: sub.clone(), sub_attr: None, value_filter: None };
+                let sub_path = AttrPath {
+                    attr: sub.clone(),
+                    sub_attr: None,
+                    value_filter: None,
+                };
                 match resolve(elem_scope, &sub_path)? {
                     Place::Col(field) => {
                         let sub_label = format!("{label}.{sub}");
@@ -335,7 +362,7 @@ fn compile_cmp(
                     Place::Exists { .. } => {
                         return Err(invalid(format!(
                             "sous-attribut de collection inattendu : {sub}"
-                        )))
+                        )));
                     }
                 }
             }
@@ -344,7 +371,7 @@ fn compile_cmp(
                 _ => {
                     return Err(invalid(format!(
                         "valuePath nu sur {label} : Eq(Bool(true)) uniquement"
-                    )))
+                    )));
                 }
             },
         };
@@ -370,11 +397,17 @@ fn compile_cmp(
     // Chemin simple : colonne ou condition d'existence autonome.
     match resolve(scope, path)? {
         Place::Col(field) => simple_cmp(op, &field, value, &label, binds),
-        Place::Exists { from, alias, join, field } => {
+        Place::Exists {
+            from,
+            alias,
+            join,
+            field,
+        } => {
             let cond = simple_cmp(op, &field, value, &label, binds)?;
             Ok(match join {
-                Some(join) =>
-                    format!("EXISTS (SELECT 1 FROM {from} {alias} WHERE {join} AND {cond})"),
+                Some(join) => {
+                    format!("EXISTS (SELECT 1 FROM {from} {alias} WHERE {join} AND {cond})")
+                }
                 None => format!("EXISTS (SELECT 1 FROM {from} {alias} WHERE {cond})"),
             })
         }

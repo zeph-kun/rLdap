@@ -12,8 +12,8 @@
 
 use crate::error::DirectoryError;
 
-pub mod eval;
 mod compile;
+pub mod eval;
 mod parser;
 
 /// Valeur littérale d'une comparaison de filtre.

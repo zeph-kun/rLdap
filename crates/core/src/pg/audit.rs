@@ -27,7 +27,11 @@ impl PgDirectory {
                      CASE WHEN $3::uuid IS NULL THEN NULL ELSE 'user' END, $3, NULL)",
         )
         .bind(actor)
-        .bind(if success { "bind_success" } else { "bind_failure" })
+        .bind(if success {
+            "bind_success"
+        } else {
+            "bind_failure"
+        })
         .bind(resource_id)
         .execute(&self.pool)
         .await?;
@@ -35,16 +39,16 @@ impl PgDirectory {
     }
 }
 
-    pub(super) async fn audit_service_bind(
-        dir: &PgDirectory,
-        actor: &str,
-        success: bool,
-    ) -> Result<(), DirectoryError> {
-        // Bind d'un compte de service (readonly LDAP) : le compte n'est pas
-        // un utilisateur du Core, l'événement est quand même journalisé
-        // avec resource_id NULL (choix M6 documenté dans SPEC/README).
-        dir.audit_bind(actor, success, None).await
-    }
+pub(super) async fn audit_service_bind(
+    dir: &PgDirectory,
+    actor: &str,
+    success: bool,
+) -> Result<(), DirectoryError> {
+    // Bind d'un compte de service (readonly LDAP) : le compte n'est pas
+    // un utilisateur du Core, l'événement est quand même journalisé
+    // avec resource_id NULL (choix M6 documenté dans SPEC/README).
+    dir.audit_bind(actor, success, None).await
+}
 
 // ------------------------------------------------------- A3 : rétention
 
@@ -108,7 +112,11 @@ pub(super) async fn audit_bind_attempt(
          VALUES ('ldap', $1, $2, NULL, NULL, to_jsonb($3::text))",
     )
     .bind(dn)
-    .bind(if success { "bind_success" } else { "bind_failure" })
+    .bind(if success {
+        "bind_success"
+    } else {
+        "bind_failure"
+    })
     .bind(detail)
     .execute(&dir.pool)
     .await?;

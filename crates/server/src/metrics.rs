@@ -19,11 +19,11 @@
 //! Les métriques de process plus fines (mémoire, CPU) sont hors du
 //! périmètre M6 : elles exigent des sondes système spécifiques par OS.
 
+use axum::Router;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use ldap_scim_core::Directory;
 use ldap_scim_ldap::LdapMetrics;
 use std::collections::BTreeMap;
@@ -94,10 +94,16 @@ impl Metrics {
         ));
         out.push_str("# HELP ldap_connections_total Connexions TCP acceptées par la vue LDAP.\n");
         out.push_str("# TYPE ldap_connections_total counter\n");
-        out.push_str(&format!("ldap_connections_total {}\n", self.ldap.connections()));
+        out.push_str(&format!(
+            "ldap_connections_total {}\n",
+            self.ldap.connections()
+        ));
         out.push_str("# HELP process_uptime_seconds Uptime du processus en secondes.\n");
         out.push_str("# TYPE process_uptime_seconds gauge\n");
-        out.push_str(&format!("process_uptime_seconds {}\n", self.uptime_seconds()));
+        out.push_str(&format!(
+            "process_uptime_seconds {}\n",
+            self.uptime_seconds()
+        ));
         out
     }
 }
@@ -191,9 +197,9 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use http_body_util::BodyExt;
-    use ldap3::LdapConnAsync;
-    use ldap_scim_ldap::{LdapConfig, serve};
     use ldap_scim_core::memory::InMemoryDirectory;
+    use ldap_scim_ldap::{LdapConfig, serve};
+    use ldap3::LdapConnAsync;
     use tower::ServiceExt;
 
     const TOKEN: &str = "token-de-test-metrics";
@@ -227,20 +233,22 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 200, "pas de Bearer requis sur /metrics");
         assert_eq!(
-            res.headers()
-                .get(axum::http::header::CONTENT_TYPE)
-                .unwrap(),
+            res.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
             CONTENT_TYPE,
             "Content-Type de l'exposition Prometheus"
         );
         let body = body(res).await;
         assert!(body.contains("# TYPE http_requests_total counter"));
-        assert!(body.contains(
-            "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"200\"} 2"
-        ));
-        assert!(body.contains(
-            "http_requests_total{view=\"scim\",method=\"POST\",status_code=\"409\"} 1"
-        ));
+        assert!(
+            body.contains(
+                "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"200\"} 2"
+            )
+        );
+        assert!(
+            body.contains(
+                "http_requests_total{view=\"scim\",method=\"POST\",status_code=\"409\"} 1"
+            )
+        );
         assert!(body.contains("ldap_binds_total{result=\"success\"} 0"));
         assert!(body.contains("ldap_binds_total{result=\"failure\"} 0"));
         assert!(body.contains("ldap_connections_total 0"));
@@ -271,9 +279,11 @@ mod tests {
             .await
             .unwrap();
         let body = body(res).await;
-        assert!(body.contains(
-            "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"401\"} 1"
-        ));
+        assert!(
+            body.contains(
+                "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"401\"} 1"
+            )
+        );
     }
 
     #[tokio::test]
@@ -328,9 +338,11 @@ mod tests {
             .await
             .unwrap();
         let body = body(res).await;
-        assert!(body.contains(
-            "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"200\"} 1"
-        ));
+        assert!(
+            body.contains(
+                "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"200\"} 1"
+            )
+        );
         assert!(body.contains("ldap_binds_total{result=\"success\"} 1"));
         assert!(body.contains("ldap_connections_total 1"));
     }
@@ -403,9 +415,14 @@ mod tests {
         let body = body(res).await;
         // Seule la requête SCIM est comptée : les probes ne polluent pas
         // le compteur applicatif.
-        assert!(body.contains(
-            "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"401\"} 1"
-        ));
-        assert!(!body.contains("status_code=\"200\""), "aucune requête 200 SCIM n'a eu lieu : {body}");
+        assert!(
+            body.contains(
+                "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"401\"} 1"
+            )
+        );
+        assert!(
+            !body.contains("status_code=\"200\""),
+            "aucune requête 200 SCIM n'a eu lieu : {body}"
+        );
     }
 }

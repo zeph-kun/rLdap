@@ -9,7 +9,11 @@ use serde_json::Value;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-const DATABASE_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
+const DATABASE_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
 const ALICE_ID: &str = "11111111-1111-1111-1111-111111111111";
 const ENGINEERING_ID: &str = "aaaa1111-1111-1111-1111-111111111111";
 /// Token Bearer accepté par le router sous test (M3 : exigé partout).
@@ -18,7 +22,7 @@ const TOKEN: &str = "token-de-test-m3";
 async fn app() -> axum::Router {
     let pool = PgPool::connect(DATABASE_URL)
         .await
-        .expect("PostgreSQL doit être joignable sur localhost:55432 (docker compose up)");
+        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432) (docker compose up)");
     ldap_scim_scim::router(PgDirectory::new(pool), TOKEN)
 }
 
@@ -37,8 +41,12 @@ async fn get(uri: &str) -> (u16, axum::http::HeaderMap, Value) {
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    let json: Value = serde_json::from_slice(&body)
-        .unwrap_or_else(|_| panic!("corps doit être du JSON SCIM valide: {}", String::from_utf8_lossy(&body)));
+    let json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| {
+        panic!(
+            "corps doit être du JSON SCIM valide: {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
     (status, headers, json)
 }
 
@@ -116,9 +124,15 @@ async fn get_users_est_un_list_response_refletant_la_base() {
         json["schemas"][0],
         "urn:ietf:params:scim:api:messages:2.0:ListResponse"
     );
-    assert_eq!(json["totalResults"].as_i64().unwrap(), reference.total_results);
+    assert_eq!(
+        json["totalResults"].as_i64().unwrap(),
+        reference.total_results
+    );
     assert_eq!(json["startIndex"].as_i64().unwrap(), 1);
-    assert_eq!(json["itemsPerPage"].as_i64().unwrap(), reference.items.len() as i64);
+    assert_eq!(
+        json["itemsPerPage"].as_i64().unwrap(),
+        reference.items.len() as i64
+    );
 
     // Chaque ressource a son meta, et alice apparaît avec ses groupes.
     let alice = json["Resources"]
@@ -131,10 +145,12 @@ async fn get_users_est_un_list_response_refletant_la_base() {
     assert!(alice["meta"]["created"].is_string());
     assert!(alice["meta"]["lastModified"].is_string());
     assert_eq!(alice["groups"][0]["value"], ENGINEERING_ID);
-    assert!(alice["meta"]["location"]
-        .as_str()
-        .unwrap()
-        .ends_with(&format!("/scim/v2/Users/{ALICE_ID}")));
+    assert!(
+        alice["meta"]["location"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/scim/v2/Users/{ALICE_ID}"))
+    );
 }
 
 #[tokio::test]
@@ -143,11 +159,16 @@ async fn get_user_par_id_avec_schemas_et_meta() {
     assert_eq!(status, 200);
     assert_eq!(json["id"], ALICE_ID);
     assert_eq!(json["userName"], "alice");
-    assert!(json["schemas"]
-        .as_array()
-        .unwrap()
-        .contains(&"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User".into()));
-    assert_eq!(json["urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"]["employeeNumber"], "E0001");
+    assert!(
+        json["schemas"]
+            .as_array()
+            .unwrap()
+            .contains(&"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User".into())
+    );
+    assert_eq!(
+        json["urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"]["employeeNumber"],
+        "E0001"
+    );
     assert_eq!(json["meta"]["resourceType"], "User");
 }
 
@@ -209,7 +230,11 @@ async fn pagination_apres_la_fin_renvoie_vide_avec_total_exact() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let (_, _, json) = get(&format!("/scim/v2/Users?startIndex={}&count=5", total + 1000)).await;
+    let (_, _, json) = get(&format!(
+        "/scim/v2/Users?startIndex={}&count=5",
+        total + 1000
+    ))
+    .await;
     assert_eq!(json["totalResults"].as_i64().unwrap(), total);
     assert!(json["Resources"].as_array().unwrap().is_empty());
 }
@@ -221,7 +246,10 @@ async fn user_inconnu_renvoie_404_au_format_scim() {
     let (status, headers, json) = get(&format!("/scim/v2/Users/{}", uuid::Uuid::new_v4())).await;
     assert_eq!(status, 404);
     assert_eq!(content_type(&headers), "application/scim+json");
-    assert_eq!(json["schemas"][0], "urn:ietf:params:scim:api:messages:2.0:Error");
+    assert_eq!(
+        json["schemas"][0],
+        "urn:ietf:params:scim:api:messages:2.0:Error"
+    );
     assert_eq!(json["status"], "404", "status est une chaîne");
     assert!(json["detail"].is_string());
 }

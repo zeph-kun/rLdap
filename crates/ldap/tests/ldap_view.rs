@@ -6,13 +6,13 @@
 //! nettoie ; le serveur tourne sur `127.0.0.1:0` (port éphémère lu après
 //! bind), dans le runtime du test.
 
-use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use ldap_scim_core::directory::{Directory, PgDirectory};
 use ldap_scim_core::filter::AttrPath;
 use ldap_scim_core::model::{
     Email, EnterpriseUser, GroupInput, ManagerRef, MemberRef, Name, PatchOp, UserInput,
 };
 use ldap_scim_ldap::{LdapConfig, serve};
+use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use serde_json::json;
 use sqlx::PgPool;
 use std::collections::HashSet;
@@ -20,8 +20,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_ldap";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_ldap"
+);
 const BASE: &str = "dc=example,dc=org";
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const GROUPS: &str = "ou=groups,dc=example,dc=org";
@@ -35,9 +43,9 @@ static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// puis alignement des séquences POSIX (comme pg_crud.rs).
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_ldap")
             .execute(&admin)
             .await;
@@ -116,12 +124,20 @@ async fn ldap_conn(addr: SocketAddr) -> Ldap {
 /// Connexion liée au compte de service readonly (D2 : pas d'anonyme).
 async fn bound(addr: SocketAddr) -> Ldap {
     let mut ldap = ldap_conn(addr).await;
-    ldap.simple_bind(RO_DN, RO_PW).await.expect("bind").success().expect("bind readonly");
+    ldap.simple_bind(RO_DN, RO_PW)
+        .await
+        .expect("bind")
+        .success()
+        .expect("bind readonly");
     ldap
 }
 
 /// Utilisateur de test minimal, mot de passe optionnel.
-async fn create_user(dir: &PgDirectory, name: &str, password: Option<&str>) -> ldap_scim_core::model::User {
+async fn create_user(
+    dir: &PgDirectory,
+    name: &str,
+    password: Option<&str>,
+) -> ldap_scim_core::model::User {
     dir.create_user(UserInput {
         user_name: name.into(),
         password: password.map(str::to_string),
@@ -161,10 +177,7 @@ async fn search(
         .search(base, scope, filter, attrs.to_vec())
         .await
         .expect("recherche LDAP sans erreur I/O");
-    (
-        sr.0.into_iter().map(SearchEntry::construct).collect(),
-        sr.1,
-    )
+    (sr.0.into_iter().map(SearchEntry::construct).collect(), sr.1)
 }
 
 // ============================================================= BIND (D2)
@@ -178,7 +191,10 @@ async fn bind_utilisateur_actif_reussi() {
 
     let mut ldap = ldap_conn(addr).await;
     let res = ldap.simple_bind(&user_dn(&name), "s3cret!").await.unwrap();
-    assert_eq!(res.rc, 0, "bind d'un utilisateur actif avec le bon mot de passe");
+    assert_eq!(
+        res.rc, 0,
+        "bind d'un utilisateur actif avec le bon mot de passe"
+    );
 
     cleanup(&dir, &[u.id], &[]).await;
 }
@@ -206,7 +222,10 @@ async fn bind_mot_de_passe_vide_avec_dn_refuse() {
 
     let mut ldap = ldap_conn(addr).await;
     let res = ldap.simple_bind(&user_dn(&name), "").await.unwrap();
-    assert_eq!(res.rc, 53, "DN avec mot de passe vide => unwillingToPerform (RFC 4513 §5.1.2)");
+    assert_eq!(
+        res.rc, 53,
+        "DN avec mot de passe vide => unwillingToPerform (RFC 4513 §5.1.2)"
+    );
 
     cleanup(&dir, &[u.id], &[]).await;
 }
@@ -234,7 +253,10 @@ async fn bind_compte_desactive_refuse() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = ldap_conn(addr).await;
     let res = ldap.simple_bind(&user_dn(&name), "s3cret!").await.unwrap();
-    assert_eq!(res.rc, 49, "compte inactif => invalidCredentials, même bon mot de passe");
+    assert_eq!(
+        res.rc, 49,
+        "compte inactif => invalidCredentials, même bon mot de passe"
+    );
 
     cleanup(&dir, &[u.id], &[]).await;
 }
@@ -249,7 +271,10 @@ async fn bind_readonly_reussi_et_mauvais_mot_de_passe_refuse() {
     assert_eq!(ok.rc, 0, "bind du compte de service readonly");
 
     let ko = ldap.simple_bind(RO_DN, "autre").await.unwrap();
-    assert_eq!(ko.rc, 49, "mauvais mot de passe readonly => invalidCredentials");
+    assert_eq!(
+        ko.rc, 49,
+        "mauvais mot de passe readonly => invalidCredentials"
+    );
 }
 
 #[tokio::test]
@@ -262,7 +287,10 @@ async fn bind_dn_inconnu_refuse() {
         .simple_bind(&user_dn(&unique("personne")), "peu-importe")
         .await
         .unwrap();
-    assert_eq!(res.rc, 49, "utilisateur inconnu => invalidCredentials, aucune info divulguée");
+    assert_eq!(
+        res.rc, 49,
+        "utilisateur inconnu => invalidCredentials, aucune info divulguée"
+    );
 }
 
 #[tokio::test]
@@ -272,7 +300,10 @@ async fn bind_anonyme_refuse() {
 
     let mut ldap = ldap_conn(addr).await;
     let res = ldap.simple_bind("", "").await.unwrap();
-    assert_eq!(res.rc, 53, "bind anonyme (DN et mot de passe vides) => unwillingToPerform (D2)");
+    assert_eq!(
+        res.rc, 53,
+        "bind anonyme (DN et mot de passe vides) => unwillingToPerform (D2)"
+    );
 }
 
 #[tokio::test]
@@ -300,7 +331,10 @@ async fn recherche_apres_bind_anonyme_refuse_refusee() {
     let refused = ldap.simple_bind("", "").await.unwrap();
     assert_eq!(refused.rc, 53);
     let (_, res) = search(&mut ldap, BASE, Scope::Subtree, "(objectClass=*)", &["*"]).await;
-    assert_eq!(res.rc, 53, "recherche après bind anonyme refusé => unwillingToPerform");
+    assert_eq!(
+        res.rc, 53,
+        "recherche après bind anonyme refusé => unwillingToPerform"
+    );
 }
 
 // ============================================================ ROOT DSE
@@ -338,14 +372,34 @@ async fn scope_one_sur_ou_people_renvoie_les_utilisateurs_pas_les_ou() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::OneLevel, "(objectClass=*)", &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::OneLevel,
+        "(objectClass=*)",
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     let dns: Vec<&str> = entries.iter().map(|e| e.dn.as_str()).collect();
-    assert!(dns.contains(&user_dn(&name).as_str()), "l'utilisateur est directement sous ou=people");
-    assert!(!dns.iter().any(|d| d.starts_with("ou=")), "aucune sous-OU en scope one");
-    assert!(!dns.contains(&BASE), "la base n'est pas un enfant de ou=people");
+    assert!(
+        dns.contains(&user_dn(&name).as_str()),
+        "l'utilisateur est directement sous ou=people"
+    );
+    assert!(
+        !dns.iter().any(|d| d.starts_with("ou=")),
+        "aucune sous-OU en scope one"
+    );
+    assert!(
+        !dns.contains(&BASE),
+        "la base n'est pas un enfant de ou=people"
+    );
     for e in &entries {
-        assert!(e.dn.starts_with("uid="), "en scope one sur ou=people, seuls des utilisateurs : {}", e.dn);
+        assert!(
+            e.dn.starts_with("uid="),
+            "en scope one sur ou=people, seuls des utilisateurs : {}",
+            e.dn
+        );
     }
 
     cleanup(&dir, &[u.id], &[]).await;
@@ -394,7 +448,10 @@ async fn scope_one_sur_base_renvoie_les_deux_ou() {
     assert_eq!(res.rc, 0);
     let dns: HashSet<&str> = entries.iter().map(|e| e.dn.as_str()).collect();
     assert!(dns.contains(PEOPLE) && dns.contains(GROUPS), "les deux OU");
-    assert!(dns.iter().all(|d| d.starts_with("ou=")), "rien d'autre que les OU en scope one sur la base");
+    assert!(
+        dns.iter().all(|d| d.starts_with("ou=")),
+        "rien d'autre que les OU en scope one sur la base"
+    );
 }
 
 #[tokio::test]
@@ -405,9 +462,20 @@ async fn scope_base_sur_dn_utilisateur_renvoie_cette_entree() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
-    assert_eq!(entries.len(), 1, "scope base sur un DN utilisateur : exactement cette entrée");
+    assert_eq!(
+        entries.len(),
+        1,
+        "scope base sur un DN utilisateur : exactement cette entrée"
+    );
     assert_eq!(entries[0].dn, user_dn(&name));
 
     cleanup(&dir, &[u.id], &[]).await;
@@ -419,8 +487,18 @@ async fn base_inconnue_renvoie_no_such_object() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (_, res) = search(&mut ldap, "ou=nullepart,dc=example,dc=org", Scope::Subtree, "(objectClass=*)", &["*"]).await;
-    assert_eq!(res.rc, 32, "base inexistante => noSuchObject (RFC 4511 §4.5.1.2)");
+    let (_, res) = search(
+        &mut ldap,
+        "ou=nullepart,dc=example,dc=org",
+        Scope::Subtree,
+        "(objectClass=*)",
+        &["*"],
+    )
+    .await;
+    assert_eq!(
+        res.rc, 32,
+        "base inexistante => noSuchObject (RFC 4511 §4.5.1.2)"
+    );
 }
 
 // =============================================================== FILTRES
@@ -433,7 +511,14 @@ async fn filtre_egalite() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(uid={name})"), &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(uid={name})"),
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "égalité uid=<userName>");
     assert_eq!(entries[0].dn, user_dn(&name));
@@ -450,14 +535,24 @@ async fn filtre_presence() {
     let mut ldap = bound(addr).await;
 
     // Présence (objectClass=*) sur le DN de l'utilisateur : entrée présente.
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "présence objectClass matche l'entrée");
 
     // Présence d'un attribut réellement absent : aucune entrée.
     let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(mail=*)", &["*"]).await;
     assert_eq!(res.rc, 0);
-    assert!(entries.is_empty(), "un utilisateur sans email n'a pas l'attribut mail");
+    assert!(
+        entries.is_empty(),
+        "un utilisateur sans email n'a pas l'attribut mail"
+    );
 
     cleanup(&dir, &[u.id], &[]).await;
 }
@@ -481,13 +576,27 @@ async fn filtre_sous_chaine() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(cn=Alice {tag}*)"), &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(cn=Alice {tag}*)"),
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "sous-chaîne cn=Ali* matche par préfixe");
     assert_eq!(entries[0].dn, user_dn(&u.user_name));
 
     // Le même préfixe sans le marqueur final ne matche pas (cn exact ≠).
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, "(cn=Alice Personne*)", &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        "(cn=Alice Personne*)",
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert!(entries.is_empty());
 
@@ -510,20 +619,41 @@ async fn sous_chaine_uid_pushdown_prefixe_exact() {
     let mut ldap = bound(addr).await;
 
     // Préfixe : trouvé (chemin SQL indexé users_user_name_ci).
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(uid={tag}*)"), &["uid"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(uid={tag}*)"),
+        &["uid"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "(uid=abc*) trouve abcX, pas xabc");
     assert_eq!(entries[0].dn, user_dn(&format!("{tag}X")));
 
     // Sans la casse (caseIgnore) : même résultat via le même chemin.
     let up = tag.to_uppercase();
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(uid={up}*)"), &["uid"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(uid={up}*)"),
+        &["uid"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "(uid=ABC*) trouve abcX : caseIgnore");
     assert_eq!(entries[0].dn, user_dn(&format!("{tag}X")));
 
     // Préfixe qui ne matche rien : succès, zéro entrée.
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(uid={tag}zzz*)"), &["uid"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(uid={tag}zzz*)"),
+        &["uid"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert!(entries.is_empty());
 
@@ -568,14 +698,28 @@ async fn sous_chaine_cn_pas_de_pushdown() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(cn={tag}*)"), &["cn"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(cn={tag}*)"),
+        &["cn"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "cn=<prefix>* par parcours complet");
     assert_eq!(entries[0].dn, user_dn(&a.user_name));
 
     // Sans la casse : caseIgnore conservé.
     let up = tag.to_uppercase();
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(cn={up}*)"), &["cn"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(cn={up}*)"),
+        &["cn"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "cn sans la casse via le parcours complet");
 
@@ -620,12 +764,26 @@ async fn filtres_and_or_not() {
     assert!(dns.contains(&user_dn(&a).as_str()) && dns.contains(&user_dn(&b).as_str()));
 
     // NOT : négation vraie sur le DN de bob avec un mauvais uid.
-    let (entries, res) = search(&mut ldap, &user_dn(&b), Scope::Base, &format!("(!(uid={a}))"), &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&b),
+        Scope::Base,
+        &format!("(!(uid={a}))"),
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "négation vraie");
 
     // NOT : négation fausse (le uid matche).
-    let (entries, res) = search(&mut ldap, &user_dn(&b), Scope::Base, &format!("(!(uid={b}))"), &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&b),
+        Scope::Base,
+        &format!("(!(uid={b}))"),
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert!(entries.is_empty(), "négation fausse");
 
@@ -653,13 +811,26 @@ async fn selection_etoile_renvoie_les_attributs_utilisateur_pas_les_operationnel
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     let e = &entries[0];
-    assert!(e.attrs.contains_key("uid"), "uid est un attribut utilisateur");
+    assert!(
+        e.attrs.contains_key("uid"),
+        "uid est un attribut utilisateur"
+    );
     assert!(e.attrs.contains_key("objectClass"));
     assert!(e.attrs.contains_key("mail"));
-    assert!(e.attrs.contains_key("uidNumber"), "uidNumber : attribut utilisateur (posixAccount)");
+    assert!(
+        e.attrs.contains_key("uidNumber"),
+        "uidNumber : attribut utilisateur (posixAccount)"
+    );
     assert!(
         !e.attrs.contains_key("entryUUID"),
         "entryUUID est opérationnel : pas avec * seul"
@@ -680,11 +851,25 @@ async fn selection_plus_renvoie_les_operationnels_pas_les_utilisateur() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["+"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["+"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     let e = &entries[0];
-    assert_eq!(attr(e, "entryUUID"), &vec![u.id.to_string()], "entryUUID = id SCIM (identité stable, D4)");
-    assert!(!e.attrs.contains_key("uid"), "+ ne renvoie pas les attributs utilisateur");
+    assert_eq!(
+        attr(e, "entryUUID"),
+        &vec![u.id.to_string()],
+        "entryUUID = id SCIM (identité stable, D4)"
+    );
+    assert!(
+        !e.attrs.contains_key("uid"),
+        "+ ne renvoie pas les attributs utilisateur"
+    );
     assert!(!e.attrs.contains_key("objectClass"));
 
     cleanup(&dir, &[u.id], &[]).await;
@@ -709,7 +894,14 @@ async fn selection_explicite_renvoie_exactement_ces_attributs() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["cn", "mail"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["cn", "mail"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     let e = &entries[0];
     assert_eq!(e.attrs.len(), 2, "uniquement les attributs demandés");
@@ -728,10 +920,20 @@ async fn selection_1_1_renvoie_l_entree_sans_attribut() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["1.1"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["1.1"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1);
-    assert!(entries[0].attrs.is_empty(), "1.1 : entrée avec DN mais aucun attribut");
+    assert!(
+        entries[0].attrs.is_empty(),
+        "1.1 : entrée avec DN mais aucun attribut"
+    );
 
     cleanup(&dir, &[u.id], &[]).await;
 }
@@ -753,13 +955,24 @@ async fn entree_utilisateur_complete() {
                 given_name: Some("Alice".into()),
             }),
             emails: vec![
-                Email { value: format!("{alice_name}@work.example.org"), email_type: Some("work".into()), primary: Some(true) },
-                Email { value: format!("{alice_name}@home.example.org"), email_type: Some("home".into()), primary: None },
+                Email {
+                    value: format!("{alice_name}@work.example.org"),
+                    email_type: Some("work".into()),
+                    primary: Some(true),
+                },
+                Email {
+                    value: format!("{alice_name}@home.example.org"),
+                    email_type: Some("home".into()),
+                    primary: None,
+                },
             ],
             enterprise: Some(EnterpriseUser {
                 employee_number: Some("E0009".into()),
                 department: Some("Engineering".into()),
-                manager: Some(ManagerRef { value: bob.id, display: None }),
+                manager: Some(ManagerRef {
+                    value: bob.id,
+                    display: None,
+                }),
             }),
             ..Default::default()
         })
@@ -769,7 +982,11 @@ async fn entree_utilisateur_complete() {
     let g = dir
         .create_group(GroupInput {
             display_name: display.clone(),
-            members: vec![MemberRef { value: alice.id, display: None, ref_: None }],
+            members: vec![MemberRef {
+                value: alice.id,
+                display: None,
+                ref_: None,
+            }],
             ..Default::default()
         })
         .await
@@ -778,25 +995,57 @@ async fn entree_utilisateur_complete() {
     let mut ldap = bound(addr).await;
 
     // "*" + "+" : tous les attributs.
-    let (entries, res) = search(&mut ldap, &user_dn(&alice_name), Scope::Base, "(objectClass=*)", &["*", "+"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&alice_name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["*", "+"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     let e = &entries[0];
-    assert_eq!(attr(e, "objectClass"), &vec!["inetOrgPerson".to_string(), "posixAccount".to_string()]);
+    assert_eq!(
+        attr(e, "objectClass"),
+        &vec!["inetOrgPerson".to_string(), "posixAccount".to_string()]
+    );
     assert_eq!(attr(e, "uid"), &vec![alice_name.clone()]);
-    assert_eq!(attr(e, "cn"), &vec!["Alice Test".to_string()], "cn = name.formatted");
-    assert_eq!(attr(e, "sn"), &vec!["Test".to_string()], "sn = name.familyName");
+    assert_eq!(
+        attr(e, "cn"),
+        &vec!["Alice Test".to_string()],
+        "cn = name.formatted"
+    );
+    assert_eq!(
+        attr(e, "sn"),
+        &vec!["Test".to_string()],
+        "sn = name.familyName"
+    );
     assert_eq!(attr(e, "givenName"), &vec!["Alice".to_string()]);
     let mut mails = attr(e, "mail").clone();
     mails.sort();
     assert_eq!(
         mails,
-        vec![format!("{alice_name}@home.example.org"), format!("{alice_name}@work.example.org")],
+        vec![
+            format!("{alice_name}@home.example.org"),
+            format!("{alice_name}@work.example.org")
+        ],
         "mail = toutes les valeurs d'emails[]"
     );
     assert_eq!(attr(e, "employeeNumber"), &vec!["E0009".to_string()]);
-    assert_eq!(attr(e, "departmentNumber"), &vec!["Engineering".to_string()]);
-    assert_eq!(attr(e, "manager"), &vec![user_dn(&bob_name)], "manager = DN de l'utilisateur référencé");
-    assert_eq!(attr(e, "memberOf"), &vec![group_dn(&display)], "memberOf = DN du groupe");
+    assert_eq!(
+        attr(e, "departmentNumber"),
+        &vec!["Engineering".to_string()]
+    );
+    assert_eq!(
+        attr(e, "manager"),
+        &vec![user_dn(&bob_name)],
+        "manager = DN de l'utilisateur référencé"
+    );
+    assert_eq!(
+        attr(e, "memberOf"),
+        &vec![group_dn(&display)],
+        "memberOf = DN du groupe"
+    );
     assert_eq!(attr(e, "entryUUID"), &vec![alice.id.to_string()]);
 
     // Attributs POSIX : uidNumber/gidNumber/homeDirectory attribués par le Core.
@@ -804,12 +1053,20 @@ async fn entree_utilisateur_complete() {
     let gid_number: i64 = attr(e, "gidNumber")[0].parse().unwrap();
     assert!(uid_number >= 10000, "uidNumber attribué par le Core");
     assert!(gid_number >= 10000);
-    assert_eq!(attr(e, "homeDirectory"), &vec![format!("/home/{alice_name}")]);
+    assert_eq!(
+        attr(e, "homeDirectory"),
+        &vec![format!("/home/{alice_name}")]
+    );
 
     // AUCUN secret ne sort jamais.
-    assert!(!e.attrs.contains_key("userPassword"), "jamais de mot de passe, ni hash");
     assert!(
-        !e.attrs.values().any(|vals| vals.iter().any(|v| v.contains("argon2") || v.contains("$argon2id$"))),
+        !e.attrs.contains_key("userPassword"),
+        "jamais de mot de passe, ni hash"
+    );
+    assert!(
+        !e.attrs.values().any(|vals| vals
+            .iter()
+            .any(|v| v.contains("argon2") || v.contains("$argon2id$"))),
         "aucune valeur ne contient un hash"
     );
 
@@ -840,7 +1097,14 @@ async fn utilisateur_inactif_pwd_account_locked_time_avec_plus() {
     let mut ldap = bound(addr).await;
 
     // "+" : pwdAccountLockedTime visible (attribut opérationnel).
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["+"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["+"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(
         attr(&entries[0], "pwdAccountLockedTime"),
@@ -849,7 +1113,14 @@ async fn utilisateur_inactif_pwd_account_locked_time_avec_plus() {
     );
 
     // "*" : pas de pwdAccountLockedTime (opérationnel).
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert!(
         !entries[0].attrs.contains_key("pwdAccountLockedTime"),
@@ -873,8 +1144,16 @@ async fn groupe_avec_membres_member_est_les_dn() {
         .create_group(GroupInput {
             display_name: display.clone(),
             members: vec![
-                MemberRef { value: ua.id, display: None, ref_: None },
-                MemberRef { value: ub.id, display: None, ref_: None },
+                MemberRef {
+                    value: ua.id,
+                    display: None,
+                    ref_: None,
+                },
+                MemberRef {
+                    value: ub.id,
+                    display: None,
+                    ref_: None,
+                },
             ],
             ..Default::default()
         })
@@ -883,7 +1162,14 @@ async fn groupe_avec_membres_member_est_les_dn() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, &group_dn(&display), Scope::Base, "(objectClass=*)", &["*", "+"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &group_dn(&display),
+        Scope::Base,
+        "(objectClass=*)",
+        &["*", "+"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     let e = &entries[0];
     let mut classes = attr(e, "objectClass").clone();
@@ -922,7 +1208,14 @@ async fn groupe_vide_omet_member() {
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, &group_dn(&display), Scope::Base, "(objectClass=*)", &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &group_dn(&display),
+        Scope::Base,
+        "(objectClass=*)",
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     let e = &entries[0];
     assert!(
@@ -946,7 +1239,10 @@ async fn entrees_ou_ont_objectclass_organizational_unit() {
         let e = &entries[0];
         let mut classes = attr(e, "objectClass").clone();
         classes.sort();
-        assert_eq!(classes, vec!["organizationalUnit".to_string(), "top".to_string()]);
+        assert_eq!(
+            classes,
+            vec!["organizationalUnit".to_string(), "top".to_string()]
+        );
         assert_eq!(attr(e, "ou"), &vec![ou.to_string()]);
     }
 }
@@ -965,7 +1261,10 @@ async fn toutes_les_ecritures_refusees_unwilling_to_perform() {
     let res = ldap
         .add(
             &format!("cn=nouveau,{PEOPLE}"),
-            vec![("objectClass", vec!["top"].into_iter().collect::<HashSet<_>>())],
+            vec![(
+                "objectClass",
+                vec!["top"].into_iter().collect::<HashSet<_>>(),
+            )],
         )
         .await
         .unwrap();
@@ -975,7 +1274,10 @@ async fn toutes_les_ecritures_refusees_unwilling_to_perform() {
     let res = ldap
         .modify(
             &user_dn(&name),
-            vec![ldap3::Mod::Replace("description", vec!["x"].into_iter().collect::<HashSet<_>>())],
+            vec![ldap3::Mod::Replace(
+                "description",
+                vec!["x"].into_iter().collect::<HashSet<_>>(),
+            )],
         )
         .await
         .unwrap();
@@ -993,7 +1295,14 @@ async fn toutes_les_ecritures_refusees_unwilling_to_perform() {
     assert_eq!(res.rc, 53, "modrdn => unwillingToPerform");
 
     // L'utilisateur est intact.
-    let (entries, res) = search(&mut ldap, &user_dn(&name), Scope::Base, "(objectClass=*)", &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        &user_dn(&name),
+        Scope::Base,
+        "(objectClass=*)",
+        &["*"],
+    )
+    .await;
     assert_eq!(res.rc, 0);
     assert_eq!(entries.len(), 1, "rien n'a été modifié");
 
@@ -1010,7 +1319,10 @@ async fn compare_est_supporte() {
 
     let cmp = ldap.compare(&user_dn(&name), "uid", &name).await.unwrap();
     assert_eq!(cmp.0.rc, 6, "compare true");
-    let cmp = ldap.compare(&user_dn(&name), "uid", "autre-chose").await.unwrap();
+    let cmp = ldap
+        .compare(&user_dn(&name), "uid", "autre-chose")
+        .await
+        .unwrap();
     assert_eq!(cmp.0.rc, 5, "compare false");
 
     cleanup(&dir, &[u.id], &[]).await;
@@ -1037,9 +1349,19 @@ async fn limite_de_resultats_max_results_tronque_avec_size_limit_exceeded() {
     let addr = start_server_with(dir.clone(), cfg).await;
     let mut ldap = bound(addr).await;
 
-    let (entries, res) = search(&mut ldap, PEOPLE, Scope::Subtree, &format!("(uid={prefix}-*)"), &["*"]).await;
+    let (entries, res) = search(
+        &mut ldap,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(uid={prefix}-*)"),
+        &["*"],
+    )
+    .await;
     assert_eq!(entries.len(), 2, "résultats tronqués à max_results");
-    assert_eq!(res.rc, 4, "sizeLimitExceeded, avec les entrées déjà collectées");
+    assert_eq!(
+        res.rc, 4,
+        "sizeLimitExceeded, avec les entrées déjà collectées"
+    );
 
     cleanup(&dir, &ids, &[]).await;
 }
@@ -1058,11 +1380,20 @@ async fn limite_de_resultats_sizelimit_client_tronque_avec_size_limit_exceeded()
 
     let sr = ldap
         .with_search_options(ldap3::SearchOptions::new().sizelimit(2))
-        .search(PEOPLE, Scope::Subtree, &format!("(uid={prefix}-*)"), vec!["*"])
+        .search(
+            PEOPLE,
+            Scope::Subtree,
+            &format!("(uid={prefix}-*)"),
+            vec!["*"],
+        )
         .await
         .unwrap();
     let entries: Vec<SearchEntry> = sr.0.into_iter().map(SearchEntry::construct).collect();
-    assert_eq!(entries.len(), 2, "le sizeLimit client (2 < max_results) prime");
+    assert_eq!(
+        entries.len(),
+        2,
+        "le sizeLimit client (2 < max_results) prime"
+    );
     assert_eq!(sr.1.rc, 4, "sizeLimitExceeded");
 
     cleanup(&dir, &ids, &[]).await;
@@ -1122,8 +1453,13 @@ async fn filtre_mal_forme_protocol_error_et_fermeture() {
 
     let mut buf = vec![0u8; 256];
     let read = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf)).await;
-    let n = read.expect("timeout : le serveur n'a pas répondu").expect("lecture");
-    assert!(n > 0, "un avis de déconnexion protocolError est envoyé avant la fermeture");
+    let n = read
+        .expect("timeout : le serveur n'a pas répondu")
+        .expect("lecture");
+    assert!(
+        n > 0,
+        "un avis de déconnexion protocolError est envoyé avant la fermeture"
+    );
     // Puis EOF : la session est fermée.
     let n2 = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf))
         .await

@@ -18,8 +18,16 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_audit";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_audit"
+);
 
 static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
@@ -28,9 +36,9 @@ static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// puis alignement des séquences POSIX (comme pg_crud.rs).
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_audit")
             .execute(&admin)
             .await;
@@ -81,7 +89,6 @@ fn group_input(display: &str) -> GroupInput {
         ..Default::default()
     }
 }
-
 
 fn path(attr: &str) -> AttrPath {
     AttrPath {
@@ -193,7 +200,10 @@ async fn chaque_ecriture_groupe_produit_une_entree_d_audit() {
     assert_eq!(rows[0].actor, "scim-client");
     assert_eq!(rows[0].action, "create");
     assert_eq!(rows[0].resource_type.as_deref(), Some("group"));
-    assert_eq!(rows[0].detail.as_ref().unwrap()["displayName"], json!(display));
+    assert_eq!(
+        rows[0].detail.as_ref().unwrap()["displayName"],
+        json!(display)
+    );
 
     dir.replace_group(created.id, group_input(&display))
         .await
@@ -212,7 +222,10 @@ async fn chaque_ecriture_groupe_produit_une_entree_d_audit() {
     let rows = audit_of(&pool, created.id).await;
     let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
     assert_eq!(actions, ["create", "replace", "patch", "delete"]);
-    assert!(rows.iter().all(|r| r.resource_type.as_deref() == Some("group")));
+    assert!(
+        rows.iter()
+            .all(|r| r.resource_type.as_deref() == Some("group"))
+    );
     assert!(rows.iter().all(|r| r.source == "scim"));
 }
 
@@ -239,7 +252,10 @@ async fn bind_reussi_produit_une_entree_bind_success() {
     assert_eq!(binds.len(), 1, "un bind => une entrée de bind");
     assert_eq!(binds[0].source, "ldap");
     assert_eq!(binds[0].action, "bind_success");
-    assert_eq!(binds[0].actor, name, "actor = userName tenté (le Core ne connaît pas le DN)");
+    assert_eq!(
+        binds[0].actor, name,
+        "actor = userName tenté (le Core ne connaît pas le DN)"
+    );
     assert_eq!(binds[0].resource_type.as_deref(), Some("user"));
     assert_eq!(binds[0].resource_id, Some(created.id));
 }
@@ -314,7 +330,10 @@ async fn bind_readonly_est_audite_avec_ressource_null() {
 async fn le_audit_d_un_patch_en_echec_n_existe_pas() {
     let pool = pool().await;
     let dir = PgDirectory::new(pool.clone());
-    let created = dir.create_user(user_input(&unique("patch-ko"))).await.unwrap();
+    let created = dir
+        .create_user(user_input(&unique("patch-ko")))
+        .await
+        .unwrap();
 
     // Opérations : la première est valide, la seconde invalide => le
     // PATCH entier échoue, la transaction roule back : AUCUNE entrée
@@ -344,7 +363,10 @@ async fn le_audit_d_un_delete_inconnu_n_existe_pas() {
     let ghost = Uuid::new_v4();
 
     assert!(dir.delete_user(ghost).await.is_err());
-    assert!(audit_of(&pool, ghost).await.is_empty(), "rien d'audité : l'écriture n'a pas eu lieu");
+    assert!(
+        audit_of(&pool, ghost).await.is_empty(),
+        "rien d'audité : l'écriture n'a pas eu lieu"
+    );
 }
 
 // ------------------------------------------------------------- secrets
@@ -378,11 +400,7 @@ async fn aucun_mot_de_passe_ni_hash_dans_l_audit() {
     let rows = audit_by_actor(&pool, &name).await;
     assert!(!rows.is_empty());
     for r in &rows {
-        let detail = r
-            .detail
-            .as_ref()
-            .map(|d| d.to_string())
-            .unwrap_or_default();
+        let detail = r.detail.as_ref().map(|d| d.to_string()).unwrap_or_default();
         assert!(
             !detail.to_lowercase().contains(&secret.to_lowercase()),
             "le mot de passe en clair ne doit jamais apparaître : {detail}"

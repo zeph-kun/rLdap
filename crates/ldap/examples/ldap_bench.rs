@@ -28,8 +28,8 @@
 //! fenêtre de mesure, pas le temps total).
 
 use ldap3::{LdapConn, Scope};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -87,12 +87,10 @@ fn parse_args() -> Args {
             "--pw" => args.pw = it.next().expect("--pw"),
             "--workers" => args.workers = it.next().expect("--workers").parse().unwrap(),
             "--duration" => {
-                args.duration =
-                    Duration::from_secs(it.next().expect("--duration").parse().unwrap())
+                args.duration = Duration::from_secs(it.next().expect("--duration").parse().unwrap())
             }
             "--warmup" => {
-                args.warmup =
-                    Duration::from_secs(it.next().expect("--warmup").parse().unwrap())
+                args.warmup = Duration::from_secs(it.next().expect("--warmup").parse().unwrap())
             }
             "--base" => args.base = it.next().expect("--base"),
             "--users" => {
@@ -152,19 +150,17 @@ fn main() {
                         break;
                     }
                     let ok = match args.mode {
-                        Mode::Bind => {
-                            match LdapConn::new(&args.host) {
-                                Ok(mut ldap) => {
-                                    let bound = ldap
-                                        .simple_bind(&args.dn, &args.pw)
-                                        .map(|r| r.success().is_ok())
-                                        .unwrap_or(false);
-                                    let _ = ldap.unbind();
-                                    bound
-                                }
-                                Err(_) => false,
+                        Mode::Bind => match LdapConn::new(&args.host) {
+                            Ok(mut ldap) => {
+                                let bound = ldap
+                                    .simple_bind(&args.dn, &args.pw)
+                                    .map(|r| r.success().is_ok())
+                                    .unwrap_or(false);
+                                let _ = ldap.unbind();
+                                bound
                             }
-                        }
+                            Err(_) => false,
+                        },
                         Mode::Search | Mode::Presence | Mode::Substring => {
                             let Some(ldap) = persistent.as_mut() else {
                                 break; // bind initial raté : stop.
@@ -176,8 +172,7 @@ fn main() {
                                 Mode::Substring => format!("({}={}*)", args.attr, user),
                                 Mode::Bind => unreachable!(),
                             };
-                            match ldap.search(&args.base, Scope::Subtree, &filter, [&args.attr])
-                            {
+                            match ldap.search(&args.base, Scope::Subtree, &filter, [&args.attr]) {
                                 Ok(res) => {
                                     // rc 0 ou 4 (sizeLimitExceeded : troncature
                                     // légitime au max_results) = opération servie.

@@ -38,8 +38,8 @@ async fn wait_for(mut shutdown: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ldap_scim_ldap::LdapMetrics;
     use ldap_scim_core::memory::InMemoryDirectory;
+    use ldap_scim_ldap::LdapMetrics;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,14 +52,8 @@ mod tests {
         watch::Sender<bool>,
         std::net::SocketAddr,
     ) {
-        let metrics = Arc::new(crate::metrics::Metrics::new(Arc::new(
-            LdapMetrics::new(),
-        )));
-        let app = crate::metrics::http_app(
-            InMemoryDirectory::new(),
-            "token-de-test",
-            metrics,
-        );
+        let metrics = Arc::new(crate::metrics::Metrics::new(Arc::new(LdapMetrics::new())));
+        let app = crate::metrics::http_app(InMemoryDirectory::new(), "token-de-test", metrics);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
@@ -73,8 +67,7 @@ mod tests {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream
             .write_all(
-                format!("GET {target} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!("GET {target} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n").as_bytes(),
             )
             .await
             .unwrap();

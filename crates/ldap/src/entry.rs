@@ -5,10 +5,10 @@
 //! qui ne figure dans le mapping (invariant sécurité SPEC.md).
 
 use crate::dn::Dn;
-use ldap3_proto::proto::LdapPartialAttribute;
 use ldap_scim_core::directory::Directory;
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::model::{Group, PosixAccount, User};
+use ldap3_proto::proto::LdapPartialAttribute;
 
 /// Attribut d'une entrée, avec son statut opérationnel (RFC 4511 §4.5.1 :
 /// `*` = attributs utilisateur, `+` = opérationnels).
@@ -43,7 +43,12 @@ impl LdapEntry {
     /// Valeurs textuelles d'un attribut (UTF-8 au mieux, tel quel sinon).
     pub fn strings_of(&self, name: &str) -> Vec<String> {
         self.get(name)
-            .map(|a| a.vals.iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect())
+            .map(|a| {
+                a.vals
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -70,7 +75,9 @@ impl LdapEntry {
             .filter(|a| {
                 (star && !a.operational)
                     || (plus && a.operational)
-                    || requested.iter().any(|r| r.trim().eq_ignore_ascii_case(a.name))
+                    || requested
+                        .iter()
+                        .any(|r| r.trim().eq_ignore_ascii_case(a.name))
             })
             .map(|a| LdapPartialAttribute {
                 atype: a.name.to_string(),
@@ -87,11 +94,19 @@ fn bytes(vals: impl IntoIterator<Item = impl Into<String>>) -> Vec<Vec<u8>> {
 }
 
 fn user_attr(name: &'static str, vals: impl IntoIterator<Item = impl Into<String>>) -> LdapAttr {
-    LdapAttr { name, vals: bytes(vals), operational: false }
+    LdapAttr {
+        name,
+        vals: bytes(vals),
+        operational: false,
+    }
 }
 
 fn op_attr(name: &'static str, vals: impl IntoIterator<Item = impl Into<String>>) -> LdapAttr {
-    LdapAttr { name, vals: bytes(vals), operational: true }
+    LdapAttr {
+        name,
+        vals: bytes(vals),
+        operational: true,
+    }
 }
 
 /// Marqueur `pwdAccountLockedTime` d'un compte désactivé (SPEC.md : mapping
@@ -284,7 +299,10 @@ pub async fn user_entry_with_posix(
         if let Some(manager) = &enterprise.manager {
             // manager = DN de l'utilisateur référencé (résolu via le Core).
             if let Some(mgr) = dir.get_user(manager.value).await? {
-                attrs.push(user_attr("manager", [Dn::user(&mgr.user_name, base).to_string()]));
+                attrs.push(user_attr(
+                    "manager",
+                    [Dn::user(&mgr.user_name, base).to_string()],
+                ));
             }
         }
     }
@@ -408,8 +426,14 @@ mod tests {
         // Vide : tous les attributs utilisateur (pas les opérationnels).
         assert_eq!(names(&e.select(&[], false)), ["objectClass", "uid"]);
         // `*` : idem, `+` ajoute les opérationnels.
-        assert_eq!(names(&e.select(&req(&["*"]), false)), ["objectClass", "uid"]);
-        assert_eq!(names(&e.select(&req(&["+", "*"]), false)), ["objectClass", "uid", "entryUUID"]);
+        assert_eq!(
+            names(&e.select(&req(&["*"]), false)),
+            ["objectClass", "uid"]
+        );
+        assert_eq!(
+            names(&e.select(&req(&["+", "*"]), false)),
+            ["objectClass", "uid", "entryUUID"]
+        );
         // `1.1` : rien, même combiné.
         assert!(e.select(&req(&["1.1"]), false).is_empty());
         assert!(e.select(&req(&["1.1", "*"]), false).is_empty());

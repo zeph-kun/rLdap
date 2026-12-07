@@ -14,15 +14,15 @@
 //! Un [`Directory`] factice compte les appels : un test échoue si la vue
 //! fait un parcours complet là où le Core sait filtrer en SQL.
 
-use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use ldap_scim_core::directory::{Directory, Page, PageReq};
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::{ScimFilter, ScimValue};
 use ldap_scim_core::model::{Group, Meta, PosixAccount, User};
 use ldap_scim_ldap::{LdapConfig, serve};
+use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 use uuid::Uuid;
 
@@ -73,7 +73,10 @@ impl Directory for CountingDir {
     }
 
     async fn list_groups(&self, _page: PageReq) -> Result<Page<Group>, DirectoryError> {
-        Ok(Page { total_results: 0, items: vec![] })
+        Ok(Page {
+            total_results: 0,
+            items: vec![],
+        })
     }
 
     async fn get_group(&self, _id: Uuid) -> Result<Option<Group>, DirectoryError> {
@@ -101,7 +104,10 @@ impl Directory for CountingDir {
             .filter(|u| u.user_name.to_lowercase().starts_with(&prefix))
             .cloned()
             .collect();
-        Ok(Page { total_results: items.len() as i64, items })
+        Ok(Page {
+            total_results: items.len() as i64,
+            items,
+        })
     }
 
     async fn get_posix_accounts(
@@ -151,7 +157,11 @@ async fn bound(addr: std::net::SocketAddr) -> Ldap {
         .await
         .expect("connexion TCP");
     ldap3::drive!(conn);
-    ldap.simple_bind(RO_DN, RO_PW).await.expect("bind").success().expect("bind readonly");
+    ldap.simple_bind(RO_DN, RO_PW)
+        .await
+        .expect("bind")
+        .success()
+        .expect("bind readonly");
     ldap
 }
 
@@ -216,7 +226,10 @@ async fn presence_uid_sans_fragment_ne_pousse_pas() {
             "uid=xabc,ou=people,dc=example,dc=org",
         ]
     );
-    assert!(dir.list_calls.load(Ordering::SeqCst) >= 1, "parcours complet attendu");
+    assert!(
+        dir.list_calls.load(Ordering::SeqCst) >= 1,
+        "parcours complet attendu"
+    );
     assert_eq!(
         dir.filtered_calls.load(Ordering::SeqCst),
         0,
@@ -235,7 +248,10 @@ async fn sous_chaine_cn_ne_pousse_pas() {
     // complet, sémantique caseIgnore inchangée : "Abc Person" matche.
     let dns = search(&mut ldap, "(cn=Abc*)", BASE).await;
     assert_eq!(dns, vec!["uid=xabc,ou=people,dc=example,dc=org"]);
-    assert!(dir.list_calls.load(Ordering::SeqCst) >= 1, "parcours complet attendu");
+    assert!(
+        dir.list_calls.load(Ordering::SeqCst) >= 1,
+        "parcours complet attendu"
+    );
     assert_eq!(
         dir.filtered_calls.load(Ordering::SeqCst),
         0,
@@ -254,7 +270,10 @@ async fn sous_chaine_avec_joker_echappe_ne_pousse_pas() {
     // complet — aucun uid ne contient "abc*", donc zéro résultat.
     let dns = search(&mut ldap, r"(uid=abc\2a*)", BASE).await;
     assert!(dns.is_empty());
-    assert!(dir.list_calls.load(Ordering::SeqCst) >= 1, "parcours complet attendu");
+    assert!(
+        dir.list_calls.load(Ordering::SeqCst) >= 1,
+        "parcours complet attendu"
+    );
     assert_eq!(
         dir.filtered_calls.load(Ordering::SeqCst),
         0,

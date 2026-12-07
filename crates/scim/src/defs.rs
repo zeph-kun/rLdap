@@ -7,10 +7,8 @@
 
 use serde::Serialize;
 
-pub(crate) const SCHEMA_SPC: &str =
-    "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig";
-pub(crate) const SCHEMA_RESOURCE_TYPE: &str =
-    "urn:ietf:params:scim:schemas:core:2.0:ResourceType";
+pub(crate) const SCHEMA_SPC: &str = "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig";
+pub(crate) const SCHEMA_RESOURCE_TYPE: &str = "urn:ietf:params:scim:schemas:core:2.0:ResourceType";
 pub(crate) const SCHEMA_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Schema";
 
 // Source de vérité des URN de schéma : le modèle du Core. La vue ne fait
@@ -77,8 +75,15 @@ pub(crate) fn service_provider_config() -> ServiceProviderConfig {
     ServiceProviderConfig {
         schemas: [SCHEMA_SPC],
         patch: SimpleCapability { supported: true },
-        bulk: BulkCapability { supported: false, max_operations: 0, max_payload_size: 0 },
-        filter: FilterCapability { supported: true, max_results: MAX_RESULTS },
+        bulk: BulkCapability {
+            supported: false,
+            max_operations: 0,
+            max_payload_size: 0,
+        },
+        filter: FilterCapability {
+            supported: true,
+            max_results: MAX_RESULTS,
+        },
         change_password: SimpleCapability { supported: false },
         sort: SimpleCapability { supported: false },
         etag: SimpleCapability { supported: false },
@@ -183,10 +188,7 @@ impl Attribute {
         }
     }
 
-    fn complex(
-        name: &'static str,
-        sub_attributes: Vec<Attribute>,
-    ) -> Self {
+    fn complex(name: &'static str, sub_attributes: Vec<Attribute>) -> Self {
         let mut a = Self::new(name, "complex");
         a.sub_attributes = sub_attributes;
         a
@@ -283,8 +285,7 @@ pub(crate) fn user_schema() -> SchemaDef {
                 "emails",
                 vec![
                     Attribute::new("value", "string"),
-                    Attribute::new("type", "string")
-                        .canonical_values(&["work", "home", "other"]),
+                    Attribute::new("type", "string").canonical_values(&["work", "home", "other"]),
                     Attribute::new("primary", "boolean"),
                 ],
             )

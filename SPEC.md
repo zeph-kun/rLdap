@@ -321,3 +321,15 @@ Décisions tranchées par l'utilisateur le 2026-10-13 :
 | D3 | Classes de groupe : `groupOfNames`, `posixGroup`, ou les deux ? | **Les deux, avec `posixGroup` auxiliaire (rfc2307bis) ; un groupe vide omet `member`** |
 | D4 | Renommer un utilisateur change-t-il son DN ? | **Oui : DN calculé depuis `userName`, identité stable par `entryUUID`** |
 | D5 | TLS natif ou terminé par un proxy ? | **LDAPS (636) natif, HTTPS par un proxy** |
+
+Décisions tranchées par l'utilisateur le 2026-12-07 (« l'annuaire le plus optimisé possible pour tous les cas de figure », voir docs/REVUE-PRODUCTION.md) :
+
+| # | Question | Décision |
+|---|---|---|
+| R1 | Garder les hash de mots de passe dans l'index RAM ? | **Oui** : le bind est servi depuis la RAM (PostgreSQL hors du chemin du bind), l'audit des binds part par un écrivain asynchrone tamponné, sans perte silencieuse. Les hash ne sortent toujours d'aucune vue ni d'aucun log. |
+| R2 | Échelle cible ? | **Jusqu'à 1 million d'utilisateurs, 100 000 groupes, des groupes jusqu'à 100 000 membres.** Resync incrémental (filigrane de transactions) au lieu du reload complet ; mémoire mesurée et publiée. |
+| R3 | Requêtes concurrentes sur une même connexion LDAP ? | **Oui** : les opérations hors bind s'exécutent en parallèle (RFC 4511), le bind reste exclusif, `abandon` annule l'opération visée. |
+
+### Objectif de performance (2026-12-07)
+
+Plus rapide qu'OpenDJ sur **tous** les chemins de lecture réalistes, mesurés avec groupes réalistes et filtres composés depuis le suffixe (tableau de docs/REVUE-PRODUCTION.md) ; aucune lecture LDAP/SCIM ne dépend de PostgreSQL ; une écriture ne bloque jamais les lectures.

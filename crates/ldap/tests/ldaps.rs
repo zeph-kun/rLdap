@@ -6,17 +6,25 @@
 //! dans un répertoire temporaire ; le client `ldap3` l'accepte via
 //! `danger_accept_invalid_certs` (uniquement en test).
 
-use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope};
 use ldap_scim_core::directory::PgDirectory;
-use ldap_scim_ldap::{serve, serve_tls, LdapConfig, LdapMetrics, TlsConfig};
+use ldap_scim_ldap::{LdapConfig, LdapMetrics, TlsConfig, serve, serve_tls};
+use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_ldaps";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_ldaps"
+);
 const RO_DN: &str = "cn=readonly,dc=example,dc=org";
 const RO_PW: &str = "ro-secret-pw";
 
@@ -26,9 +34,9 @@ static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// migrations, alignement des séquences POSIX (comme ldap_view.rs).
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_ldaps")
             .execute(&admin)
             .await;
@@ -158,12 +166,13 @@ async fn bind_readonly_reussit_sur_ldaps_puis_recherche() {
     assert!(!entries.is_empty(), "l'entrée racine est renvoyée");
 
     // Le bind readonly est audité par le Core (M6), resource_id NULL.
-    let (n,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE actor = $1 AND action = 'bind_success'")
-            .bind(&ro_dn)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_log WHERE actor = $1 AND action = 'bind_success'",
+    )
+    .bind(&ro_dn)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(n, 1, "le bind readonly sur LDAPS laisse une trace d'audit");
 }
 
@@ -207,7 +216,11 @@ async fn le_hook_metriques_compte_connexions_et_binds() {
 
     // Une connexion, un bind readonly réussi.
     let mut ok = ldap_conn(addr).await;
-    ok.simple_bind(RO_DN, RO_PW).await.unwrap().success().unwrap();
+    ok.simple_bind(RO_DN, RO_PW)
+        .await
+        .unwrap()
+        .success()
+        .unwrap();
     assert_eq!(metrics.connections(), 1, "une connexion TCP acceptée");
     assert_eq!(metrics.binds_success(), 1, "un bind réussi");
     assert_eq!(metrics.binds_failure(), 0);
@@ -217,7 +230,11 @@ async fn le_hook_metriques_compte_connexions_et_binds() {
     let res = ko.simple_bind(RO_DN, "faux-mot-de-passe").await.unwrap();
     assert!(res.success().is_err(), "le bind doit échouer");
     assert_eq!(metrics.connections(), 2);
-    assert_eq!(metrics.binds_success(), 1, "le compteur de succès est intact");
+    assert_eq!(
+        metrics.binds_success(),
+        1,
+        "le compteur de succès est intact"
+    );
     assert_eq!(metrics.binds_failure(), 1, "un bind échoué");
 
     // Bind utilisateur inconnu : échec compté, rien divulgué au client.

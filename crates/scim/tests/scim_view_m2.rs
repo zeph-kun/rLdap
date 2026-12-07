@@ -4,15 +4,16 @@
 
 use axum::body::Body;
 use http_body_util::BodyExt;
-use ldap_scim_core::{Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User};
 use ldap_scim_core::memory::InMemoryDirectory;
+use ldap_scim_core::{
+    Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User,
+};
 use ldap_scim_scim::router;
 use serde_json::json;
 use tower::util::ServiceExt;
 use uuid::Uuid;
 
-const ENTERPRISE_SCHEMA: &str =
-    "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+const ENTERPRISE_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 
 const ALICE_ID: &str = "00000000-0000-0000-0000-000000000001";
 const BOB_ID: &str = "00000000-0000-0000-0000-000000000002";
@@ -156,9 +157,14 @@ async fn oneshot(
         None => Body::empty(),
     };
     // M3 : toutes les requêtes portent le header Bearer.
-    app.oneshot(builder.header("authorization", format!("Bearer {TOKEN}")).body(body).unwrap())
-        .await
-        .unwrap()
+    app.oneshot(
+        builder
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(body)
+            .unwrap(),
+    )
+    .await
+    .unwrap()
 }
 
 async fn get(path_and_query: &str) -> axum::http::Response<Body> {
@@ -281,10 +287,7 @@ async fn post_user_accepte_les_cles_json_insensibles_a_la_casse() {
     assert_eq!(body["active"], json!(false));
     assert_eq!(body["emails"][0]["value"], json!("Eve@Example.ORG"));
     assert_eq!(body["emails"][0]["type"], json!("home"));
-    assert_eq!(
-        body[ENTERPRISE_SCHEMA]["employeeNumber"],
-        json!("E-42")
-    );
+    assert_eq!(body[ENTERPRISE_SCHEMA]["employeeNumber"], json!("E-42"));
     assert_eq!(body[ENTERPRISE_SCHEMA]["manager"]["value"], json!(BOB_ID));
 }
 
@@ -324,7 +327,11 @@ async fn post_user_urn_extension_casse_canonique_et_deformee() {
             "l'URN {urn} doit être acceptée"
         );
         let body = body_json(res).await;
-        assert_eq!(body[ENTERPRISE_SCHEMA]["employeeNumber"], json!("E-99"), "{urn}");
+        assert_eq!(
+            body[ENTERPRISE_SCHEMA]["employeeNumber"],
+            json!("E-99"),
+            "{urn}"
+        );
         assert_eq!(body[ENTERPRISE_SCHEMA]["department"], json!("Dev"), "{urn}");
     }
 
@@ -437,7 +444,12 @@ async fn post_group_sans_displayname_est_un_400() {
 #[tokio::test]
 async fn post_group_en_doublon_est_un_409_uniqueness() {
     // Group.displayName unique, insensible à la casse (RDN LDAP).
-    let res = request("POST", "/scim/v2/Groups", Some(json!({"displayName": "ENGINEERS"}))).await;
+    let res = request(
+        "POST",
+        "/scim/v2/Groups",
+        Some(json!({"displayName": "ENGINEERS"})),
+    )
+    .await;
     assert_eq!(res.status(), axum::http::StatusCode::CONFLICT);
     let body = body_json(res).await;
     assert_eq!(body["status"], json!("409"));
@@ -474,10 +486,19 @@ async fn put_user_remplace_efface_lomis_mais_conserve_active() {
     .await;
     assert_eq!(res.status(), axum::http::StatusCode::OK);
     let alice = body_json(res).await;
-    assert!(alice.get("emails").is_none(), "emails omis = effacé (RFC 7643 §2.5)");
+    assert!(
+        alice.get("emails").is_none(),
+        "emails omis = effacé (RFC 7643 §2.5)"
+    );
     assert!(alice.get("name").is_none(), "name omis = effacé");
-    assert!(alice.get("externalId").is_none(), "externalId omis = effacé");
-    assert!(alice.get(ENTERPRISE_SCHEMA).is_none(), "extension omise = effacée");
+    assert!(
+        alice.get("externalId").is_none(),
+        "externalId omis = effacé"
+    );
+    assert!(
+        alice.get(ENTERPRISE_SCHEMA).is_none(),
+        "extension omise = effacée"
+    );
     // PUT répond la représentation complète, avec meta et groups recalculés.
     assert_eq!(alice["meta"]["resourceType"], json!("User"));
     assert_eq!(alice["groups"][0]["display"], json!("Engineers"));
@@ -488,8 +509,8 @@ async fn put_user_conserve_le_password_omis_au_niveau_du_fake() {
     // Le password est write-only : sa conservation par PUT n'est PAS
     // observable par HTTP (il ne sort jamais). On la vérifie donc au
     // seam Directory lui-même, via le helper de test du fake.
-    use ldap_scim_core::{Directory, UserInput};
     use ldap_scim_core::memory::InMemoryDirectory;
+    use ldap_scim_core::{Directory, UserInput};
 
     let dir = InMemoryDirectory::new();
     let created = dir
@@ -563,7 +584,12 @@ async fn put_user_sans_username_est_un_400_invalid_value() {
 
 #[tokio::test]
 async fn put_user_avec_id_non_uuid_est_un_400() {
-    let res = request("PUT", "/scim/v2/Users/pas-un-uuid", Some(json!({"userName": "x"}))).await;
+    let res = request(
+        "PUT",
+        "/scim/v2/Users/pas-un-uuid",
+        Some(json!({"userName": "x"})),
+    )
+    .await;
     assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
     let body = body_json(res).await;
     assert_eq!(body["scimType"], json!("invalidValue"));
@@ -619,7 +645,10 @@ async fn put_group_remplace_les_membres_et_le_nom() {
     let body = body_json(res).await;
     let members = body["members"].as_array().unwrap();
     assert_eq!(members.len(), 2, "doublons dédoublonnés: {body}");
-    let values: Vec<&str> = members.iter().map(|m| m["value"].as_str().unwrap()).collect();
+    let values: Vec<&str> = members
+        .iter()
+        .map(|m| m["value"].as_str().unwrap())
+        .collect();
     assert!(values.contains(&ALICE_ID));
     assert!(values.contains(&CAROL_ID));
 
@@ -677,7 +706,13 @@ async fn delete_user_repond_204_corps_vide_puis_404_et_retire_les_appartenances(
     assert!(bytes.is_empty(), "204 = corps vide, reçu: {bytes:?}");
 
     // Supprimé : GET → 404, second DELETE → 404.
-    let res = oneshot(app.clone(), "GET", &format!("/scim/v2/Users/{ALICE_ID}"), None).await;
+    let res = oneshot(
+        app.clone(),
+        "GET",
+        &format!("/scim/v2/Users/{ALICE_ID}"),
+        None,
+    )
+    .await;
     assert_eq!(res.status(), axum::http::StatusCode::NOT_FOUND);
     let res = oneshot(
         app.clone(),
@@ -712,7 +747,13 @@ async fn delete_group_repond_204_puis_404_et_user_groups_devient_vide() {
     .await;
     assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
 
-    let res = oneshot(app.clone(), "GET", &format!("/scim/v2/Groups/{SALES_ID}"), None).await;
+    let res = oneshot(
+        app.clone(),
+        "GET",
+        &format!("/scim/v2/Groups/{SALES_ID}"),
+        None,
+    )
+    .await;
     assert_eq!(res.status(), axum::http::StatusCode::NOT_FOUND);
     let res = oneshot(
         app.clone(),
@@ -796,7 +837,11 @@ async fn patch_user_op_add_majuscule_ajoute_un_email() {
     let emails = alice["emails"].as_array().unwrap();
     assert_eq!(emails.len(), 2, "add emails = ajout au tableau: {alice}");
     assert!(emails.iter().any(|e| e["value"] == json!("alice@home.org")));
-    assert!(emails.iter().any(|e| e["value"] == json!("alice@example.org")));
+    assert!(
+        emails
+            .iter()
+            .any(|e| e["value"] == json!("alice@example.org"))
+    );
 }
 
 #[tokio::test]
@@ -861,11 +906,7 @@ async fn patch_user_avec_attribut_inconnu_dans_le_path_est_un_400() {
 
 #[tokio::test]
 async fn patch_user_op_inconnu_ou_manquant_est_un_400() {
-    for op in [
-        Some(json!("merge")),
-        Some(json!("")),
-        None,
-    ] {
+    for op in [Some(json!("merge")), Some(json!("")), None] {
         let mut operation = json!({ "path": "displayName", "value": "X" });
         match &op {
             Some(v) => operation["op"] = v.clone(),
@@ -879,7 +920,11 @@ async fn patch_user_op_inconnu_ou_manquant_est_un_400() {
             Some(patch_body(json!([operation]))),
         )
         .await;
-        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST, "op={op:?}");
+        assert_eq!(
+            res.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "op={op:?}"
+        );
         let body = body_json(res).await;
         assert_eq!(body["status"], json!("400"));
         assert_eq!(body["scimType"], json!("invalidValue"));
@@ -906,7 +951,9 @@ async fn patch_user_inconnu_est_un_404() {
     let res = request(
         "PATCH",
         &format!("/scim/v2/Users/{INCONNU_ID}"),
-        Some(patch_body(json!([{ "op": "replace", "value": {"displayName": "X"} }]))),
+        Some(patch_body(
+            json!([{ "op": "replace", "value": {"displayName": "X"} }]),
+        )),
     )
     .await;
     assert_eq!(res.status(), axum::http::StatusCode::NOT_FOUND);
@@ -960,7 +1007,11 @@ async fn patch_user_remove_efface_un_sous_attribut() {
         alice["name"].get("familyName").is_none(),
         "sous-attribut retiré: {alice}"
     );
-    assert_eq!(alice["name"]["givenName"], json!("Alice"), "les autres restent");
+    assert_eq!(
+        alice["name"]["givenName"],
+        json!("Alice"),
+        "les autres restent"
+    );
 }
 
 #[tokio::test]
@@ -974,7 +1025,11 @@ async fn patch_user_ne_permet_pas_de_modifer_groups_ni_id() {
             ]))),
         )
         .await;
-        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST, "path={path}");
+        assert_eq!(
+            res.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "path={path}"
+        );
     }
 }
 
@@ -1040,16 +1095,26 @@ async fn filter_username_eq_renvoie_les_correspondances_insensibles_a_la_casse()
     let res = get(&format!(
         "/scim/v2/Users?FILTER={}",
         urlencode("userName eq \"alice\"")
-    )).await;
+    ))
+    .await;
     assert_eq!(res.status(), axum::http::StatusCode::OK);
     assert_eq!(body_json(res).await["totalResults"], json!(1));
 }
 
 #[tokio::test]
 async fn filter_invalide_ou_attribut_inconnu_est_un_400_invalid_filter() {
-    for filter in ["userName eq", "emails.type eq", "foo eq \"x\"", "userName pr"] {
+    for filter in [
+        "userName eq",
+        "emails.type eq",
+        "foo eq \"x\"",
+        "userName pr",
+    ] {
         let res = get(&filter_query(filter)).await;
-        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST, "filter={filter:?}");
+        assert_eq!(
+            res.status(),
+            axum::http::StatusCode::BAD_REQUEST,
+            "filter={filter:?}"
+        );
         assert_scim_content_type(&res);
         let body = body_json(res).await;
         assert_eq!(body["status"], json!("400"));
@@ -1107,7 +1172,11 @@ async fn filter_valeur_emails_exige_le_meme_element() {
     )
     .await;
     let body = body_json(res).await;
-    assert_eq!(body["totalResults"], json!(0), "aucun élément ne matche tout: {body}");
+    assert_eq!(
+        body["totalResults"],
+        json!(0),
+        "aucun élément ne matche tout: {body}"
+    );
 
     // emails.type eq "work" and emails.value sw "dana" : DEUX conditions
     // indépendantes → deux emails différents conviennent → dana matche.
@@ -1122,7 +1191,11 @@ async fn filter_valeur_emails_exige_le_meme_element() {
     )
     .await;
     let body = body_json(res).await;
-    assert_eq!(body["totalResults"], json!(1), "deux éléments distincts: {body}");
+    assert_eq!(
+        body["totalResults"],
+        json!(1),
+        "deux éléments distincts: {body}"
+    );
     assert_eq!(body["Resources"][0]["userName"], json!("dana"));
 }
 
@@ -1258,7 +1331,11 @@ async fn scenario_creer_filtrer_patcher_supprimer_via_http() {
     let zoe = body_json(res).await;
     assert_eq!(zoe["active"], json!(false));
     assert_eq!(zoe["displayName"], json!("Zoe Z."));
-    assert_eq!(zoe["emails"][0]["value"], json!("zoe@x.org"), "fusion, pas remplacement");
+    assert_eq!(
+        zoe["emails"][0]["value"],
+        json!("zoe@x.org"),
+        "fusion, pas remplacement"
+    );
 
     // 4. Supprimer, puis constater.
     let res = oneshot(app.clone(), "DELETE", &format!("/scim/v2/Users/{id}"), None).await;
@@ -1272,10 +1349,7 @@ async fn filter_les_valeurs_sont_des_litteraux_pas_du_sql() {
     // Tentative d'injection via la valeur du filtre : elle est un
     // LITTÉRAL lié (paramètre lié côté Core), jamais du SQL/du code.
     // Ici : la requête réussit et ne renvoie simplement rien.
-    let res = get(&filter_query(
-        "userName eq \"x' ; DROP TABLE users; --\"",
-    ))
-    .await;
+    let res = get(&filter_query("userName eq \"x' ; DROP TABLE users; --\"")).await;
     assert_eq!(res.status(), axum::http::StatusCode::OK);
     let body = body_json(res).await;
     assert_eq!(body["totalResults"], json!(0));

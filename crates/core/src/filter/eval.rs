@@ -84,7 +84,9 @@ impl FVal {
                     return Err(invalid(&format!("eq uniquement pour {label}")));
                 }
                 let ScimValue::Str(s) = value else {
-                    return Err(invalid(&format!("valeur UUID (chaîne) attendue pour {label}")));
+                    return Err(invalid(&format!(
+                        "valeur UUID (chaîne) attendue pour {label}"
+                    )));
                 };
                 let uuid = Uuid::parse_str(s)
                     .map_err(|_| invalid(&format!("UUID invalide pour {label} : {s}")))?;
@@ -110,9 +112,11 @@ fn user_field(u: &User, path: &AttrPath) -> Result<FVal, DirectoryError> {
         ("username", None) => FVal::CiText(Some(u.user_name.clone())),
         ("active", None) => FVal::Bool(Some(u.active)),
         ("displayname", None) => FVal::CiText(u.display_name.clone()),
-        ("employeenumber", None) => {
-            FVal::ExactText(u.enterprise.as_ref().and_then(|e| e.employee_number.clone()))
-        }
+        ("employeenumber", None) => FVal::ExactText(
+            u.enterprise
+                .as_ref()
+                .and_then(|e| e.employee_number.clone()),
+        ),
         ("department", None) => {
             FVal::CiText(u.enterprise.as_ref().and_then(|e| e.department.clone()))
         }

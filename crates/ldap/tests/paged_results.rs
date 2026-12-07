@@ -6,18 +6,26 @@
 //! Contrat figé vérifié au passage : sans contrôle, comportement
 //! identique (les contrôles non critiques sont ignorés).
 
-use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
-use ldap3::controls::{ControlParser, PagedResults, RawControl};
 use ldap_scim_core::directory::{Directory, PgDirectory};
 use ldap_scim_core::model::UserInput;
 use ldap_scim_ldap::{LdapConfig, serve};
+use ldap3::controls::{ControlParser, PagedResults, RawControl};
+use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_a1";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_a1"
+);
 const BASE: &str = "dc=example,dc=org";
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const SUBSCHEMA: &str = "cn=Subschema,dc=example,dc=org";
@@ -32,9 +40,9 @@ static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// « already exists » est ignorée volontairement), migrations embarquées.
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_a1")
             .execute(&admin)
             .await;
@@ -53,7 +61,9 @@ async fn setup() {
 
 async fn pool() -> PgPool {
     setup().await;
-    PgPool::connect(TEST_URL).await.expect("connexion à ldap_scim_a1")
+    PgPool::connect(TEST_URL)
+        .await
+        .expect("connexion à ldap_scim_a1")
 }
 
 fn unique(prefix: &str) -> String {
@@ -80,7 +90,11 @@ async fn bound(addr: SocketAddr) -> Ldap {
         .await
         .expect("connexion TCP");
     ldap3::drive!(conn);
-    ldap.simple_bind(RO_DN, RO_PW).await.expect("bind").success().expect("bind readonly");
+    ldap.simple_bind(RO_DN, RO_PW)
+        .await
+        .expect("bind")
+        .success()
+        .expect("bind readonly");
     ldap
 }
 
@@ -159,8 +173,19 @@ async fn controle_inconnu_critique_refuse_unavailable_critical_extension() {
         crit: true,
         val: None,
     };
-    let (_, res) = search_with(&mut ldap, unknown, PEOPLE, Scope::Subtree, "(objectClass=*)", &["uid"]).await;
-    assert_eq!(res.rc, 12, "contrôle inconnu + criticality=true => unavailableCriticalExtension");
+    let (_, res) = search_with(
+        &mut ldap,
+        unknown,
+        PEOPLE,
+        Scope::Subtree,
+        "(objectClass=*)",
+        &["uid"],
+    )
+    .await;
+    assert_eq!(
+        res.rc, 12,
+        "contrôle inconnu + criticality=true => unavailableCriticalExtension"
+    );
 }
 
 /// Contrôle inconnu NON critique : ignoré, la recherche réussit
@@ -178,7 +203,15 @@ async fn controle_inconnu_non_critique_est_ignore() {
         crit: false,
         val: None,
     };
-    let (entries, res) = search_with(&mut ldap, unknown, PEOPLE, Scope::Subtree, &format!("(uid={name})"), &["uid"]).await;
+    let (entries, res) = search_with(
+        &mut ldap,
+        unknown,
+        PEOPLE,
+        Scope::Subtree,
+        &format!("(uid={name})"),
+        &["uid"],
+    )
+    .await;
     assert_eq!(res.rc, 0, "contrôle inconnu non critique : ignoré");
     assert_eq!(entries.len(), 1);
 
@@ -212,7 +245,10 @@ async fn paged_results_parcourt_toute_la_plage_au_dela_de_max_results() {
     loop {
         let (entries, res) = search_with(
             &mut ldap,
-            PagedResults { size: 2, cookie: cookie.clone() },
+            PagedResults {
+                size: 2,
+                cookie: cookie.clone(),
+            },
             PEOPLE,
             Scope::Subtree,
             &format!("(uid={tag}*)"),
@@ -235,12 +271,17 @@ async fn paged_results_parcourt_toute_la_plage_au_dela_de_max_results() {
     }
 
     // Les 9 utilisateurs créés, ni plus ni moins, sans doublon ni trou.
-    let expected: std::collections::HashSet<String> =
-        names.iter().map(|n| user_dn(n)).collect();
+    let expected: std::collections::HashSet<String> = names.iter().map(|n| user_dn(n)).collect();
     let got: std::collections::HashSet<String> = seen.iter().cloned().collect();
-    assert_eq!(got, expected, "tous les utilisateurs, chacun une seule fois");
+    assert_eq!(
+        got, expected,
+        "tous les utilisateurs, chacun une seule fois"
+    );
     assert_eq!(seen.len(), 9, "9 entrées au total");
-    assert!(pages >= 5, "5 pages de 2 au minimum pour 9 entrées, obtenu : {pages}");
+    assert!(
+        pages >= 5,
+        "5 pages de 2 au minimum pour 9 entrées, obtenu : {pages}"
+    );
 
     cleanup(&dir, &ids).await;
 }
@@ -277,19 +318,34 @@ async fn paged_results_scan_generique_voit_tout_sans_doublon() {
         assert_eq!(res.rc, 0, "chaque page doit être un succès");
         assert!(entries.len() <= 3, "au plus `size` entrées par page");
         for e in &entries {
-            assert!(seen.insert(e.dn.clone()), "aucune entrée répétée : {}", e.dn);
+            assert!(
+                seen.insert(e.dn.clone()),
+                "aucune entrée répétée : {}",
+                e.dn
+            );
         }
         pages += 1;
         cookie = paged_of(&res).expect("contrôle paged").cookie;
         if cookie.is_empty() {
             break;
         }
-        assert!(pages < 500, "énumération bornée (base partagée) : {pages} pages");
+        assert!(
+            pages < 500,
+            "énumération bornée (base partagée) : {pages} pages"
+        );
     }
     for n in &names {
-        assert!(seen.contains(&user_dn(n)), "l'énumération complète inclut {}", n);
+        assert!(
+            seen.contains(&user_dn(n)),
+            "l'énumération complète inclut {}",
+            n
+        );
     }
-    assert!(seen.len() > 2, "l'énumération dépasse max_results = 2 : {} entrées", seen.len());
+    assert!(
+        seen.len() > 2,
+        "l'énumération dépasse max_results = 2 : {} entrées",
+        seen.len()
+    );
 
     cleanup(&dir, &ids).await;
 }
@@ -329,7 +385,11 @@ async fn paged_results_respecte_le_filtre() {
             break;
         }
     }
-    assert_eq!(dns, vec![user_dn(&oui)], "le filtre s'applique page par page");
+    assert_eq!(
+        dns,
+        vec![user_dn(&oui)],
+        "le filtre s'applique page par page"
+    );
 
     cleanup(&dir, &ids).await;
 }
@@ -344,7 +404,10 @@ async fn paged_results_cookie_invalide_refuse() {
 
     let (_, res) = search_with(
         &mut ldap,
-        PagedResults { size: 2, cookie: b"pas-notre-cookie".to_vec() },
+        PagedResults {
+            size: 2,
+            cookie: b"pas-notre-cookie".to_vec(),
+        },
         PEOPLE,
         Scope::Subtree,
         "(objectClass=inetOrgPerson)",
@@ -367,7 +430,10 @@ async fn paged_results_size_zero_avec_cookie_abandonne() {
     // Première page pour OBTENIR un vrai cookie.
     let (_, res) = search_with(
         &mut ldap,
-        PagedResults { size: 1, cookie: Vec::new() },
+        PagedResults {
+            size: 1,
+            cookie: Vec::new(),
+        },
         PEOPLE,
         Scope::Subtree,
         "(objectClass=inetOrgPerson)",
@@ -390,7 +456,10 @@ async fn paged_results_size_zero_avec_cookie_abandonne() {
     .await;
     assert_eq!(res.rc, 0, "l'abandon est un succès");
     assert!(entries.is_empty(), "abandon : aucune entrée");
-    assert!(paged_of(&res).expect("contrôle paged").cookie.is_empty(), "cookie vide = fin");
+    assert!(
+        paged_of(&res).expect("contrôle paged").cookie.is_empty(),
+        "cookie vide = fin"
+    );
 
     cleanup(&dir, &[u.id]).await;
 }
@@ -411,13 +480,24 @@ async fn sans_controle_max_results_tronque_toujours() {
 
     // Recherche SANS AUCUN contrôle : chemin historique.
     let sr = ldap
-        .search(PEOPLE, Scope::Subtree, "(objectClass=inetOrgPerson)", vec!["uid"])
+        .search(
+            PEOPLE,
+            Scope::Subtree,
+            "(objectClass=inetOrgPerson)",
+            vec!["uid"],
+        )
         .await
         .expect("recherche");
     let entries: Vec<SearchEntry> = sr.0.into_iter().map(SearchEntry::construct).collect();
-    assert_eq!(sr.1.rc, 4, "tronqué => sizeLimitExceeded (comportement inchangé)");
+    assert_eq!(
+        sr.1.rc, 4,
+        "tronqué => sizeLimitExceeded (comportement inchangé)"
+    );
     assert_eq!(entries.len(), 3, "au plus max_results entrées");
-    assert!(sr.1.ctrls.is_empty(), "aucun contrôle en réponse sans contrôle en requête");
+    assert!(
+        sr.1.ctrls.is_empty(),
+        "aucun contrôle en réponse sans contrôle en requête"
+    );
 
     cleanup(&dir, &ids).await;
 }
@@ -484,9 +564,16 @@ async fn cn_subschema_sert_les_definitions() {
     // Object classes EXACTEMENT ceux servis par la vue (les DN
     // construits + les entrées statiques + le schéma lui-même).
     for name in [
-        "top", "subschema", "domain", "organizationalUnit", "person",
-        "organizationalPerson", "inetOrgPerson", "posixAccount",
-        "groupOfNames", "posixGroup",
+        "top",
+        "subschema",
+        "domain",
+        "organizationalUnit",
+        "person",
+        "organizationalPerson",
+        "inetOrgPerson",
+        "posixAccount",
+        "groupOfNames",
+        "posixGroup",
     ] {
         assert!(
             classes
@@ -498,16 +585,38 @@ async fn cn_subschema_sert_les_definitions() {
     // La chaîne SUP est résoluble : inetOrgPerson -> organizationalPerson
     // -> person -> top.
     assert!(classes.iter().any(|d| {
-        def_names(d).iter().any(|n| n.eq_ignore_ascii_case("inetOrgPerson"))
+        def_names(d)
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("inetOrgPerson"))
             && d.contains("SUP organizationalPerson")
     }));
     // Attributs EXACTEMENT ceux servis par la vue.
     for name in [
-        "objectClass", "cn", "sn", "givenName", "displayName", "uid", "mail",
-        "manager", "member", "memberOf", "employeeNumber", "departmentNumber",
-        "uidNumber", "gidNumber", "homeDirectory", "dc", "ou", "entryUUID",
-        "pwdAccountLockedTime", "namingContexts", "supportedLDAPVersion",
-        "supportedControl", "subschemaSubentry", "attributeTypes", "objectClasses",
+        "objectClass",
+        "cn",
+        "sn",
+        "givenName",
+        "displayName",
+        "uid",
+        "mail",
+        "manager",
+        "member",
+        "memberOf",
+        "employeeNumber",
+        "departmentNumber",
+        "uidNumber",
+        "gidNumber",
+        "homeDirectory",
+        "dc",
+        "ou",
+        "entryUUID",
+        "pwdAccountLockedTime",
+        "namingContexts",
+        "supportedLDAPVersion",
+        "supportedControl",
+        "subschemaSubentry",
+        "attributeTypes",
+        "objectClasses",
     ] {
         assert!(
             attrs
@@ -518,10 +627,18 @@ async fn cn_subschema_sert_les_definitions() {
     }
     // OIDs canoniques pour les classes cœur (les clients outillés y
     // regardent : l'annuaire se remplace pour du IBM SDS/AD-like).
-    assert!(classes.iter().any(|d| d.contains("2.16.840.1.113730.3.2.2")
-        && def_names(d).iter().any(|n| n.eq_ignore_ascii_case("inetOrgPerson"))));
-    assert!(classes.iter().any(|d| d.contains("1.3.6.1.1.1.2.0")
-        && def_names(d).iter().any(|n| n.eq_ignore_ascii_case("posixAccount"))));
+    assert!(classes.iter().any(|d| {
+        d.contains("2.16.840.1.113730.3.2.2")
+            && def_names(d)
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("inetOrgPerson"))
+    }));
+    assert!(classes.iter().any(|d| {
+        d.contains("1.3.6.1.1.1.2.0")
+            && def_names(d)
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("posixAccount"))
+    }));
 }
 
 /// COHÉRENCE au seam public : TOUT attribut réellement servi par la vue
@@ -589,9 +706,17 @@ async fn le_schema_publie_couvre_tout_ce_que_la_vue_sert() {
 
     // Toutes les entrées servies, avec TOUS leurs attributs (* et +).
     let mut targets = vec![
-        ("(objectClass=inetOrgPerson)".to_string(), PEOPLE.to_string(), Scope::Subtree),
+        (
+            "(objectClass=inetOrgPerson)".to_string(),
+            PEOPLE.to_string(),
+            Scope::Subtree,
+        ),
         (format!("(uid={name})"), PEOPLE.to_string(), Scope::Subtree),
-        (String::from("(objectClass=*)"), BASE.to_string(), Scope::Base),
+        (
+            String::from("(objectClass=*)"),
+            BASE.to_string(),
+            Scope::Base,
+        ),
         (String::from("(objectClass=*)"), String::new(), Scope::Base),
     ];
     let mut attr_names: std::collections::HashSet<String> = Default::default();
@@ -637,7 +762,9 @@ fn attr_lines(e: &SearchEntry, attr: &str) -> Vec<String> {
 /// ou `NAME 'a'`).
 fn def_names(def: &str) -> Vec<String> {
     let def = def.trim();
-    let Some(start) = def.find("NAME") else { return vec![] };
+    let Some(start) = def.find("NAME") else {
+        return vec![];
+    };
     let rest = &def[start + 4..];
     let rest = rest.trim_start();
     let mut names = Vec::new();

@@ -23,10 +23,10 @@
 //! test (préfixe + UUID) et nettoyage du préfixe du test en début de test.
 
 use http_body_util::BodyExt;
-use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use ldap_scim_core::directory::PgDirectory;
 use ldap_scim_ldap::{LdapConfig, serve};
-use serde_json::{json, Value};
+use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -38,8 +38,16 @@ const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 /// Token Bearer accepté par le router SCIM sous test.
 const TOKEN: &str = "token-de-test-m5";
 
-const ADMIN_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_m5";
+const ADMIN_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_m5"
+);
 
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const GROUPS: &str = "ou=groups,dc=example,dc=org";
@@ -93,9 +101,7 @@ async fn pool(prefix: &str) -> PgPool {
         .await;
     admin.close().await;
 
-    let pool = PgPool::connect(TEST_URL)
-        .await
-        .expect("base ldap_scim_m5");
+    let pool = PgPool::connect(TEST_URL).await.expect("base ldap_scim_m5");
     MIGRATIONS.run(&pool).await.expect("migrations");
 
     // Nettoyage des résidus d'une exécution interrompue de CE test
@@ -140,7 +146,10 @@ async fn scim(h: &Harness, method: &str, uri: &str, body: Option<Value>) -> (u16
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            panic!("corps doit être du JSON SCIM : {}", String::from_utf8_lossy(&bytes))
+            panic!(
+                "corps doit être du JSON SCIM : {}",
+                String::from_utf8_lossy(&bytes)
+            )
         })
     };
     (status, json)
@@ -179,10 +188,7 @@ async fn search(
         .search(base, scope, filter, attrs.to_vec())
         .await
         .expect("recherche LDAP sans erreur I/O");
-    (
-        sr.0.into_iter().map(SearchEntry::construct).collect(),
-        sr.1,
-    )
+    (sr.0.into_iter().map(SearchEntry::construct).collect(), sr.1)
 }
 
 /// Simple bind de l'utilisateur `uid=<name>,ou=people,...` : renvoie le code
@@ -257,7 +263,11 @@ async fn creation_scim_visible_dans_ldap() {
     let e = &entries[0];
     assert_eq!(e.dn, user_dn(&name), "DN = uid=userName,ou=people,...");
     assert_eq!(attr(e, "uid"), &vec![name.clone()], "uid = userName");
-    assert_eq!(attr(e, "cn"), &vec!["Création Test".to_string()], "cn = displayName (mapping SPEC.md)");
+    assert_eq!(
+        attr(e, "cn"),
+        &vec!["Création Test".to_string()],
+        "cn = displayName (mapping SPEC.md)"
+    );
     assert_eq!(
         attr(e, "entryUUID"),
         &vec![id.clone()],
@@ -381,7 +391,10 @@ async fn suppression_scim_plus_visible_dans_ldap() {
         &["uid"],
     )
     .await;
-    assert_eq!(res.rc, 0, "la recherche réussit, elle ne renvoie juste rien");
+    assert_eq!(
+        res.rc, 0,
+        "la recherche réussit, elle ne renvoie juste rien"
+    );
     assert!(entries.is_empty(), "plus aucune entrée pour uid={name}");
 
     // Et le DN n'existe plus en scope base (NoSuchObject).
@@ -486,10 +499,7 @@ async fn membres_group_suivis_par_member_et_memberof() {
     )
     .await;
     assert_eq!(status, 200, "PATCH remove member : {patched}");
-    assert!(
-        patched.get("members").is_none()
-            || patched["members"].as_array().unwrap().is_empty()
-    );
+    assert!(patched.get("members").is_none() || patched["members"].as_array().unwrap().is_empty());
 
     // La vue LDAP reflète le retrait des DEUX côtés.
     let (groups, _) = search(
@@ -689,7 +699,11 @@ async fn renommage_username_change_dn_mais_pas_entryuuid() {
         49,
         "bind sur l'ancien DN => invalidCredentials (entrée inexistante)"
     );
-    assert_eq!(user_bind(h.addr, &new, USER_PW).await, 0, "bind sur le nouveau DN");
+    assert_eq!(
+        user_bind(h.addr, &new, USER_PW).await,
+        0,
+        "bind sur le nouveau DN"
+    );
 }
 
 // ==================== 7. stabilité POSIX après un « redémarrage »
@@ -730,8 +744,7 @@ async fn posix_stable_apres_redemarrage_simule() {
         attr(&entries[0], "homeDirectory").clone(),
     );
     assert!(
-        before.0[0].parse::<i64>().unwrap() > 0
-            && before.1[0].parse::<i64>().unwrap() > 0,
+        before.0[0].parse::<i64>().unwrap() > 0 && before.1[0].parse::<i64>().unwrap() > 0,
         "uidNumber/gidNumber attribués : {before:?}"
     );
 
@@ -768,5 +781,8 @@ async fn posix_stable_apres_redemarrage_simule() {
         attr(&entries[0], "gidNumber").clone(),
         attr(&entries[0], "homeDirectory").clone(),
     );
-    assert_eq!(before, after, "uidNumber/gidNumber/homeDirectory persistés, stables après redémarrage");
+    assert_eq!(
+        before, after,
+        "uidNumber/gidNumber/homeDirectory persistés, stables après redémarrage"
+    );
 }

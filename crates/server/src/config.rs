@@ -131,8 +131,7 @@ impl Default for Config {
 impl Config {
     /// Analyse un document TOML (les clés en `snake_case`).
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
-        toml::from_str(raw)
-            .map_err(|e| ConfigError(format!("TOML illisible : {e}")))
+        toml::from_str(raw).map_err(|e| ConfigError(format!("TOML illisible : {e}")))
     }
 
     /// Charge le fichier TOML du chemin donné (secret : chemin fixé par
@@ -181,10 +180,30 @@ impl Config {
         // A3 : variables numériques du durcissement. Un valeur mal formée
         // ne replie PAS silencieusement sur le défaut : elle est
         // enregistrée ici et rejetée par `validate` au démarrage.
-        set_num(&get, "LDAP_BIND_LOCKOUT_MAX", &mut self.ldap_bind_lockout_max, &mut self.config_errors);
-        set_num(&get, "LDAP_BIND_LOCKOUT_WINDOW_SECS", &mut self.ldap_bind_lockout_window_secs, &mut self.config_errors);
-        set_num(&get, "LDAP_BIND_LOCKOUT_SECONDS", &mut self.ldap_bind_lockout_seconds, &mut self.config_errors);
-        set_num(&get, "AUDIT_RETENTION_DAYS", &mut self.audit_retention_days, &mut self.config_errors);
+        set_num(
+            &get,
+            "LDAP_BIND_LOCKOUT_MAX",
+            &mut self.ldap_bind_lockout_max,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "LDAP_BIND_LOCKOUT_WINDOW_SECS",
+            &mut self.ldap_bind_lockout_window_secs,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "LDAP_BIND_LOCKOUT_SECONDS",
+            &mut self.ldap_bind_lockout_seconds,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "AUDIT_RETENTION_DAYS",
+            &mut self.audit_retention_days,
+            &mut self.config_errors,
+        );
     }
 
     /// Chargement complet : défauts, puis fichier `LDAP_SCIM_CONFIG`
@@ -195,9 +214,7 @@ impl Config {
             Ok(path) if !path.is_empty() => config = Config::from_toml_file(&path)?,
             _ => {}
         }
-        config.apply_env_overrides(|key| {
-            std::env::var(key).ok().filter(|v| !v.is_empty())
-        });
+        config.apply_env_overrides(|key| std::env::var(key).ok().filter(|v| !v.is_empty()));
         config.validate()?;
         Ok(config)
     }
@@ -308,7 +325,10 @@ mod tests {
         assert_eq!(config.ldap_tls_bind, "0.0.0.0:1636");
         assert_eq!(config.ldap_base_dn, "dc=example,dc=org");
         assert_eq!(config.ldap_readonly_dn, "cn=readonly,dc=example,dc=org");
-        assert!(!config.tls_enabled(), "cert + clé absents => LDAPS désactivé");
+        assert!(
+            !config.tls_enabled(),
+            "cert + clé absents => LDAPS désactivé"
+        );
         config.validate().unwrap();
     }
 
@@ -355,15 +375,17 @@ mod tests {
     #[test]
     fn une_variable_vide_ou_absente_ne_touche_pas_le_fichier() {
         let mut config = valid();
-        let env: HashMap<&str, String> = [("SCIM_BIND", String::new())]
-            .into_iter()
-            .collect();
+        let env: HashMap<&str, String> = [("SCIM_BIND", String::new())].into_iter().collect();
         config.apply_env_overrides(|k| env.get(k).cloned());
         assert_eq!(
             config.scim_bind, "0.0.0.0:8888",
             "variable vide => ignorée, la valeur du fichier (défaut ici) reste"
         );
-        assert_eq!(config.database_url, valid().database_url, "absente => intact");
+        assert_eq!(
+            config.database_url,
+            valid().database_url,
+            "absente => intact"
+        );
     }
 
     #[test]
@@ -421,17 +443,13 @@ mod tests {
 
         // LOG_JSON=1 => true (le fichier peut aussi le fixer).
         let mut config = valid();
-        let env: HashMap<&str, String> = [("LOG_JSON", "1".to_string())]
-            .into_iter()
-            .collect();
+        let env: HashMap<&str, String> = [("LOG_JSON", "1".to_string())].into_iter().collect();
         config.apply_env_overrides(|k| env.get(k).cloned());
         assert!(config.log_json, "LOG_JSON=1 => logs JSON");
 
         // Une autre valeur ne modifie rien (contrat figé : « 1 » active).
         let mut config = valid();
-        let env: HashMap<&str, String> = [("LOG_JSON", "0".to_string())]
-            .into_iter()
-            .collect();
+        let env: HashMap<&str, String> = [("LOG_JSON", "0".to_string())].into_iter().collect();
         config.apply_env_overrides(|k| env.get(k).cloned());
         assert!(!config.log_json, "LOG_JSON=0 => reste texte");
 
@@ -475,7 +493,10 @@ mod tests {
             config.ldap_bind_lockout_window_secs, 60,
             "LDAP_BIND_LOCKOUT_WINDOW_SECS"
         );
-        assert_eq!(config.ldap_bind_lockout_seconds, 300, "LDAP_BIND_LOCKOUT_SECONDS");
+        assert_eq!(
+            config.ldap_bind_lockout_seconds, 300,
+            "LDAP_BIND_LOCKOUT_SECONDS"
+        );
         assert_eq!(config.audit_retention_days, 90, "AUDIT_RETENTION_DAYS");
     }
 
@@ -502,17 +523,17 @@ mod tests {
     #[test]
     fn valeur_numerique_invalide_est_une_erreur_claire() {
         let mut config = valid();
-        let env: HashMap<&str, String> =
-            [("LDAP_BIND_LOCKOUT_MAX", "beaucoup".to_string())]
-                .into_iter()
-                .collect();
+        let env: HashMap<&str, String> = [("LDAP_BIND_LOCKOUT_MAX", "beaucoup".to_string())]
+            .into_iter()
+            .collect();
         config.apply_env_overrides(|k| env.get(k).cloned());
         let err = config.validate().unwrap_err();
         assert!(err.0.contains("LDAP_BIND_LOCKOUT_MAX"), "message : {err}");
 
         let mut config = valid();
-        let env: HashMap<&str, String> =
-            [("AUDIT_RETENTION_DAYS", "vingt".to_string())].into_iter().collect();
+        let env: HashMap<&str, String> = [("AUDIT_RETENTION_DAYS", "vingt".to_string())]
+            .into_iter()
+            .collect();
         config.apply_env_overrides(|k| env.get(k).cloned());
         let err = config.validate().unwrap_err();
         assert!(err.0.contains("AUDIT_RETENTION_DAYS"), "message : {err}");

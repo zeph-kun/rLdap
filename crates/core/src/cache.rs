@@ -87,13 +87,11 @@
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
 use crate::filter::{ScimFilter, ScimValue};
-use crate::model::{
-    Group, GroupInput, GroupRef, PatchOp, PosixAccount, User, UserInput,
-};
+use crate::model::{Group, GroupInput, GroupRef, PatchOp, PosixAccount, User, UserInput};
 use crate::pg::PgDirectory;
 use serde::Deserialize;
-use sqlx::postgres::PgListener;
 use sqlx::PgPool;
+use sqlx::postgres::PgListener;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
@@ -300,14 +298,11 @@ impl State {
     /// Stocke un groupe remplacé/patché : l'index inverse suit le DELTA
     /// des membres (ajouts, retraits), l'index d'ordre suit le renommage.
     /// `old` vaut `None` si le groupe n'était pas en RAM.
-    fn swap_group(
-        &mut self,
-        old: Option<GroupSnapshot>,
-        group: Group,
-        gid: Option<i64>,
-    ) {
-        let old_members: Vec<Uuid> =
-            old.as_ref().map(|s| s.member_ids.clone()).unwrap_or_default();
+    fn swap_group(&mut self, old: Option<GroupSnapshot>, group: Group, gid: Option<i64>) {
+        let old_members: Vec<Uuid> = old
+            .as_ref()
+            .map(|s| s.member_ids.clone())
+            .unwrap_or_default();
         let new_members: Vec<Uuid> = group.members.iter().map(|m| m.value).collect();
         for uid in &old_members {
             if !new_members.contains(uid) {
@@ -322,7 +317,8 @@ impl State {
         if old.as_ref().map(|s| s.display_name.as_str()) != Some(group.display_name.as_str()) {
             if let Some(s) = &old {
                 self.group_order.remove(&s.display_name);
-                self.group_lower_index.remove(&s.display_name.to_lowercase());
+                self.group_lower_index
+                    .remove(&s.display_name.to_lowercase());
             }
             self.group_order
                 .insert(group.display_name.clone(), group.id);
@@ -340,7 +336,8 @@ impl State {
                 self.remove_membership(*uid, id);
             }
             self.group_order.remove(&s.display_name);
-            self.group_lower_index.remove(&s.display_name.to_lowercase());
+            self.group_lower_index
+                .remove(&s.display_name.to_lowercase());
         }
         self.groups.remove(&id);
     }
@@ -498,20 +495,14 @@ impl Directory for CachedDirectory {
 
     /// Par `userName`, insensible à la casse (index `lower(user_name)`),
     /// comme l'unicité en base.
-    async fn get_user_by_user_name(
-        &self,
-        user_name: &str,
-    ) -> Result<Option<User>, DirectoryError> {
+    async fn get_user_by_user_name(&self, user_name: &str) -> Result<Option<User>, DirectoryError> {
         let state = self.inner.state.read().await;
         let id = state.uid_index.get(&user_name.to_lowercase()).copied();
         Ok(id.and_then(|id| state.user_with_groups(id)))
     }
 
     /// Attributs POSIX stockés dans l'entrée RAM à l'écriture.
-    async fn get_posix_account(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<PosixAccount>, DirectoryError> {
+    async fn get_posix_account(&self, id: Uuid) -> Result<Option<PosixAccount>, DirectoryError> {
         let state = self.inner.state.read().await;
         Ok(state.users.get(&id).and_then(|cu| cu.posix.clone()))
     }
@@ -571,8 +562,7 @@ impl Directory for CachedDirectory {
         // Chemin rapide RAM : userName sw "x" → parcours de plage du B-tree
         // (équivalent de l'index préfixe d'un annuaire natif).
         if let ScimFilter::Sw(path, ScimValue::Str(prefix)) = filter {
-            if path.attr == "username" && path.sub_attr.is_none() && path.value_filter.is_none()
-            {
+            if path.attr == "username" && path.sub_attr.is_none() && path.value_filter.is_none() {
                 let state = self.inner.state.read().await;
                 let lower = prefix.to_lowercase();
                 let total = state
@@ -590,7 +580,10 @@ impl Directory for CachedDirectory {
                     .take(take)
                     .filter_map(|id| state.user_with_groups(id))
                     .collect();
-                return Ok(Page { total_results: total, items });
+                return Ok(Page {
+                    total_results: total,
+                    items,
+                });
             }
         }
         self.inner.pg.list_users_filtered(filter, page).await
@@ -625,7 +618,10 @@ impl Directory for CachedDirectory {
                     .take(take)
                     .filter_map(|id| state.groups.get(&id).map(|cg| cg.group.clone()))
                     .collect();
-                return Ok(Page { total_results: total, items });
+                return Ok(Page {
+                    total_results: total,
+                    items,
+                });
             }
         }
         self.inner.pg.list_groups_filtered(filter, page).await
@@ -667,11 +663,7 @@ impl Directory for CachedDirectory {
         Ok(user)
     }
 
-    async fn replace_user(
-        &self,
-        id: Uuid,
-        input: UserInput,
-    ) -> Result<User, DirectoryError> {
+    async fn replace_user(&self, id: Uuid, input: UserInput) -> Result<User, DirectoryError> {
         let mut state = self.inner.state.write().await;
         let user = self.inner.pg.replace_user(id, input).await?;
         let posix = self.inner.pg.get_posix_account(id).await?;
@@ -680,11 +672,7 @@ impl Directory for CachedDirectory {
         Ok(user)
     }
 
-    async fn patch_user(
-        &self,
-        id: Uuid,
-        ops: Vec<PatchOp>,
-    ) -> Result<User, DirectoryError> {
+    async fn patch_user(&self, id: Uuid, ops: Vec<PatchOp>) -> Result<User, DirectoryError> {
         let mut state = self.inner.state.write().await;
         let user = self.inner.pg.patch_user(id, ops).await?;
         let posix = self.inner.pg.get_posix_account(id).await?;
@@ -707,11 +695,7 @@ impl Directory for CachedDirectory {
         Ok(group)
     }
 
-    async fn replace_group(
-        &self,
-        id: Uuid,
-        input: GroupInput,
-    ) -> Result<Group, DirectoryError> {
+    async fn replace_group(&self, id: Uuid, input: GroupInput) -> Result<Group, DirectoryError> {
         let mut state = self.inner.state.write().await;
         let old = state.snapshot_group(id);
         let group = self.inner.pg.replace_group(id, input).await?;
@@ -726,11 +710,7 @@ impl Directory for CachedDirectory {
         Ok(group)
     }
 
-    async fn patch_group(
-        &self,
-        id: Uuid,
-        ops: Vec<PatchOp>,
-    ) -> Result<Group, DirectoryError> {
+    async fn patch_group(&self, id: Uuid, ops: Vec<PatchOp>) -> Result<Group, DirectoryError> {
         let mut state = self.inner.state.write().await;
         let old = state.snapshot_group(id);
         let group = self.inner.pg.patch_group(id, ops).await?;

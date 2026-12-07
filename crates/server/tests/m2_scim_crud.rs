@@ -11,7 +11,7 @@
 
 use http_body_util::BodyExt;
 use ldap_scim_core::directory::PgDirectory;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
@@ -22,17 +22,25 @@ const TOKEN: &str = "token-de-test-m3";
 
 async fn pool() -> PgPool {
     // Base de test dédiée, isolée du seed de dev.
-    let admin = PgPool::connect("postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim")
-        .await
-        .expect("PostgreSQL doit être joignable (docker compose up)");
+    let admin = PgPool::connect(concat!(
+        "postgresql://ldap_scim:ldap_scim@",
+        env!("LDAP_SCIM_TEST_PG"),
+        "/ldap_scim"
+    ))
+    .await
+    .expect("PostgreSQL doit être joignable (docker compose up)");
     let _ = sqlx::query("CREATE DATABASE ldap_scim_integ")
         .execute(&admin)
         .await;
     admin.close().await;
 
-    let pool = PgPool::connect("postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_integ")
-        .await
-        .expect("base ldap_scim_integ");
+    let pool = PgPool::connect(concat!(
+        "postgresql://ldap_scim:ldap_scim@",
+        env!("LDAP_SCIM_TEST_PG"),
+        "/ldap_scim_integ"
+    ))
+    .await
+    .expect("base ldap_scim_integ");
     MIGRATIONS.run(&pool).await.expect("migrations");
     pool
 }
@@ -66,12 +74,14 @@ async fn request(method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            panic!("corps doit être du JSON SCIM : {}", String::from_utf8_lossy(&bytes))
+            panic!(
+                "corps doit être du JSON SCIM : {}",
+                String::from_utf8_lossy(&bytes)
+            )
         })
     };
     (status, json)
 }
-
 
 /// Nettoie les résidus des exécutions précédentes (la base dédiée persiste
 /// entre les runs ; chaque test recrée ses fixtures avec des noms uniques).
@@ -115,18 +125,27 @@ async fn scenario_complet_cree_filtre_patche_supprime() {
     .await;
     assert_eq!(status, 201, "POST renvoie 201 : {user}");
     let id = user["id"].as_str().unwrap().to_string();
-    assert!(user.get("password").is_none(), "jamais de mot de passe en réponse");
+    assert!(
+        user.get("password").is_none(),
+        "jamais de mot de passe en réponse"
+    );
     assert!(user["meta"]["created"].is_string());
 
     // Filtrer.
     let (status, list) = request(
         "GET",
-        &format!("/scim/v2/Users?filter={}", urlencode(&format!("userName eq \"{name}\""))),
+        &format!(
+            "/scim/v2/Users?filter={}",
+            urlencode(&format!("userName eq \"{name}\""))
+        ),
         None,
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(list["totalResults"], 1, "le filtre retrouve l'utilisateur créé : {list}");
+    assert_eq!(
+        list["totalResults"], 1,
+        "le filtre retrouve l'utilisateur créé : {list}"
+    );
 
     // Patcher (add d'un email).
     let (status, patched) = request(
@@ -203,7 +222,10 @@ async fn filtre_de_valeur_exige_le_meme_email() {
         None,
     )
     .await;
-    assert_eq!(same["totalResults"], 0, "les deux conditions doivent porter sur le MÊME email : {same}");
+    assert_eq!(
+        same["totalResults"], 0,
+        "les deux conditions doivent porter sur le MÊME email : {same}"
+    );
 
     let (_, separate) = request(
         "GET",
@@ -214,7 +236,10 @@ async fn filtre_de_valeur_exige_le_meme_email() {
         None,
     )
     .await;
-    assert_eq!(separate["totalResults"], 1, "deux emails différents peuvent satisfaire les conditions séparées : {separate}");
+    assert_eq!(
+        separate["totalResults"], 1,
+        "deux emails différents peuvent satisfaire les conditions séparées : {separate}"
+    );
 }
 
 #[tokio::test]
@@ -274,7 +299,10 @@ async fn filtre_invalide_repond_400_invalid_filter() {
     )
     .await;
     assert_eq!(status, 400);
-    assert_eq!(err["schemas"][0], "urn:ietf:params:scim:api:messages:2.0:Error");
+    assert_eq!(
+        err["schemas"][0],
+        "urn:ietf:params:scim:api:messages:2.0:Error"
+    );
     assert_eq!(err["scimType"], "invalidFilter");
     assert_eq!(err["status"], "400");
 
@@ -303,7 +331,10 @@ async fn tentative_injection_sql_est_neutralisee() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(list["totalResults"], 0, "l'injection est traitée comme une valeur littérale : {list}");
+    assert_eq!(
+        list["totalResults"], 0,
+        "l'injection est traitée comme une valeur littérale : {list}"
+    );
 
     let (status, list) = request(
         "GET",
@@ -315,7 +346,10 @@ async fn tentative_injection_sql_est_neutralisee() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(list["totalResults"], 0, "pas de joker LIKE injectable : {list}");
+    assert_eq!(
+        list["totalResults"], 0,
+        "pas de joker LIKE injectable : {list}"
+    );
 }
 
 #[tokio::test]
@@ -346,7 +380,10 @@ async fn patch_partiellement_en_echec_n_applique_rien() {
 
     // Aucune opération appliquée (atomique).
     let (_, got) = request("GET", &format!("/scim/v2/Users/{id}"), None).await;
-    assert_eq!(got["displayName"], "Avant", "le PATCH doit être atomique : {got}");
+    assert_eq!(
+        got["displayName"], "Avant",
+        "le PATCH doit être atomique : {got}"
+    );
 }
 
 #[tokio::test]
@@ -356,7 +393,12 @@ async fn post_en_doublon_repond_409_uniqueness() {
     let (status, _) = request("POST", "/scim/v2/Users", Some(body.clone())).await;
     assert_eq!(status, 201);
 
-    let (status, err) = request("POST", "/scim/v2/Users", Some(json!({ "userName": name.to_uppercase() }))).await;
+    let (status, err) = request(
+        "POST",
+        "/scim/v2/Users",
+        Some(json!({ "userName": name.to_uppercase() })),
+    )
+    .await;
     assert_eq!(status, 409, "doublon insensible à la casse : {err}");
     assert_eq!(err["scimType"], "uniqueness");
     assert_eq!(err["status"], "409");
@@ -416,7 +458,10 @@ async fn appartenance_se_modifie_via_group_members() {
     assert_eq!(status, 201);
     let gid = group["id"].as_str().unwrap().to_string();
     assert_eq!(group["members"][0]["value"], uid);
-    assert_eq!(group["members"][0]["display"], uname, "display recalculé par le serveur");
+    assert_eq!(
+        group["members"][0]["display"], uname,
+        "display recalculé par le serveur"
+    );
 
     // User.groups est en lecture seule : reflète l'appartenance.
     let (_, got_user) = request("GET", &format!("/scim/v2/Users/{uid}"), None).await;
@@ -474,7 +519,10 @@ async fn external_id_est_stocke_tel_quel_sensible_a_la_casse() {
     )
     .await;
     assert_eq!(status, 201);
-    assert_eq!(u1["externalId"], "MixedCase-42", "stocké tel quel, non transformé");
+    assert_eq!(
+        u1["externalId"], "MixedCase-42",
+        "stocké tel quel, non transformé"
+    );
 
     // Pas d'unicité (même insensible à la casse) sur externalId : un second
     // utilisateur avec la même valeur en casse différente est accepté.

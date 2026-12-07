@@ -14,8 +14,16 @@ use ldap_scim_core::directory::{Directory, PgDirectory};
 use sqlx::PgPool;
 use std::time::{Duration, Instant};
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const A3_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_a3";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const A3_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_a3"
+);
 
 /// Création une seule fois : base dédiée + migrations (l'instance de test
 /// est celle du docker compose, la base dev n'est jamais écrite — seul
@@ -23,7 +31,7 @@ const A3_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim
 async fn pool() -> PgPool {
     let admin = PgPool::connect(DEV_URL)
         .await
-        .expect("PostgreSQL doit être joignable sur localhost:55432");
+        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)");
     let _ = sqlx::query("CREATE DATABASE ldap_scim_a3")
         .execute(&admin)
         .await;
@@ -151,7 +159,10 @@ async fn purge_massive_en_lots_bornes_ne_bloque_pas_les_insertions_concurrentes(
     let purged = purge.await.unwrap().unwrap();
     inserts.await.unwrap();
 
-    assert_eq!(purged, 25_000, "tous les lots ont été purgés, jusqu'au dernier");
+    assert_eq!(
+        purged, 25_000,
+        "tous les lots ont été purgés, jusqu'au dernier"
+    );
     let (restantes,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE actor LIKE 'concurrent-%'")
             .fetch_one(&pool)
@@ -180,8 +191,7 @@ async fn tache_de_retention_purge_au_demarrage_puis_tourne_en_runtime() {
     insert_old(&pool, 120, 1).await;
     dir.audit_service_bind("frais@example", true).await.unwrap();
 
-    let _task =
-        ldap_scim_server::audit_retention::spawn_audit_purge(dir, 90);
+    let _task = ldap_scim_server::audit_retention::spawn_audit_purge(dir, 90);
 
     // La purge du démarrage est asynchrone : on sondé jusqu'à ce qu'elle
     // passe (avec garde-fou temporel pour échouer net, pas hang).

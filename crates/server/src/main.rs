@@ -45,7 +45,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
     };
     if config.log_json {
-        tracing_subscriber::fmt().json().with_env_filter(filter).init();
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .init();
     } else {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
@@ -124,12 +127,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // privilèges : le défaut de dev reste un port non privilégié.
     let ldaps = if config.tls_enabled() {
         let tls = TlsConfig {
-            cert_path: config.ldap_tls_cert.clone().expect("validé par Config::validate"),
-            key_path: config.ldap_tls_key.clone().expect("validé par Config::validate"),
+            cert_path: config
+                .ldap_tls_cert
+                .clone()
+                .expect("validé par Config::validate"),
+            key_path: config
+                .ldap_tls_key
+                .clone()
+                .expect("validé par Config::validate"),
         };
-        let bind: std::net::SocketAddr = config.ldap_tls_bind.parse().map_err(|e| {
-            format!("LDAP_TLS_BIND invalide ({}) : {e}", config.ldap_tls_bind)
-        })?;
+        let bind: std::net::SocketAddr = config
+            .ldap_tls_bind
+            .parse()
+            .map_err(|e| format!("LDAP_TLS_BIND invalide ({}) : {e}", config.ldap_tls_bind))?;
         let server = serve_tls_with_shutdown(
             Arc::new(directory.clone()),
             LdapConfig {
@@ -165,9 +175,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(Ok(Ok(()))) => tracing::info!("drain SCIM terminé"),
         Ok(Ok(Err(err))) => tracing::error!(error = %err, "serveur SCIM interrompu en erreur"),
         Ok(Err(err)) => tracing::error!(error = %err, "tâche SCIM interrompue"),
-        Err(_) => tracing::warn!(
-            "deadline de drain dépassée : arrêt forcé des connexions restantes"
-        ),
+        Err(_) => {
+            tracing::warn!("deadline de drain dépassée : arrêt forcé des connexions restantes")
+        }
     }
     pool.close().await;
     tracing::info!("arrêt propre (code 0)");

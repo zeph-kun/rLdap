@@ -5,9 +5,7 @@
 //! n'apparaît jamais dans la clause, uniquement dans les binds).
 
 use ldap_scim_core::error::DirectoryError;
-use ldap_scim_core::filter::{
-    compile_group_filter, compile_user_filter, parse_filter, SqlBind,
-};
+use ldap_scim_core::filter::{SqlBind, compile_group_filter, compile_user_filter, parse_filter};
 use ldap_scim_core::{AttrPath, ScimFilter, ScimValue};
 
 // ------------------------------------------------------------------ helpers
@@ -158,12 +156,18 @@ fn aucune_valeur_utilisateur_ne_concatene_dans_la_clause() {
     // contient que des placeholders et des littéraux SQL.
     let (clause, binds) = compile_user(r#"userName eq "alice' OR '1'='1""#).unwrap();
     assert_eq!(clause, "lower(u.user_name) = lower($1)");
-    assert!(!clause.contains("OR"), "la clause ne doit pas contenir la valeur");
+    assert!(
+        !clause.contains("OR"),
+        "la clause ne doit pas contenir la valeur"
+    );
     assert_text_bind(&binds, 0, "alice' OR '1'='1", "eq injection");
 
     let (clause, binds) = compile_user(r#"userName co "%' or 1=1--""#).unwrap();
     assert_eq!(clause, "lower(u.user_name) LIKE $1 ESCAPE '\\'");
-    assert!(!clause.contains("1=1"), "la clause ne doit pas contenir la valeur");
+    assert!(
+        !clause.contains("1=1"),
+        "la clause ne doit pas contenir la valeur"
+    );
     assert_text_bind(&binds, 0, "%\\%' or 1=1--%", "co injection");
 }
 
@@ -196,14 +200,18 @@ fn booleens_sur_active_et_emails_primary() {
 
 #[test]
 fn uuid_eq_uniquement_et_valeur_canonisee() {
-    let (clause, binds) =
-        compile_user(r#"id eq "11111111-1111-1111-1111-111111111111""#).unwrap();
+    let (clause, binds) = compile_user(r#"id eq "11111111-1111-1111-1111-111111111111""#).unwrap();
     assert_eq!(clause, "u.id = $1::uuid");
     assert_text_bind(&binds, 0, "11111111-1111-1111-1111-111111111111", "id eq");
 
     // La casse/le format d'entrée n'importe pas : bind canonique.
     let (_, binds) = compile_user(r#"id eq "AAAAAAAA-BBBB-CCCC-DDDD-111111111111""#).unwrap();
-    assert_text_bind(&binds, 0, "aaaaaaaa-bbbb-cccc-dddd-111111111111", "id eq casse");
+    assert_text_bind(
+        &binds,
+        0,
+        "aaaaaaaa-bbbb-cccc-dddd-111111111111",
+        "id eq casse",
+    );
 
     // groups.value : appartenance vérifiée dans memberships.
     let (clause, binds) =
@@ -324,7 +332,11 @@ fn le_marqueur_value_path_nu_est_le_seul_chemin_vers_un_exists_nu() {
         attr: "emails".into(),
         sub_attr: None,
         value_filter: Some(Box::new(ScimFilter::Eq(
-            AttrPath { attr: "type".into(), sub_attr: None, value_filter: None },
+            AttrPath {
+                attr: "type".into(),
+                sub_attr: None,
+                value_filter: None,
+            },
             ScimValue::Str("work".into()),
         ))),
     };
@@ -347,10 +359,8 @@ fn le_marqueur_value_path_nu_est_le_seul_chemin_vers_un_exists_nu() {
 
 #[test]
 fn and_or_compiles_avec_parentheses_explicites() {
-    let (clause, _) = compile_user(
-        r#"userName sw "a" or userName sw "b" and active eq false"#,
-    )
-    .unwrap();
+    let (clause, _) =
+        compile_user(r#"userName sw "a" or userName sw "b" and active eq false"#).unwrap();
     // Priorité and > or visible dans la clause : (a OR (b AND false)).
     assert_eq!(
         clause,

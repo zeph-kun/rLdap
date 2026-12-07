@@ -146,7 +146,15 @@ impl Directory for PgDirectory {
             total_results: total,
             items: rows
                 .iter()
-                .map(|r| user_from_row(r, groups.get(&r.get::<Uuid, _>("id")).cloned().unwrap_or_default()))
+                .map(|r| {
+                    user_from_row(
+                        r,
+                        groups
+                            .get(&r.get::<Uuid, _>("id"))
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                })
                 .collect(),
         })
     }
@@ -176,8 +184,9 @@ impl Directory for PgDirectory {
                 "SELECT {USER_COLUMNS} FROM users u \
                  LEFT JOIN users m ON m.id = u.manager_id \
                  WHERE {clause} \
-                 ORDER BY u.user_name LIMIT ${} OFFSET ${}"
-                , binds.len() + 1, binds.len() + 2
+                 ORDER BY u.user_name LIMIT ${} OFFSET ${}",
+                binds.len() + 1,
+                binds.len() + 2
             )),
             &binds,
         )
@@ -196,7 +205,10 @@ impl Directory for PgDirectory {
                 .map(|r| {
                     user_from_row(
                         r,
-                        groups.get(&r.get::<Uuid, _>("id")).cloned().unwrap_or_default(),
+                        groups
+                            .get(&r.get::<Uuid, _>("id"))
+                            .cloned()
+                            .unwrap_or_default(),
                     )
                 })
                 .collect(),
@@ -225,8 +237,9 @@ impl Directory for PgDirectory {
             sqlx::query(&format!(
                 "SELECT id, external_id, display_name, created_at, updated_at \
                  FROM groups g WHERE {clause} \
-                 ORDER BY g.display_name LIMIT ${} OFFSET ${}"
-                , binds.len() + 1, binds.len() + 2
+                 ORDER BY g.display_name LIMIT ${} OFFSET ${}",
+                binds.len() + 1,
+                binds.len() + 2
             )),
             &binds,
         )
@@ -245,7 +258,10 @@ impl Directory for PgDirectory {
                 .map(|r| {
                     group_from_row(
                         r,
-                        members.get(&r.get::<Uuid, _>("id")).cloned().unwrap_or_default(),
+                        members
+                            .get(&r.get::<Uuid, _>("id"))
+                            .cloned()
+                            .unwrap_or_default(),
                     )
                 })
                 .collect(),
@@ -310,7 +326,15 @@ impl Directory for PgDirectory {
             total_results: total,
             items: rows
                 .iter()
-                .map(|r| group_from_row(r, members.get(&r.get::<Uuid, _>("id")).cloned().unwrap_or_default()))
+                .map(|r| {
+                    group_from_row(
+                        r,
+                        members
+                            .get(&r.get::<Uuid, _>("id"))
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                })
                 .collect(),
         })
     }
@@ -349,10 +373,7 @@ impl Directory for PgDirectory {
         Ok(Some(group_from_row(&row, members)))
     }
 
-    async fn get_user_by_user_name(
-        &self,
-        user_name: &str,
-    ) -> Result<Option<User>, DirectoryError> {
+    async fn get_user_by_user_name(&self, user_name: &str) -> Result<Option<User>, DirectoryError> {
         // `userName` unique insensible à la casse (invariant) : lower() = lower($1).
         let row = sqlx::query(&format!(
             "SELECT {USER_COLUMNS} FROM users u \
@@ -389,16 +410,12 @@ impl Directory for PgDirectory {
         Ok(Some(user_from_row(&row, groups)))
     }
 
-    async fn get_posix_account(
-        &self,
-        id: Uuid,
-    ) -> Result<Option<PosixAccount>, DirectoryError> {
-        let row = sqlx::query(
-            "SELECT uid_number, gid_number, home_directory FROM users WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+    async fn get_posix_account(&self, id: Uuid) -> Result<Option<PosixAccount>, DirectoryError> {
+        let row =
+            sqlx::query("SELECT uid_number, gid_number, home_directory FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -483,11 +500,19 @@ impl Directory for PgDirectory {
         write::create_user(self, input).await
     }
 
-    async fn replace_user(&self, id: Uuid, input: crate::model::UserInput) -> Result<User, DirectoryError> {
+    async fn replace_user(
+        &self,
+        id: Uuid,
+        input: crate::model::UserInput,
+    ) -> Result<User, DirectoryError> {
         write::replace_user(self, id, input).await
     }
 
-    async fn patch_user(&self, id: Uuid, ops: Vec<crate::model::PatchOp>) -> Result<User, DirectoryError> {
+    async fn patch_user(
+        &self,
+        id: Uuid,
+        ops: Vec<crate::model::PatchOp>,
+    ) -> Result<User, DirectoryError> {
         patch::patch_user(self, id, ops).await
     }
 
@@ -499,11 +524,19 @@ impl Directory for PgDirectory {
         write::create_group(self, input).await
     }
 
-    async fn replace_group(&self, id: Uuid, input: crate::model::GroupInput) -> Result<Group, DirectoryError> {
+    async fn replace_group(
+        &self,
+        id: Uuid,
+        input: crate::model::GroupInput,
+    ) -> Result<Group, DirectoryError> {
         write::replace_group(self, id, input).await
     }
 
-    async fn patch_group(&self, id: Uuid, ops: Vec<crate::model::PatchOp>) -> Result<Group, DirectoryError> {
+    async fn patch_group(
+        &self,
+        id: Uuid,
+        ops: Vec<crate::model::PatchOp>,
+    ) -> Result<Group, DirectoryError> {
         patch::patch_group(self, id, ops).await
     }
 
@@ -513,7 +546,11 @@ impl Directory for PgDirectory {
 
     // --- M4/M6 : bind et audit (délégation vers `bind` et `audit`) -------
 
-    async fn verify_bind(&self, user_name: &str, password: &str) -> Result<Option<User>, DirectoryError> {
+    async fn verify_bind(
+        &self,
+        user_name: &str,
+        password: &str,
+    ) -> Result<Option<User>, DirectoryError> {
         bind::verify_bind(self, user_name, password).await
     }
 
@@ -521,7 +558,12 @@ impl Directory for PgDirectory {
         audit::audit_service_bind(self, actor, success).await
     }
 
-    async fn audit_bind_attempt(&self, dn: &str, success: bool, detail: &str) -> Result<(), DirectoryError> {
+    async fn audit_bind_attempt(
+        &self,
+        dn: &str,
+        success: bool,
+        detail: &str,
+    ) -> Result<(), DirectoryError> {
         audit::audit_bind_attempt(self, dn, success, detail).await
     }
 }

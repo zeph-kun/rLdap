@@ -21,16 +21,16 @@
 use std::collections::HashSet;
 use std::sync::RwLock;
 
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
-use crate::filter::{eval, ScimFilter};
+use crate::filter::{ScimFilter, eval};
 use crate::model::{
     Email, EnterpriseUser, Group, GroupInput, GroupRef, ManagerRef, MemberRef, Meta, Name, PatchOp,
     User, UserInput,
 };
 use crate::patch;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 /// Enregistrement `users` : tout ce qu'une ligne PostgreSQL porte, sauf
@@ -93,13 +93,22 @@ impl InMemoryDirectory {
             emails: user.emails,
             active: user.active,
             password: None,
-            employee_number: user.enterprise.as_ref().and_then(|e| e.employee_number.clone()),
+            employee_number: user
+                .enterprise
+                .as_ref()
+                .and_then(|e| e.employee_number.clone()),
             department: user.enterprise.as_ref().and_then(|e| e.department.clone()),
-            manager_id: user.enterprise.as_ref().and_then(|e| e.manager.as_ref().map(|m| m.value)),
+            manager_id: user
+                .enterprise
+                .as_ref()
+                .and_then(|e| e.manager.as_ref().map(|m| m.value)),
             created: user.meta.created,
             last_modified: user.meta.last_modified,
         };
-        self.users.write().expect("in_memory lock poisoned").push(rec);
+        self.users
+            .write()
+            .expect("in_memory lock poisoned")
+            .push(rec);
     }
 
     /// Insère une ressource `Group` telle quelle (fixture de test).
@@ -241,7 +250,10 @@ fn page<T: Clone>(sorted: &[T], req: PageReq) -> Page<T> {
             .cloned()
             .collect()
     };
-    Page { total_results, items }
+    Page {
+        total_results,
+        items,
+    }
 }
 
 // ------------------------------------------------------------ validation
@@ -250,7 +262,6 @@ fn invalid(msg: &str) -> DirectoryError {
     DirectoryError::Invalid(msg.to_string())
 }
 
-
 /// Équivaut mémoire de la contrainte `users_user_name_ci` : unicité
 /// insensible à la casse, en excluant l'id visé (PUT/PATCH).
 fn check_user_name(
@@ -258,9 +269,10 @@ fn check_user_name(
     user_name: &str,
     except: Option<Uuid>,
 ) -> Result<(), DirectoryError> {
-    if users.iter().any(|u| {
-        Some(u.id) != except && u.user_name.eq_ignore_ascii_case(user_name)
-    }) {
+    if users
+        .iter()
+        .any(|u| Some(u.id) != except && u.user_name.eq_ignore_ascii_case(user_name))
+    {
         return Err(DirectoryError::Uniqueness("users_user_name_ci".into()));
     }
     Ok(())
@@ -272,9 +284,10 @@ fn check_display_name(
     display_name: &str,
     except: Option<Uuid>,
 ) -> Result<(), DirectoryError> {
-    if groups.iter().any(|g| {
-        Some(g.id) != except && g.display_name.eq_ignore_ascii_case(display_name)
-    }) {
+    if groups
+        .iter()
+        .any(|g| Some(g.id) != except && g.display_name.eq_ignore_ascii_case(display_name))
+    {
         return Err(DirectoryError::Uniqueness("groups_display_name_ci".into()));
     }
     Ok(())
@@ -315,7 +328,9 @@ fn resolve_members(
 }
 
 /// Les trois attributs scalaires d'un `UserInput.enterprise`.
-fn enterprise_parts(enterprise: &Option<EnterpriseUser>) -> (Option<String>, Option<String>, Option<Uuid>) {
+fn enterprise_parts(
+    enterprise: &Option<EnterpriseUser>,
+) -> (Option<String>, Option<String>, Option<Uuid>) {
     match enterprise {
         None => (None, None, None),
         Some(e) => (
@@ -521,7 +536,10 @@ impl Directory for InMemoryDirectory {
             created: existing.created,
             last_modified: Utc::now(),
         };
-        *groups.iter_mut().find(|g| g.id == id).expect("déjà vérifié") = rec.clone();
+        *groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .expect("déjà vérifié") = rec.clone();
         tracing::info!(resource = "Group", id = %id, source = "scim", operation = "replace", "groupe remplacé");
         Ok(group_model(&rec, &users))
     }
@@ -625,7 +643,11 @@ impl Directory for InMemoryDirectory {
         let members: Vec<MemberRef> = state
             .members
             .into_iter()
-            .map(|value| MemberRef { value, display: None, ref_: None })
+            .map(|value| MemberRef {
+                value,
+                display: None,
+                ref_: None,
+            })
             .collect();
         // FK membres (un membre inconnu invalide le PATCH entier) et
         // display recalculé depuis le userName, comme à l'écriture.
@@ -638,7 +660,10 @@ impl Directory for InMemoryDirectory {
             last_modified: Utc::now(),
         };
         check_display_name(&groups, &rec.display_name, Some(id))?;
-        *groups.iter_mut().find(|g| g.id == id).expect("déjà vérifié") = rec.clone();
+        *groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .expect("déjà vérifié") = rec.clone();
         tracing::info!(resource = "Group", id = %id, source = "scim", operation = "patch", ops = ops.len(), "groupe patché");
         Ok(group_model(&rec, &users))
     }

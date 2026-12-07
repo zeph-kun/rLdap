@@ -11,8 +11,8 @@
 //! pas produire ce marqueur autrement : un valuePath nu n'admet ni
 //! sous-attribut ni comparaison externe.
 
-use pest::iterators::Pair;
 use pest::Parser as _;
+use pest::iterators::Pair;
 use pest_derive::Parser;
 
 use crate::error::DirectoryError;
@@ -86,15 +86,14 @@ fn build_and(pair: Pair<Rule>) -> Result<ScimFilter, DirectoryError> {
 
 /// `operand = "(" or_expr ")" / comparison / value_path`.
 fn build_operand(pair: Pair<Rule>) -> Result<ScimFilter, DirectoryError> {
-    let child = pair
-        .into_inner()
-        .next()
-        .ok_or_else(invalid)?;
+    let child = pair.into_inner().next().ok_or_else(invalid)?;
     match child.as_rule() {
         Rule::or_expr => build_or(child), // groupe parenthésé
         Rule::comparison => build_comparison(child),
         Rule::value_path => build_value_path(child),
-        other => Err(DirectoryError::Invalid(format!("règle inattendue : {other:?}"))),
+        other => Err(DirectoryError::Invalid(format!(
+            "règle inattendue : {other:?}"
+        ))),
     }
 }
 
@@ -117,7 +116,9 @@ fn build_comparison(pair: Pair<Rule>) -> Result<ScimFilter, DirectoryError> {
         Rule::kw_eq => Ok(ScimFilter::Eq(path, value)),
         Rule::kw_co => Ok(ScimFilter::Co(path, value)),
         Rule::kw_sw => Ok(ScimFilter::Sw(path, value)),
-        other => Err(DirectoryError::Invalid(format!("opérateur inattendu : {other:?}"))),
+        other => Err(DirectoryError::Invalid(format!(
+            "opérateur inattendu : {other:?}"
+        ))),
     }
 }
 
@@ -171,7 +172,11 @@ fn build_attr_path(pair: Pair<Rule>) -> Result<AttrPath, DirectoryError> {
             _ => {}
         }
     }
-    Ok(AttrPath { attr: attr.ok_or_else(invalid)?, sub_attr, value_filter })
+    Ok(AttrPath {
+        attr: attr.ok_or_else(invalid)?,
+        sub_attr,
+        value_filter,
+    })
 }
 
 /// `comp_value = string / boolean / number`.
@@ -189,7 +194,9 @@ fn build_value(pair: Pair<Rule>) -> Result<ScimValue, DirectoryError> {
             .parse::<f64>()
             .map(ScimValue::Number)
             .map_err(|_| DirectoryError::Invalid("nombre invalide".into())),
-        other => Err(DirectoryError::Invalid(format!("valeur inattendue : {other:?}"))),
+        other => Err(DirectoryError::Invalid(format!(
+            "valeur inattendue : {other:?}"
+        ))),
     }
 }
 
@@ -199,7 +206,11 @@ fn unescape(s: &str) -> String {
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            out.push(chars.next().expect("échappement complet garanti par la grammaire"));
+            out.push(
+                chars
+                    .next()
+                    .expect("échappement complet garanti par la grammaire"),
+            );
         } else {
             out.push(c);
         }

@@ -3,7 +3,7 @@
 //! `detail`, et `scimType` quand la RFC en définit un. Traduit
 //! `DirectoryError` sans jamais faire fuiter un détail de stockage.
 
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use ldap_scim_core::DirectoryError;
 use serde::Serialize;
@@ -41,7 +41,11 @@ pub(crate) struct ScimError {
 
 impl ScimError {
     pub(crate) fn new(status: StatusCode, detail: impl Into<String>) -> Self {
-        Self { status, scim_type: None, detail: detail.into() }
+        Self {
+            status,
+            scim_type: None,
+            detail: detail.into(),
+        }
     }
 
     pub(crate) fn with_scim_type(
@@ -49,7 +53,11 @@ impl ScimError {
         scim_type: &'static str,
         detail: impl Into<String>,
     ) -> Self {
-        Self { status, scim_type: Some(scim_type), detail: detail.into() }
+        Self {
+            status,
+            scim_type: Some(scim_type),
+            detail: detail.into(),
+        }
     }
 
     /// Paramètre de requête invalide (startIndex/count non entier).
@@ -75,7 +83,11 @@ impl ScimError {
 
 impl IntoResponse for ScimError {
     fn into_response(self) -> Response {
-        let ScimError { status, scim_type, detail } = self;
+        let ScimError {
+            status,
+            scim_type,
+            detail,
+        } = self;
         scim_json(
             status,
             ErrorBody {

@@ -32,9 +32,7 @@ use ldap3_proto::proto::LdapFilter;
 /// ajoute 1. Le serveur compare à `LdapConfig::max_filter_depth`.
 pub fn depth(filter: &LdapFilter) -> usize {
     match filter {
-        LdapFilter::And(v) | LdapFilter::Or(v) => {
-            1 + v.iter().map(depth).max().unwrap_or(0)
-        }
+        LdapFilter::And(v) | LdapFilter::Or(v) => 1 + v.iter().map(depth).max().unwrap_or(0),
         LdapFilter::Not(inner) => 1 + depth(inner),
         _ => 0,
     }
@@ -101,14 +99,8 @@ fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// longueur d'octets). Chemin général : algorithme historique sur la
 /// chaîne minusculeée — une allocation par valeur, positions de coupe
 /// intra-groupe (İ → i+U+0307) comprises.
-fn substring_ci(
-    val: &[u8],
-    initial: Option<&str>,
-    any: &[String],
-    final_: Option<&str>,
-) -> bool {
-    let frags_ascii =
-        initial.is_none_or(|f| f.is_ascii()) && final_.is_none_or(|f| f.is_ascii());
+fn substring_ci(val: &[u8], initial: Option<&str>, any: &[String], final_: Option<&str>) -> bool {
+    let frags_ascii = initial.is_none_or(|f| f.is_ascii()) && final_.is_none_or(|f| f.is_ascii());
     if val.is_ascii() && frags_ascii && any.iter().all(|f| f.is_ascii()) {
         let mut rest = val;
         if let Some(init) = initial {
@@ -179,9 +171,7 @@ pub fn prepare(filter: &LdapFilter) -> PreparedFilter {
         LdapFilter::Or(v) => Node::Or(v.iter().map(prepare).collect()),
         LdapFilter::Not(inner) => Node::Not(Box::new(prepare(inner))),
         LdapFilter::Present(attr) => Node::Present(attr.clone()),
-        LdapFilter::Equality(attr, want) => {
-            Node::Equality(attr.clone(), want.to_lowercase())
-        }
+        LdapFilter::Equality(attr, want) => Node::Equality(attr.clone(), want.to_lowercase()),
         LdapFilter::Substring(attr, sub) => Node::Substring {
             attr: attr.clone(),
             initial: sub.initial.as_deref().map(str::to_lowercase),
@@ -205,13 +195,16 @@ impl PreparedFilter {
             Node::Equality(attr, want) => entry
                 .get(attr)
                 .is_some_and(|a| a.vals.iter().any(|v| eq_ci(v, want))),
-            Node::Substring { attr, initial, any, final_ } => entry
-                .get(attr)
-                .is_some_and(|a| {
-                    a.vals
-                        .iter()
-                        .any(|v| substring_ci(v, initial.as_deref(), any, final_.as_deref()))
-                }),
+            Node::Substring {
+                attr,
+                initial,
+                any,
+                final_,
+            } => entry.get(attr).is_some_and(|a| {
+                a.vals
+                    .iter()
+                    .any(|v| substring_ci(v, initial.as_deref(), any, final_.as_deref()))
+            }),
             Node::Unsupported => false,
         }
     }
@@ -241,7 +234,11 @@ mod tests {
                 .expect("DN de test valide"),
             attrs: attrs
                 .into_iter()
-                .map(|(name, vals)| LdapAttr { name, vals, operational: false })
+                .map(|(name, vals)| LdapAttr {
+                    name,
+                    vals,
+                    operational: false,
+                })
                 .collect(),
         }
     }
@@ -254,24 +251,39 @@ mod tests {
         assert_eq!(depth(&Not(Box::new(leaf.clone()))), 1);
         assert_eq!(depth(&And(vec![leaf.clone()])), 1);
         assert_eq!(depth(&And(vec![Not(Box::new(leaf.clone()))])), 2);
-        assert_eq!(
-            depth(&And(vec![Not(Box::new(And(vec![leaf])))])),
-            3
-        );
+        assert_eq!(depth(&And(vec![Not(Box::new(And(vec![leaf])))])), 3);
     }
 
     #[test]
     fn egalite_presence_negation() {
         let e = entry(vec![
             ("uid", vec![b"alice".to_vec()]),
-            ("objectClass", vec![b"inetOrgPerson".to_vec(), b"posixAccount".to_vec()]),
+            (
+                "objectClass",
+                vec![b"inetOrgPerson".to_vec(), b"posixAccount".to_vec()],
+            ),
         ]);
-        assert!(matches(&LdapFilter::Equality("uid".into(), "Alice".into()), &e), "caseIgnore");
-        assert!(matches(&LdapFilter::Equality("objectclass".into(), "posixAccount".into()), &e), "multi-valué, attr sans casse");
-        assert!(!matches(&LdapFilter::Equality("uid".into(), "bob".into()), &e));
+        assert!(
+            matches(&LdapFilter::Equality("uid".into(), "Alice".into()), &e),
+            "caseIgnore"
+        );
+        assert!(
+            matches(
+                &LdapFilter::Equality("objectclass".into(), "posixAccount".into()),
+                &e
+            ),
+            "multi-valué, attr sans casse"
+        );
+        assert!(!matches(
+            &LdapFilter::Equality("uid".into(), "bob".into()),
+            &e
+        ));
         assert!(matches(&LdapFilter::Present("uid".into()), &e));
         assert!(!matches(&LdapFilter::Present("mail".into()), &e));
-        assert!(matches(&LdapFilter::Not(Box::new(LdapFilter::Equality("uid".into(), "bob".into()))), &e));
+        assert!(matches(
+            &LdapFilter::Not(Box::new(LdapFilter::Equality("uid".into(), "bob".into()))),
+            &e
+        ));
     }
 
     #[test]
@@ -298,26 +310,53 @@ mod tests {
         // ß : to_lowercase("STRASSE") = "strasse" ≠ "straße" — la vue
         // minuscule, elle ne replie PAS les cas (pas de case folding).
         let e = entry(vec![("sn", vec!["STRAßE".as_bytes().to_vec()])]);
-        assert!(matches(&LdapFilter::Equality("sn".into(), "straße".into()), &e));
-        assert!(!matches(&LdapFilter::Equality("sn".into(), "STRASSE".into()), &e), "pas de folding ß↔ss");
-        assert!(matches(&LdapFilter::Equality("SN".into(), "STRAßE".into()), &e), "attribut sans casse");
+        assert!(matches(
+            &LdapFilter::Equality("sn".into(), "straße".into()),
+            &e
+        ));
+        assert!(
+            !matches(&LdapFilter::Equality("sn".into(), "STRASSE".into()), &e),
+            "pas de folding ß↔ss"
+        );
+        assert!(
+            matches(&LdapFilter::Equality("SN".into(), "STRAßE".into()), &e),
+            "attribut sans casse"
+        );
     }
 
     #[test]
     fn egalite_expansion_multi_caracteres() {
         // İ (U+0130) se minuscule en DEUX caractères : i + U+0307.
         let e = entry(vec![("cn", vec!["İstanbul".as_bytes().to_vec()])]);
-        assert!(matches(&LdapFilter::Equality("cn".into(), "i\u{307}stanbul".into()), &e), "İ → i+U+0307");
-        assert!(!matches(&LdapFilter::Equality("cn".into(), "istanbul".into()), &e), "İ ≠ i seul");
-        assert!(matches(&LdapFilter::Equality("cn".into(), "İSTANBUL".into()), &e));
+        assert!(
+            matches(
+                &LdapFilter::Equality("cn".into(), "i\u{307}stanbul".into()),
+                &e
+            ),
+            "İ → i+U+0307"
+        );
+        assert!(
+            !matches(&LdapFilter::Equality("cn".into(), "istanbul".into()), &e),
+            "İ ≠ i seul"
+        );
+        assert!(matches(
+            &LdapFilter::Equality("cn".into(), "İSTANBUL".into()),
+            &e
+        ));
     }
 
     #[test]
     fn egalite_utf8_invalide_valeurs_de_remplacement() {
         // Octets non UTF-8 : U+FFFD par octet invalide (from_utf8_lossy).
         let e = entry(vec![("uid", vec![vec![0xff, 0xfe, b'a']])]);
-        assert!(matches(&LdapFilter::Equality("uid".into(), "\u{FFFD}\u{FFFD}a".into()), &e));
-        assert!(!matches(&LdapFilter::Equality("uid".into(), "\u{FFFD}a".into()), &e));
+        assert!(matches(
+            &LdapFilter::Equality("uid".into(), "\u{FFFD}\u{FFFD}a".into()),
+            &e
+        ));
+        assert!(!matches(
+            &LdapFilter::Equality("uid".into(), "\u{FFFD}a".into()),
+            &e
+        ));
     }
 
     #[test]
@@ -329,13 +368,28 @@ mod tests {
         // caractères serait donc un changement de sémantique : on
         // l'épingle pour l'interdire.
         assert_eq!("ΣΙΓΜΑΣ".to_lowercase(), "σιγμας");
-        assert_ne!("ΣΙΓΜΑΣ".chars().flat_map(char::to_lowercase).collect::<String>(), "σιγμας");
+        assert_ne!(
+            "ΣΙΓΜΑΣ"
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>(),
+            "σιγμας"
+        );
         let e = entry(vec![("sn", vec!["ΣΙΓΜΑΣ".as_bytes().to_vec()])]);
-        assert!(matches(&LdapFilter::Equality("sn".into(), "ΣΙΓΜΑΣ".into()), &e));
-        assert!(!matches(&LdapFilter::Equality("sn".into(), "σιγμασ".into()), &e), "sigma final : ς pas σ");
+        assert!(matches(
+            &LdapFilter::Equality("sn".into(), "ΣΙΓΜΑΣ".into()),
+            &e
+        ));
+        assert!(
+            !matches(&LdapFilter::Equality("sn".into(), "σιγμασ".into()), &e),
+            "sigma final : ς pas σ"
+        );
         // ...et le chemin général la respecte (non-ASCII => pas de
         // raccourci ASCII).
-        assert!(matches(&LdapFilter::Equality("sn".into(), "σΙγΜΑΣ".into()), &e));
+        assert!(matches(
+            &LdapFilter::Equality("sn".into(), "σΙγΜΑΣ".into()),
+            &e
+        ));
     }
 
     #[test]
@@ -371,8 +425,17 @@ mod tests {
         // à préserver à l'identique.
         let e2 = entry(vec![("cn", vec!["Xİabc".as_bytes().to_vec()])]);
         assert!(matches(&sub(Some("xİ"), vec!["abc"], None), &e2));
-        assert!(matches(&sub(Some("xi"), vec!["abc"], None), &e2), "coupe intra-groupe + any");
-        assert!(matches(&sub(Some("xi"), vec![/* any vide */], Some("\u{307}abc")), &e2), "final reprend le morceau de groupe");
+        assert!(
+            matches(&sub(Some("xi"), vec!["abc"], None), &e2),
+            "coupe intra-groupe + any"
+        );
+        assert!(
+            matches(
+                &sub(Some("xi"), vec![/* any vide */], Some("\u{307}abc")),
+                &e2
+            ),
+            "final reprend le morceau de groupe"
+        );
         assert!(!matches(&sub(Some("xi"), vec!["zorg"], None), &e2));
         // any sur un mot interne.
         assert!(matches(&sub(Some("İ"), vec!["TAN"], Some("bul")), &e));

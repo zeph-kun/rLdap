@@ -190,15 +190,7 @@ pub struct GroupInput {
 /// façon atomique : toutes réussissent, ou aucune n'est appliquée.
 #[derive(Debug, Clone)]
 pub enum PatchOp {
-    Add {
-        path: Option<AttrPath>,
-        value: Json,
-    },
-    Replace {
-        path: Option<AttrPath>,
-        value: Json,
-    },
-    Remove {
-        path: Option<AttrPath>,
-    },
+    Add { path: Option<AttrPath>, value: Json },
+    Replace { path: Option<AttrPath>, value: Json },
+    Remove { path: Option<AttrPath> },
 }

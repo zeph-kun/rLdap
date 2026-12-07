@@ -16,12 +16,20 @@ use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
 use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_core::model::{Email, Group, GroupInput, MemberRef, PatchOp, User, UserInput};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim";
-const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_equiv";
+const DEV_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim"
+);
+const TEST_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_equiv"
+);
 
 static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
@@ -29,9 +37,9 @@ static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// (même harnais que `pg_crud.rs`, base distincte).
 async fn setup() {
     INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL doit être joignable sur localhost:55432");
+        let admin = PgPool::connect(DEV_URL).await.expect(
+            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
+        );
         let _ = sqlx::query("CREATE DATABASE ldap_scim_equiv")
             .execute(&admin)
             .await;
@@ -286,7 +294,11 @@ async fn remove_filtre_email() {
 #[tokio::test]
 async fn remove_filtre_sous_attribut() {
     assert_user_equiv(&[PatchOp::Remove {
-        path: Some(filtered_sub_path("emails", eq_path("type", "work"), "primary")),
+        path: Some(filtered_sub_path(
+            "emails",
+            eq_path("type", "work"),
+            "primary",
+        )),
     }])
     .await;
 }
@@ -295,12 +307,27 @@ async fn remove_filtre_sous_attribut() {
 /// supprimable, remove id → même refus.
 #[tokio::test]
 async fn champs_proteges() {
-    let id_path = AttrPath { attr: "id".into(), sub_attr: None, value_filter: None };
-    let username_path = AttrPath { attr: "userName".into(), sub_attr: None, value_filter: None };
+    let id_path = AttrPath {
+        attr: "id".into(),
+        sub_attr: None,
+        value_filter: None,
+    };
+    let username_path = AttrPath {
+        attr: "userName".into(),
+        sub_attr: None,
+        value_filter: None,
+    };
     // id immuable : refus identique des deux côtés
-    assert_user_equiv(&[PatchOp::Replace { path: Some(id_path), value: json!("x") }]).await;
+    assert_user_equiv(&[PatchOp::Replace {
+        path: Some(id_path),
+        value: json!("x"),
+    }])
+    .await;
     // userName non supprimable (requis, RFC 7643 §7)
-    assert_user_equiv(&[PatchOp::Remove { path: Some(username_path) }]).await;
+    assert_user_equiv(&[PatchOp::Remove {
+        path: Some(username_path),
+    }])
+    .await;
 }
 
 /// Extension enterprise par son URN dans un objet partiel : même fusion
@@ -347,8 +374,14 @@ async fn patch_manager_recalcule_display() {
             value: json!({ "manager": { "value": manager.to_string() } }),
         }]
     };
-    let a = pg_dir.patch_user(pg_user.id, ops_for(pg_manager.id)).await.unwrap();
-    let b = fake_dir.patch_user(fake_user.id, ops_for(fake_manager.id)).await.unwrap();
+    let a = pg_dir
+        .patch_user(pg_user.id, ops_for(pg_manager.id))
+        .await
+        .unwrap();
+    let b = fake_dir
+        .patch_user(fake_user.id, ops_for(fake_manager.id))
+        .await
+        .unwrap();
 
     let a = normalize(serde_json::to_value(&a).unwrap(), &id_map);
     let b = normalize(serde_json::to_value(&b).unwrap(), &id_map);
@@ -356,7 +389,13 @@ async fn patch_manager_recalcule_display() {
     // Le display du manager est le userName, recalculé à la lecture.
     let pg_full: User = pg_dir.get_user(pg_user.id).await.unwrap().unwrap();
     assert_eq!(
-        pg_full.enterprise.unwrap().manager.unwrap().display.as_deref(),
+        pg_full
+            .enterprise
+            .unwrap()
+            .manager
+            .unwrap()
+            .display
+            .as_deref(),
         Some(format!("{prefix}-manager").as_str())
     );
 }
@@ -373,11 +412,26 @@ async fn patch_group_equivalence() {
     let fake = InMemoryDirectory::new();
 
     // Deux membres par adapter (ids propres à chacun).
-    let member_input = |name: String| UserInput { user_name: name, ..Default::default() };
-    let pg_m1 = dir.create_user(member_input(format!("{prefix}-m1"))).await.unwrap();
-    let pg_m2 = dir.create_user(member_input(format!("{prefix}-m2"))).await.unwrap();
-    let fake_m1 = fake.create_user(member_input(format!("{prefix}-m1"))).await.unwrap();
-    let fake_m2 = fake.create_user(member_input(format!("{prefix}-m2"))).await.unwrap();
+    let member_input = |name: String| UserInput {
+        user_name: name,
+        ..Default::default()
+    };
+    let pg_m1 = dir
+        .create_user(member_input(format!("{prefix}-m1")))
+        .await
+        .unwrap();
+    let pg_m2 = dir
+        .create_user(member_input(format!("{prefix}-m2")))
+        .await
+        .unwrap();
+    let fake_m1 = fake
+        .create_user(member_input(format!("{prefix}-m1")))
+        .await
+        .unwrap();
+    let fake_m2 = fake
+        .create_user(member_input(format!("{prefix}-m2")))
+        .await
+        .unwrap();
     let id_map = vec![(fake_m1.id, pg_m1.id), (fake_m2.id, pg_m2.id)];
 
     let group_input = |members: Vec<Uuid>| GroupInput {
@@ -385,7 +439,11 @@ async fn patch_group_equivalence() {
         external_id: Some(format!("{prefix}-gext")),
         members: members
             .into_iter()
-            .map(|value| MemberRef { value, display: None, ref_: None })
+            .map(|value| MemberRef {
+                value,
+                display: None,
+                ref_: None,
+            })
             .collect(),
     };
     // Doublon à la création : dédoublonné par les deux adapters.
@@ -413,7 +471,9 @@ async fn patch_group_equivalence() {
     };
     cmp(
         dir.patch_group(pg_group.id, add(pg_m2.id)).await.unwrap(),
-        fake.patch_group(fake_group.id, add(fake_m2.id)).await.unwrap(),
+        fake.patch_group(fake_group.id, add(fake_m2.id))
+            .await
+            .unwrap(),
         "add members",
     );
 
@@ -423,8 +483,12 @@ async fn patch_group_equivalence() {
         vec![PatchOp::Remove { path: Some(path) }]
     };
     cmp(
-        dir.patch_group(pg_group.id, remove(pg_m1.id)).await.unwrap(),
-        fake.patch_group(fake_group.id, remove(fake_m1.id)).await.unwrap(),
+        dir.patch_group(pg_group.id, remove(pg_m1.id))
+            .await
+            .unwrap(),
+        fake.patch_group(fake_group.id, remove(fake_m1.id))
+            .await
+            .unwrap(),
         "remove members[value eq ...]",
     );
 
@@ -435,18 +499,38 @@ async fn patch_group_equivalence() {
             .map(|m| json!({ "value": m.to_string() }))
             .collect();
         list.push(json!({ "value": members[0].to_string() }));
-        vec![PatchOp::Replace { path: None, value: json!({ "members": list }) }]
+        vec![PatchOp::Replace {
+            path: None,
+            value: json!({ "members": list }),
+        }]
     };
     cmp(
-        dir.patch_group(pg_group.id, replace(vec![pg_m1.id, pg_m2.id])).await.unwrap(),
-        fake.patch_group(fake_group.id, replace(vec![fake_m1.id, fake_m2.id])).await.unwrap(),
+        dir.patch_group(pg_group.id, replace(vec![pg_m1.id, pg_m2.id]))
+            .await
+            .unwrap(),
+        fake.patch_group(fake_group.id, replace(vec![fake_m1.id, fake_m2.id]))
+            .await
+            .unwrap(),
         "replace members",
     );
 
     // displayName non supprimable (RDN LDAP) : même refus.
-    let dn = AttrPath { attr: "displayName".into(), sub_attr: None, value_filter: None };
-    let a = dir.patch_group(pg_group.id, vec![PatchOp::Remove { path: Some(dn.clone()) }]).await;
-    let b = fake.patch_group(fake_group.id, vec![PatchOp::Remove { path: Some(dn) }]).await;
+    let dn = AttrPath {
+        attr: "displayName".into(),
+        sub_attr: None,
+        value_filter: None,
+    };
+    let a = dir
+        .patch_group(
+            pg_group.id,
+            vec![PatchOp::Remove {
+                path: Some(dn.clone()),
+            }],
+        )
+        .await;
+    let b = fake
+        .patch_group(fake_group.id, vec![PatchOp::Remove { path: Some(dn) }])
+        .await;
     match (a, b) {
         (Err(DirectoryError::Invalid(a)), Err(DirectoryError::Invalid(b))) => assert_eq!(a, b),
         (a, b) => panic!("divergence des refus : pg={a:?} fake={b:?}"),

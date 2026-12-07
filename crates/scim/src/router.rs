@@ -6,17 +6,17 @@
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use ldap_scim_core::Directory;
 use subtle::ConstantTimeEq;
 
 use crate::defs;
-use crate::error::{scim_json, ScimError};
+use crate::error::{ScimError, scim_json};
 use crate::payload;
 
 /// État partagé par les handlers : uniquement le seam. `Clone` bon marché
@@ -27,7 +27,9 @@ pub(crate) struct ScimState<D> {
 
 impl<D> Clone for ScimState<D> {
     fn clone(&self) -> Self {
-        Self { dir: Arc::clone(&self.dir) }
+        Self {
+            dir: Arc::clone(&self.dir),
+        }
     }
 }
 
@@ -80,13 +82,28 @@ pub fn router<D: Directory + 'static>(dir: D, bearer_token: &str) -> Router {
     let state = ScimState { dir: Arc::new(dir) };
     let auth = BearerAuth::parse(bearer_token);
     Router::new()
-        .route("/scim/v2/ServiceProviderConfig", get(service_provider_config))
+        .route(
+            "/scim/v2/ServiceProviderConfig",
+            get(service_provider_config),
+        )
         .route("/scim/v2/ResourceTypes", get(resource_types))
         .route("/scim/v2/Schemas", get(schemas))
         .route("/scim/v2/Users", get(list_users).post(create_user))
-        .route("/scim/v2/Users/{id}", get(get_user).put(replace_user).delete(delete_user).patch(patch_user))
+        .route(
+            "/scim/v2/Users/{id}",
+            get(get_user)
+                .put(replace_user)
+                .delete(delete_user)
+                .patch(patch_user),
+        )
         .route("/scim/v2/Groups", get(list_groups).post(create_group))
-        .route("/scim/v2/Groups/{id}", get(get_group).put(replace_group).delete(delete_group).patch(patch_group))
+        .route(
+            "/scim/v2/Groups/{id}",
+            get(get_group)
+                .put(replace_group)
+                .delete(delete_group)
+                .patch(patch_group),
+        )
         // Erreurs d'axum elles-mêmes au format SCIM : route inconnue (404)
         // et méthode non autorisée (405). Sans cela, axum renvoie un corps
         // vide hors format.
@@ -109,11 +126,7 @@ fn token_matches(presented: &str, expected: &str) -> bool {
     bool::from(presented.as_bytes().ct_eq(expected.as_bytes()))
 }
 
-async fn require_bearer(
-    State(auth): State<BearerAuth>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn require_bearer(State(auth): State<BearerAuth>, req: Request, next: Next) -> Response {
     let ok = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)
@@ -190,7 +203,7 @@ fn percent_decode(raw: &str) -> Result<String, ScimError> {
                 None => {
                     return Err(ScimError::invalid_filter(format!(
                         "malformed percent-encoding in query: {raw:?}"
-                    )))
+                    )));
                 }
             }
         } else {
@@ -210,7 +223,10 @@ fn query_params(query: Option<&str>) -> Result<Vec<(String, String)>, ScimError>
             continue;
         }
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        params.push((percent_decode(key)?.to_ascii_lowercase(), percent_decode(value)?));
+        params.push((
+            percent_decode(key)?.to_ascii_lowercase(),
+            percent_decode(value)?,
+        ));
     }
     Ok(params)
 }
@@ -243,9 +259,7 @@ fn parse_pagination(params: &[(String, String)]) -> Result<Pagination, ScimError
         None => defs::DEFAULT_COUNT,
         Some(v) => v
             .parse::<i64>()
-            .map_err(|_| {
-                ScimError::invalid_filter(format!("count is not an integer: {v:?}"))
-            })?
+            .map_err(|_| ScimError::invalid_filter(format!("count is not an integer: {v:?}")))?
             .clamp(0, defs::MAX_RESULTS),
     };
     Ok(Pagination { start_index, count })
@@ -320,13 +334,18 @@ async fn list_users<D: Directory>(
     let result = match &filter {
         Some(f) => state
             .dir
-            .list_users_filtered(f, ldap_scim_core::PageReq::new(page.start_index, page.count))
+            .list_users_filtered(
+                f,
+                ldap_scim_core::PageReq::new(page.start_index, page.count),
+            )
             .await
             .map_err(crate::error::filter_error)?,
-        None => state
-            .dir
-            .list_users(ldap_scim_core::PageReq::new(page.start_index, page.count))
-            .await?,
+        None => {
+            state
+                .dir
+                .list_users(ldap_scim_core::PageReq::new(page.start_index, page.count))
+                .await?
+        }
     };
     let items = result
         .items
@@ -384,20 +403,28 @@ async fn list_groups<D: Directory>(
     let result = match &filter {
         Some(f) => state
             .dir
-            .list_groups_filtered(f, ldap_scim_core::PageReq::new(page.start_index, page.count))
+            .list_groups_filtered(
+                f,
+                ldap_scim_core::PageReq::new(page.start_index, page.count),
+            )
             .await
             .map_err(crate::error::filter_error)?,
-        None => state
-            .dir
-            .list_groups(ldap_scim_core::PageReq::new(page.start_index, page.count))
-            .await?,
+        None => {
+            state
+                .dir
+                .list_groups(ldap_scim_core::PageReq::new(page.start_index, page.count))
+                .await?
+        }
     };
     let items = result
         .items
         .into_iter()
         .map(|mut g| {
             g.meta.location = Some(group_location(&headers, &g.id));
-            GroupEnvelope { schemas: vec![defs::URN_GROUP], group: g }
+            GroupEnvelope {
+                schemas: vec![defs::URN_GROUP],
+                group: g,
+            }
         })
         .collect::<Vec<_>>();
     Ok(scim_json(
@@ -418,7 +445,10 @@ async fn get_group<D: Directory>(
             group.meta.location = Some(group_location(&headers, &group.id));
             Ok(scim_json(
                 StatusCode::OK,
-                GroupEnvelope { schemas: vec![defs::URN_GROUP], group },
+                GroupEnvelope {
+                    schemas: vec![defs::URN_GROUP],
+                    group,
+                },
             ))
         }
         None => Err(ScimError::not_found(format!("Group {id} not found."))),
@@ -444,11 +474,16 @@ fn path_id(raw: String, kind: &str) -> Result<uuid::Uuid, ScimError> {
 
 /// Réponse 201 : la ressource créée + header `Location` (RFC 7644 §3.3,
 /// URL absolue quand le header Host est connu).
-fn created(headers: &axum::http::HeaderMap, location: String, body: impl serde::Serialize) -> Result<Response, ScimError> {
+fn created(
+    headers: &axum::http::HeaderMap,
+    location: String,
+    body: impl serde::Serialize,
+) -> Result<Response, ScimError> {
     let mut res = scim_json(StatusCode::CREATED, body);
     let value = axum::http::HeaderValue::from_str(&location)
         .map_err(|_| ScimError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid location"))?;
-    res.headers_mut().insert(axum::http::header::LOCATION, value);
+    res.headers_mut()
+        .insert(axum::http::header::LOCATION, value);
     let _ = headers;
     Ok(res)
 }
@@ -458,8 +493,7 @@ async fn create_user<D: Directory>(
     headers: axum::http::HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Result<Response, ScimError> {
-    let input = payload::UserPayload::from_normalized(&normalized_body(&bytes)?)?
-        .into_input()?;
+    let input = payload::UserPayload::from_normalized(&normalized_body(&bytes)?)?.into_input()?;
     let user = state.dir.create_user(input).await?;
     let loc = user_location(&headers, &user.id);
     let mut user = user;
@@ -473,14 +507,20 @@ async fn create_group<D: Directory>(
     headers: axum::http::HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Result<Response, ScimError> {
-    let input = payload::GroupPayload::from_normalized(&normalized_body(&bytes)?)?
-        .into_input()?;
+    let input = payload::GroupPayload::from_normalized(&normalized_body(&bytes)?)?.into_input()?;
     let group = state.dir.create_group(input).await?;
     let loc = group_location(&headers, &group.id);
     let mut group = group;
     group.meta.location = Some(loc.clone());
     tracing::info!(resource = "Group", id = %group.id, source = "scim", "POST /Groups");
-    created(&headers, loc, GroupEnvelope { schemas: vec![defs::URN_GROUP], group })
+    created(
+        &headers,
+        loc,
+        GroupEnvelope {
+            schemas: vec![defs::URN_GROUP],
+            group,
+        },
+    )
 }
 
 async fn replace_user<D: Directory>(
@@ -490,8 +530,7 @@ async fn replace_user<D: Directory>(
     bytes: axum::body::Bytes,
 ) -> Result<Response, ScimError> {
     let id = path_id(id, "User")?;
-    let input = payload::UserPayload::from_normalized(&normalized_body(&bytes)?)?
-        .into_input()?;
+    let input = payload::UserPayload::from_normalized(&normalized_body(&bytes)?)?.into_input()?;
     let mut user = state.dir.replace_user(id, input).await?;
     tracing::info!(resource = "User", id = %user.id, source = "scim", "PUT /Users");
     user.meta.location = Some(user_location(&headers, &user.id));
@@ -505,14 +544,16 @@ async fn replace_group<D: Directory>(
     bytes: axum::body::Bytes,
 ) -> Result<Response, ScimError> {
     let id = path_id(id, "Group")?;
-    let input = payload::GroupPayload::from_normalized(&normalized_body(&bytes)?)?
-        .into_input()?;
+    let input = payload::GroupPayload::from_normalized(&normalized_body(&bytes)?)?.into_input()?;
     let mut group = state.dir.replace_group(id, input).await?;
     tracing::info!(resource = "Group", id = %group.id, source = "scim", "PUT /Groups");
     group.meta.location = Some(group_location(&headers, &group.id));
     Ok(scim_json(
         StatusCode::OK,
-        GroupEnvelope { schemas: vec![defs::URN_GROUP], group },
+        GroupEnvelope {
+            schemas: vec![defs::URN_GROUP],
+            group,
+        },
     ))
 }
 
@@ -525,8 +566,8 @@ async fn patch_user<D: Directory>(
     bytes: axum::body::Bytes,
 ) -> Result<Response, ScimError> {
     let id = path_id(id, "User")?;
-    let ops = payload::PatchRequest::from_normalized(&normalized_body(&bytes)?)?
-        .into_patch_ops()?;
+    let ops =
+        payload::PatchRequest::from_normalized(&normalized_body(&bytes)?)?.into_patch_ops()?;
     // Le Core applique les opérations de façon atomique ; une erreur en
     // cours (DirectoryError::Invalid) → 400 sans rien appliquer.
     let mut user = state.dir.patch_user(id, ops).await?;
@@ -542,14 +583,17 @@ async fn patch_group<D: Directory>(
     bytes: axum::body::Bytes,
 ) -> Result<Response, ScimError> {
     let id = path_id(id, "Group")?;
-    let ops = payload::PatchRequest::from_normalized(&normalized_body(&bytes)?)?
-        .into_patch_ops()?;
+    let ops =
+        payload::PatchRequest::from_normalized(&normalized_body(&bytes)?)?.into_patch_ops()?;
     let mut group = state.dir.patch_group(id, ops).await?;
     tracing::info!(resource = "Group", id = %group.id, source = "scim", "PATCH /Groups");
     group.meta.location = Some(group_location(&headers, &group.id));
     Ok(scim_json(
         StatusCode::OK,
-        GroupEnvelope { schemas: vec![defs::URN_GROUP], group },
+        GroupEnvelope {
+            schemas: vec![defs::URN_GROUP],
+            group,
+        },
     ))
 }
 
@@ -582,5 +626,8 @@ async fn route_inconnue() -> ScimError {
 }
 
 async fn methode_non_autorisee() -> ScimError {
-    ScimError::new(axum::http::StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.")
+    ScimError::new(
+        axum::http::StatusCode::METHOD_NOT_ALLOWED,
+        "Method not allowed.",
+    )
 }

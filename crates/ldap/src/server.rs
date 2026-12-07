@@ -11,31 +11,31 @@
 //! l'annuaire et ne passe pas par `verify_bind`.
 
 use crate::config::{LdapConfig, TlsConfig};
-use crate::dn::{constant_time_eq, Dn, Target};
+use crate::dn::{Dn, Target, constant_time_eq};
 use crate::entry::{self, LdapEntry};
 use crate::filter;
+use bytes::BytesMut;
 use futures::StreamExt;
+#[cfg(test)]
+use ldap_scim_core::directory::Page;
+use ldap_scim_core::directory::{Directory, PageReq};
+use ldap_scim_core::error::DirectoryError;
+use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
+use ldap_scim_core::model::Group;
+use ldap3_proto::LdapCodec;
+use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::{
     LdapBindCred, LdapBindRequest, LdapBindResponse, LdapCompareRequest, LdapExtendedRequest,
     LdapExtendedResponse, LdapFilter, LdapMsg, LdapOp, LdapResult, LdapResultCode,
     LdapSearchRequest, LdapSearchResultEntry, LdapSearchScope,
 };
-use ldap3_proto::control::LdapControl;
 use ldap3_proto::simple::DisconnectionNotice;
-use bytes::BytesMut;
-use ldap3_proto::LdapCodec;
-use ldap_scim_core::directory::{Directory, PageReq};
-#[cfg(test)]
-use ldap_scim_core::directory::Page;
-use uuid::Uuid;
-use ldap_scim_core::error::DirectoryError;
-use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
-use ldap_scim_core::model::Group;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::{Encoder, FramedRead};
+use uuid::Uuid;
 
 /// OID de l'opération étendue Who Am I? (RFC 4532).
 const OID_WHOAMI: &str = "1.3.6.1.4.1.4203.1.11.3";
@@ -224,7 +224,11 @@ pub async fn serve_with_shutdown(
     let (shutdown, rx) = tokio::sync::watch::channel(false);
     let app = Arc::new(App::new(directory, config)?);
     let done = tokio::spawn(accept_loop(listener, app, rx));
-    Ok(LdapServer { addr, shutdown, done })
+    Ok(LdapServer {
+        addr,
+        shutdown,
+        done,
+    })
 }
 
 /// Comme [`serve_tls`], avec handle d'arrêt (voir [`serve_with_shutdown`]).
@@ -244,7 +248,11 @@ pub async fn serve_tls_with_shutdown(
     let (shutdown, rx) = tokio::sync::watch::channel(false);
     let app = Arc::new(App::new(directory, config)?);
     let done = tokio::spawn(accept_loop_tls(listener, app, acceptor, rx));
-    Ok(LdapServer { addr, shutdown, done })
+    Ok(LdapServer {
+        addr,
+        shutdown,
+        done,
+    })
 }
 
 /// Acceptor rustls depuis un couple cert+clé PEM : TLS serveur, sans
@@ -513,9 +521,8 @@ fn decode_paged_cookie(cookie: &[u8]) -> Option<usize> {
         return None;
     }
     let (magic, offset) = cookie.split_at(PAGED_COOKIE_MAGIC.len());
-    (magic == PAGED_COOKIE_MAGIC).then(|| {
-        u64::from_be_bytes(offset.try_into().expect("8 octets")) as usize
-    })
+    (magic == PAGED_COOKIE_MAGIC)
+        .then(|| u64::from_be_bytes(offset.try_into().expect("8 octets")) as usize)
 }
 
 fn result(code: LdapResultCode, message: &str) -> LdapResult {
@@ -551,19 +558,35 @@ impl Session {
             // Vue en lecture seule : TOUTE écriture est refusée
             // (unwillingToPerform), bind ou pas.
             LdapOp::AddRequest(_) => (
-                vec![self.refuse(msgid, LdapOp::AddResponse, "ajout refusé : annuaire en lecture seule")],
+                vec![self.refuse(
+                    msgid,
+                    LdapOp::AddResponse,
+                    "ajout refusé : annuaire en lecture seule",
+                )],
                 false,
             ),
             LdapOp::ModifyRequest(_) => (
-                vec![self.refuse(msgid, LdapOp::ModifyResponse, "modification refusée : annuaire en lecture seule")],
+                vec![self.refuse(
+                    msgid,
+                    LdapOp::ModifyResponse,
+                    "modification refusée : annuaire en lecture seule",
+                )],
                 false,
             ),
             LdapOp::DelRequest(_) => (
-                vec![self.refuse(msgid, LdapOp::DelResponse, "suppression refusée : annuaire en lecture seule")],
+                vec![self.refuse(
+                    msgid,
+                    LdapOp::DelResponse,
+                    "suppression refusée : annuaire en lecture seule",
+                )],
                 false,
             ),
             LdapOp::ModifyDNRequest(_) => (
-                vec![self.refuse(msgid, LdapOp::ModifyDNResponse, "modrdn refusé : annuaire en lecture seule")],
+                vec![self.refuse(
+                    msgid,
+                    LdapOp::ModifyDNResponse,
+                    "modrdn refusé : annuaire en lecture seule",
+                )],
                 false,
             ),
             // Abandon : aucune réponse (RFC 4511 §4.11).
@@ -606,9 +629,7 @@ impl Session {
         // A3 : un DN déjà verrouillé sera rejeté par do_bind_inner AVANT
         // toute vérification — ce rejet écrit LUI-MÊME la ligne d'audit
         // 'locked' : on ne double pas avec audit_service_bind ici.
-        let was_locked = dn
-            .as_ref()
-            .is_some_and(|d| self.app.lockout.is_locked(d));
+        let was_locked = dn.as_ref().is_some_and(|d| self.app.lockout.is_locked(d));
         let resp = self.do_bind_inner(msgid, req, dn).await;
         let success = matches!(
             &resp.op,
@@ -623,7 +644,12 @@ impl Session {
             // M6 : tentative de bind readonly journalisée avec
             // resource_id NULL (choix documenté), succès comme échec.
             // L'audit reçoit le DN brut du client, tel qu'envoyé.
-            if let Err(err) = self.app.directory.audit_service_bind(&raw_dn, success).await {
+            if let Err(err) = self
+                .app
+                .directory
+                .audit_service_bind(&raw_dn, success)
+                .await
+            {
                 tracing::error!(error = %err, "audit du bind readonly impossible");
             }
         }
@@ -651,7 +677,11 @@ impl Session {
 
         if raw_dn.trim().is_empty() {
             // D2 : pas d'accès anonyme (DN et mot de passe vides).
-            return bind_response(msgid, LdapResultCode::UnwillingToPerform, "bind anonyme refusé");
+            return bind_response(
+                msgid,
+                LdapResultCode::UnwillingToPerform,
+                "bind anonyme refusé",
+            );
         }
         if pw.is_empty() {
             // RFC 4513 §5.1.2 : bind « unauthenticated » (DN + mot de passe
@@ -683,10 +713,8 @@ impl Session {
                 tracing::warn!(source = "ldap", dn = %dn, "bind readonly refusé : DN verrouillé (A3)");
                 return bind_response(msgid, LdapResultCode::InvalidCredentials, "");
             }
-            return if constant_time_eq(
-                self.app.config.readonly_password.as_bytes(),
-                pw.as_bytes(),
-            ) {
+            return if constant_time_eq(self.app.config.readonly_password.as_bytes(), pw.as_bytes())
+            {
                 self.app.lockout.record_success(&dn);
                 self.bound_dn = Some(dn.clone());
                 tracing::info!(source = "ldap", dn = %dn, "bind readonly réussi");
@@ -800,7 +828,12 @@ impl Session {
                 return self.do_search_unpaged(msgid, req).await;
             }
             if decode_paged_cookie(&cookie).is_some() {
-                return vec![self.search_done_paged(msgid, LdapResultCode::Success, "", Vec::new())];
+                return vec![self.search_done_paged(
+                    msgid,
+                    LdapResultCode::Success,
+                    "",
+                    Vec::new(),
+                )];
             }
             return vec![self.search_done(
                 msgid,
@@ -816,7 +849,7 @@ impl Session {
                     msgid,
                     LdapResultCode::UnwillingToPerform,
                     "cookie de pagination invalide",
-                )]
+                )];
             }
         };
         // Fenêtre [offset, offset + page] : on collecte jusqu'à la
@@ -844,7 +877,11 @@ impl Session {
             .collect();
         // Cookie suivant : l'index de reprise consommé ; vide quand il
         // ne reste rien (fin d'énumération côté client).
-        let next = if more { encode_paged_cookie(limit) } else { Vec::new() };
+        let next = if more {
+            encode_paged_cookie(limit)
+        } else {
+            Vec::new()
+        };
         msgs.push(self.search_done_paged(msgid, LdapResultCode::Success, "", next));
         msgs
     }
@@ -893,14 +930,24 @@ impl Session {
                         paged = Some((*size, cookie.clone()));
                     }
                 }
-                LdapControl::Unknown { criticality: true, .. }
-                | LdapControl::SyncRequest { criticality: true, .. }
+                LdapControl::Unknown {
+                    criticality: true, ..
+                }
+                | LdapControl::SyncRequest {
+                    criticality: true, ..
+                }
                 | LdapControl::ManageDsaIT { criticality: true }
                 | LdapControl::PasswordPolicyRequest { criticality: true }
-                | LdapControl::SearchOptions { criticality: true, .. }
+                | LdapControl::SearchOptions {
+                    criticality: true, ..
+                }
                 | LdapControl::ShowDeleted { criticality: true }
-                | LdapControl::SdFlags { criticality: true, .. }
-                | LdapControl::ExtendedDn { criticality: true, .. } => {
+                | LdapControl::SdFlags {
+                    criticality: true, ..
+                }
+                | LdapControl::ExtendedDn {
+                    criticality: true, ..
+                } => {
                     return vec![self.search_done(
                         msgid,
                         LdapResultCode::UnavailableCriticalExtension,
@@ -921,7 +968,6 @@ impl Session {
     /// effective = min(max_results, sizeLimit client), troncaturée avec
     /// `sizeLimitExceeded`.
     async fn do_search_unpaged(&mut self, msgid: i32, req: LdapSearchRequest) -> Vec<LdapMsg> {
-
         // Limite effective : le plus petit de config.max_results et du
         // sizeLimit du client quand il est > 0 (RFC 4511 §4.5.1.3).
         let client_limit = usize::try_from(req.sizelimit.max(0)).unwrap_or(0);
@@ -952,7 +998,11 @@ impl Session {
             })
             .collect();
         msgs.push(if truncated {
-            self.search_done(msgid, LdapResultCode::SizeLimitExceeded, "limite de résultats atteinte")
+            self.search_done(
+                msgid,
+                LdapResultCode::SizeLimitExceeded,
+                "limite de résultats atteinte",
+            )
         } else {
             self.search_done(msgid, LdapResultCode::Success, "")
         });
@@ -1011,9 +1061,7 @@ impl Session {
                         push_static(e, &mut out);
                     }
                 }
-                Subtree | Children => {
-                    self.collect_suffix(f, &prepared, limit, &mut out).await?
-                }
+                Subtree | Children => self.collect_suffix(f, &prepared, limit, &mut out).await?,
             },
             Target::PeopleOu => match req.scope {
                 Base => push_static(&self.app.entries.people, &mut out),
@@ -1140,7 +1188,9 @@ impl Session {
                 }
                 "entryuuid" => {
                     if let Ok(id) = Uuid::parse_str(value) {
-                        if let Some(user) = self.app.directory.get_user(id).await.map_err(internal)? {
+                        if let Some(user) =
+                            self.app.directory.get_user(id).await.map_err(internal)?
+                        {
                             let e = entry::user_entry(&*self.app.directory, &self.app.base, &user)
                                 .await
                                 .map_err(internal)?;
@@ -1267,10 +1317,13 @@ impl Session {
                 }
                 "entryuuid" => {
                     if let Ok(id) = Uuid::parse_str(value) {
-                        if let Some(group) = self.app.directory.get_group(id).await.map_err(internal)? {
-                            let e = entry::group_entry(&*self.app.directory, &self.app.base, &group)
-                                .await
-                                .map_err(internal)?;
+                        if let Some(group) =
+                            self.app.directory.get_group(id).await.map_err(internal)?
+                        {
+                            let e =
+                                entry::group_entry(&*self.app.directory, &self.app.base, &group)
+                                    .await
+                                    .map_err(internal)?;
                             if filter::matches(f, &e) {
                                 out.push(e);
                             }
@@ -1366,14 +1419,11 @@ impl Session {
         let entry = match self.entry_for_target(&target).await {
             Ok(Some(e)) => e,
             Ok(None) => {
-                return self.compare_done(msgid, LdapResultCode::NoSuchObject, "entrée inexistante")
+                return self.compare_done(msgid, LdapResultCode::NoSuchObject, "entrée inexistante");
             }
             Err(_) => return self.compare_done(msgid, LdapResultCode::Other, "erreur interne"),
         };
-        let matched = filter::matches(
-            &LdapFilter::Equality(req.atype.clone(), value),
-            &entry,
-        );
+        let matched = filter::matches(&LdapFilter::Equality(req.atype.clone(), value), &entry);
         self.compare_done(
             msgid,
             if matched {
@@ -1388,10 +1438,7 @@ impl Session {
     /// L'entrée (unique) désignée par une cible de DN, ou `None` si elle
     /// n'existe pas (utilisateur/groupe inconnu). Les entrées statiques
     /// sont servies par clone depuis celles pré-construites au démarrage.
-    async fn entry_for_target(
-        &self,
-        target: &Target,
-    ) -> Result<Option<LdapEntry>, DirectoryError> {
+    async fn entry_for_target(&self, target: &Target) -> Result<Option<LdapEntry>, DirectoryError> {
         let base = &self.app.base;
         match target {
             Target::RootDse => Ok(Some(self.app.entries.root_dse.clone())),
@@ -1400,8 +1447,7 @@ impl Session {
             Target::GroupsOu => Ok(Some(self.app.entries.groups.clone())),
             Target::Subschema => Ok(Some(self.app.entries.subschema.clone())),
             Target::User(user_name) => {
-                let Some(user) = self.app.directory.get_user_by_user_name(user_name).await?
-                else {
+                let Some(user) = self.app.directory.get_user_by_user_name(user_name).await? else {
                     return Ok(None);
                 };
                 Ok(Some(
@@ -1427,7 +1473,10 @@ impl Session {
     /// (décision M4 : pas de StartTLS ni de Password Modify ici).
     async fn do_extended(&mut self, msgid: i32, req: LdapExtendedRequest) -> LdapMsg {
         let mut resp = LdapExtendedResponse {
-            res: result(LdapResultCode::ProtocolError, "opération étendue non supportée"),
+            res: result(
+                LdapResultCode::ProtocolError,
+                "opération étendue non supportée",
+            ),
             name: Some(req.name.clone()),
             value: None,
         };
@@ -1462,13 +1511,19 @@ mod tests {
     #[async_trait::async_trait]
     impl Directory for NoDirectory {
         async fn list_users(&self, _: PageReq) -> Result<Page<User>, DirectoryError> {
-            Ok(Page { total_results: 0, items: vec![] })
+            Ok(Page {
+                total_results: 0,
+                items: vec![],
+            })
         }
         async fn get_user(&self, _: Uuid) -> Result<Option<User>, DirectoryError> {
             Ok(None)
         }
         async fn list_groups(&self, _: PageReq) -> Result<Page<Group>, DirectoryError> {
-            Ok(Page { total_results: 0, items: vec![] })
+            Ok(Page {
+                total_results: 0,
+                items: vec![],
+            })
         }
         async fn get_group(&self, _: Uuid) -> Result<Option<Group>, DirectoryError> {
             Ok(None)
@@ -1504,13 +1559,31 @@ mod tests {
         for base_dn in ["dc=example,dc=org", "dc=test", "o=exemple,c=fr"] {
             let app = app(base_dn);
             let base = Dn::parse(base_dn).expect("base de test valide");
-            assert!(same(&app.entries.root_dse, &entry::root_dse(&base)), "{base_dn}");
-            assert!(same(&app.entries.base, &entry::base_entry(&base)), "{base_dn}");
-            assert!(same(&app.entries.people, &entry::ou_entry("people", &base)), "{base_dn}");
-            assert!(same(&app.entries.groups, &entry::ou_entry("groups", &base)), "{base_dn}");
+            assert!(
+                same(&app.entries.root_dse, &entry::root_dse(&base)),
+                "{base_dn}"
+            );
+            assert!(
+                same(&app.entries.base, &entry::base_entry(&base)),
+                "{base_dn}"
+            );
+            assert!(
+                same(&app.entries.people, &entry::ou_entry("people", &base)),
+                "{base_dn}"
+            );
+            assert!(
+                same(&app.entries.groups, &entry::ou_entry("groups", &base)),
+                "{base_dn}"
+            );
             // DN servis : formes canoniques attendues.
-            assert_eq!(app.entries.people.dn.to_string(), format!("ou=people,{base_dn}"));
-            assert_eq!(app.entries.groups.dn.to_string(), format!("ou=groups,{base_dn}"));
+            assert_eq!(
+                app.entries.people.dn.to_string(),
+                format!("ou=people,{base_dn}")
+            );
+            assert_eq!(
+                app.entries.groups.dn.to_string(),
+                format!("ou=groups,{base_dn}")
+            );
         }
     }
 }

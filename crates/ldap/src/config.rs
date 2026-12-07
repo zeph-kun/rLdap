@@ -1,8 +1,8 @@
 //! Configuration de la vue LDAP (décisions D1-D5 de SPEC.md).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // ---------------------------------------------------------------------------
 // M6 : métriques. Hook additif : la vue LDAP incrémente des compteurs,

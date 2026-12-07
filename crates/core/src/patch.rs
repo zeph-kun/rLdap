@@ -159,7 +159,7 @@ fn merge_name(name: &mut Option<Name>, value: &Value) -> Result<(), DirectoryErr
             other => {
                 return Err(DirectoryError::Invalid(format!(
                     "name.{other} : sous-attribut inconnu"
-                )))
+                )));
             }
         };
         set_name_field(name, field, opt_str(v, "name")?);
@@ -217,7 +217,7 @@ fn merge_email_value(email: &mut Email, value: &Value) -> Result<(), DirectoryEr
             other => {
                 return Err(DirectoryError::Invalid(format!(
                     "emails.{other} : sous-attribut inconnu"
-                )))
+                )));
             }
         }
     }
@@ -233,7 +233,7 @@ fn set_email_sub(email: &mut Email, sub: &str, value: &Value) -> Result<(), Dire
         other => {
             return Err(DirectoryError::Invalid(format!(
                 "emails.{other} : sous-attribut inconnu"
-            )))
+            )));
         }
     }
     Ok(())
@@ -269,9 +269,7 @@ fn scim_co(a: &ScimValue, b: &ScimValue) -> bool {
 
 fn scim_sw(a: &ScimValue, b: &ScimValue) -> bool {
     match (a, b) {
-        (ScimValue::Str(x), ScimValue::Str(y)) => {
-            x.to_lowercase().starts_with(&y.to_lowercase())
-        }
+        (ScimValue::Str(x), ScimValue::Str(y)) => x.to_lowercase().starts_with(&y.to_lowercase()),
         _ => false,
     }
 }
@@ -281,9 +279,7 @@ fn scim_sw(a: &ScimValue, b: &ScimValue) -> bool {
 /// conditions du filtre).
 fn eval_email_filter(email: &Email, filter: &ScimFilter) -> bool {
     match filter {
-        ScimFilter::Eq(p, v) => {
-            email_field(email, &p.attr).is_some_and(|f| scim_eq(&f, v))
-        }
+        ScimFilter::Eq(p, v) => email_field(email, &p.attr).is_some_and(|f| scim_eq(&f, v)),
         ScimFilter::Co(p, v) => email_field(email, &p.attr).is_some_and(|f| scim_co(&f, v)),
         ScimFilter::Sw(p, v) => email_field(email, &p.attr).is_some_and(|f| scim_sw(&f, v)),
         ScimFilter::And(a, b) => eval_email_filter(email, a) && eval_email_filter(email, b),
@@ -311,11 +307,15 @@ fn eval_member_filter(member: Uuid, filter: &ScimFilter) -> Result<bool, Directo
     match filter {
         ScimFilter::Eq(p, v) => compare(p, v, &|a, b| a.eq_ignore_ascii_case(b)),
         ScimFilter::Co(p, v) => compare(p, v, &|a, b| a.to_lowercase().contains(&b.to_lowercase())),
-        ScimFilter::Sw(p, v) => {
-            compare(p, v, &|a, b| a.to_lowercase().starts_with(&b.to_lowercase()))
+        ScimFilter::Sw(p, v) => compare(p, v, &|a, b| {
+            a.to_lowercase().starts_with(&b.to_lowercase())
+        }),
+        ScimFilter::And(a, b) => {
+            Ok(eval_member_filter(member, a)? && eval_member_filter(member, b)?)
         }
-        ScimFilter::And(a, b) => Ok(eval_member_filter(member, a)? && eval_member_filter(member, b)?),
-        ScimFilter::Or(a, b) => Ok(eval_member_filter(member, a)? || eval_member_filter(member, b)?),
+        ScimFilter::Or(a, b) => {
+            Ok(eval_member_filter(member, a)? || eval_member_filter(member, b)?)
+        }
     }
 }
 
@@ -359,16 +359,18 @@ fn apply_user_op(state: &mut UserState, op: &PatchOp) -> Result<(), DirectoryErr
         // Sans path : la valeur est un objet partiel ; `add` fusionne les
         // attributs fournis, `replace` les remplace, `remove` est invalide.
         PatchOp::Add { path: None, value } => merge_user_object(state, value, OpKind::Add),
-        PatchOp::Replace { path: None, value } => {
-            merge_user_object(state, value, OpKind::Replace)
+        PatchOp::Replace { path: None, value } => merge_user_object(state, value, OpKind::Replace),
+        PatchOp::Remove { path: None } => {
+            Err(invalid("remove sans path est invalide (RFC 7644 §3.5.2)"))
         }
-        PatchOp::Remove { path: None } => Err(invalid(
-            "remove sans path est invalide (RFC 7644 §3.5.2)",
-        )),
-        PatchOp::Add { path: Some(p), value } => apply_user_path(state, p, value, OpKind::Add),
-        PatchOp::Replace { path: Some(p), value } => {
-            apply_user_path(state, p, value, OpKind::Replace)
-        }
+        PatchOp::Add {
+            path: Some(p),
+            value,
+        } => apply_user_path(state, p, value, OpKind::Add),
+        PatchOp::Replace {
+            path: Some(p),
+            value,
+        } => apply_user_path(state, p, value, OpKind::Replace),
         PatchOp::Remove { path: Some(p) } => {
             apply_user_path(state, p, &Value::Null, OpKind::Remove)
         }
@@ -534,11 +536,7 @@ fn apply_name_path(
         Some(sub @ ("formatted" | "familyname" | "givenname")) => {
             match kind {
                 OpKind::Remove => set_name_field(&mut state.name, sub, None),
-                _ => set_name_field(
-                    &mut state.name,
-                    sub,
-                    Some(expect_str(value, "name")?),
-                ),
+                _ => set_name_field(&mut state.name, sub, Some(expect_str(value, "name")?)),
             }
             Ok(())
         }
@@ -677,16 +675,18 @@ fn apply_emails_path(
 fn apply_group_op(state: &mut GroupState, op: &PatchOp) -> Result<(), DirectoryError> {
     match op {
         PatchOp::Add { path: None, value } => merge_group_object(state, value, OpKind::Add),
-        PatchOp::Replace { path: None, value } => {
-            merge_group_object(state, value, OpKind::Replace)
+        PatchOp::Replace { path: None, value } => merge_group_object(state, value, OpKind::Replace),
+        PatchOp::Remove { path: None } => {
+            Err(invalid("remove sans path est invalide (RFC 7644 §3.5.2)"))
         }
-        PatchOp::Remove { path: None } => Err(invalid(
-            "remove sans path est invalide (RFC 7644 §3.5.2)",
-        )),
-        PatchOp::Add { path: Some(p), value } => apply_group_path(state, p, value, OpKind::Add),
-        PatchOp::Replace { path: Some(p), value } => {
-            apply_group_path(state, p, value, OpKind::Replace)
-        }
+        PatchOp::Add {
+            path: Some(p),
+            value,
+        } => apply_group_path(state, p, value, OpKind::Add),
+        PatchOp::Replace {
+            path: Some(p),
+            value,
+        } => apply_group_path(state, p, value, OpKind::Replace),
         PatchOp::Remove { path: Some(p) } => {
             apply_group_path(state, p, &Value::Null, OpKind::Remove)
         }

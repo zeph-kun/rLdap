@@ -6,8 +6,8 @@
 use crate::directory::Directory;
 use crate::error::DirectoryError;
 use crate::model::User;
-use argon2::password_hash::{PasswordHash, PasswordVerifier};
 use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordVerifier};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -59,16 +59,16 @@ impl PgDirectory {
     }
 }
 
-    pub(super) async fn verify_bind(
-        dir: &PgDirectory,
-        user_name: &str,
-        password: &str,
-    ) -> Result<Option<User>, DirectoryError> {
-        // M6 : chaque tentative de bind (réussie OU échouée) est auditée.
-        // L'actor est le userName tenté, le `detail` reste NULL : le mot de
-        // passe n'y transite jamais, et l'échec ne divulgue rien non plus.
-        let (user, resource_id) = dir.check_bind(user_name, password).await?;
-        dir.audit_bind(user_name, user.is_some(), resource_id)
-            .await?;
-        Ok(user)
-    }
+pub(super) async fn verify_bind(
+    dir: &PgDirectory,
+    user_name: &str,
+    password: &str,
+) -> Result<Option<User>, DirectoryError> {
+    // M6 : chaque tentative de bind (réussie OU échouée) est auditée.
+    // L'actor est le userName tenté, le `detail` reste NULL : le mot de
+    // passe n'y transite jamais, et l'échec ne divulgue rien non plus.
+    let (user, resource_id) = dir.check_bind(user_name, password).await?;
+    dir.audit_bind(user_name, user.is_some(), resource_id)
+        .await?;
+    Ok(user)
+}

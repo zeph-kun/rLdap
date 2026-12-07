@@ -4,10 +4,10 @@
 
 use axum::body::Body;
 use http_body_util::BodyExt;
+use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_core::{
     Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User,
 };
-use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_scim::router;
 use tower::util::ServiceExt;
 use uuid::Uuid;
@@ -16,8 +16,7 @@ const LIST_RESPONSE: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 const ERROR_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
 const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 const GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
-const ENTERPRISE_SCHEMA: &str =
-    "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+const ENTERPRISE_SCHEMA: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 
 const ALICE_ID: &str = "00000000-0000-0000-0000-000000000001";
 const BOB_ID: &str = "00000000-0000-0000-0000-000000000002";
@@ -272,10 +271,7 @@ async fn schemas_renvoie_user_group_et_enterprise() {
 #[tokio::test]
 async fn schema_user_definit_les_attributs_du_modele() {
     let resources = schemas().await;
-    let user = resources
-        .iter()
-        .find(|r| r["id"] == USER_SCHEMA)
-        .unwrap();
+    let user = resources.iter().find(|r| r["id"] == USER_SCHEMA).unwrap();
     assert_eq!(user["name"], serde_json::json!("User"));
 
     let user_name = attr_of(user, "userName");
@@ -330,11 +326,21 @@ async fn schema_user_definit_les_attributs_du_modele() {
         .iter()
         .map(|a| a["name"].as_str().unwrap())
         .collect();
-    assert_eq!(sub, vec!["resourceType", "created", "lastModified", "location"]);
+    assert_eq!(
+        sub,
+        vec!["resourceType", "created", "lastModified", "location"]
+    );
 
     for a in user["attributes"].as_array().unwrap() {
         // Contrat : chaque attribut porte ces clés (RFC 7643 §7).
-        for key in ["name", "type", "mutability", "required", "returned", "multiValued"] {
+        for key in [
+            "name",
+            "type",
+            "mutability",
+            "required",
+            "returned",
+            "multiValued",
+        ] {
             assert!(a.get(key).is_some(), "attribut {a} sans clé {key}");
         }
     }
@@ -361,13 +367,22 @@ async fn schema_group_exige_display_name_et_definit_members() {
 
     let ext_id = attr_of(group, "externalId");
     assert_eq!(ext_id["caseExact"], serde_json::json!(true));
-    assert!(group["attributes"].as_array().unwrap().iter().any(|a| a["name"] == "meta"));
+    assert!(
+        group["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "meta")
+    );
 }
 
 #[tokio::test]
 async fn schema_enterprise_definit_employee_number_department_manager() {
     let resources = schemas().await;
-    let ent = resources.iter().find(|r| r["id"] == ENTERPRISE_SCHEMA).unwrap();
+    let ent = resources
+        .iter()
+        .find(|r| r["id"] == ENTERPRISE_SCHEMA)
+        .unwrap();
     assert_eq!(ent["name"], serde_json::json!("EnterpriseUser"));
 
     let names: Vec<&str> = ent["attributes"]
@@ -376,9 +391,18 @@ async fn schema_enterprise_definit_employee_number_department_manager() {
         .iter()
         .map(|a| a["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"employeeNumber"), "employeeNumber manquant: {names:?}");
-    assert!(names.contains(&"department"), "department manquant: {names:?}");
-    assert!(!names.contains(&"costCenter"), "costCenter est hors spec M1");
+    assert!(
+        names.contains(&"employeeNumber"),
+        "employeeNumber manquant: {names:?}"
+    );
+    assert!(
+        names.contains(&"department"),
+        "department manquant: {names:?}"
+    );
+    assert!(
+        !names.contains(&"costCenter"),
+        "costCenter est hors spec M1"
+    );
 
     let manager = attr_of(ent, "manager");
     let sub: Vec<&str> = manager["subAttributes"]
@@ -398,7 +422,12 @@ async fn get_with_host(path: &str, host: Option<&str>) -> axum::http::Response<B
         builder = builder.header("Host", host);
     }
     router(fixture(), TOKEN)
-        .oneshot(builder.header("authorization", bearer()).body(Body::empty()).unwrap())
+        .oneshot(
+            builder
+                .header("authorization", bearer())
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap()
 }
@@ -423,29 +452,47 @@ async fn list_users_renvoie_une_list_response_avec_les_enveloppes() {
     assert_eq!(resources[2]["userName"], serde_json::json!("carol"));
 
     let alice = &resources[0];
-    assert_eq!(alice["schemas"], serde_json::json!([USER_SCHEMA, ENTERPRISE_SCHEMA]));
+    assert_eq!(
+        alice["schemas"],
+        serde_json::json!([USER_SCHEMA, ENTERPRISE_SCHEMA])
+    );
     assert_eq!(alice["id"], serde_json::json!(ALICE_ID));
     assert_eq!(alice["externalId"], serde_json::json!("alice-idp-42"));
     assert_eq!(alice["active"], serde_json::json!(true));
-    assert_eq!(alice["name"]["formatted"], serde_json::json!("Alice Martin"));
-    assert_eq!(alice["emails"][0]["value"], serde_json::json!("alice@example.org"));
+    assert_eq!(
+        alice["name"]["formatted"],
+        serde_json::json!("Alice Martin")
+    );
+    assert_eq!(
+        alice["emails"][0]["value"],
+        serde_json::json!("alice@example.org")
+    );
     assert_eq!(alice["emails"][0]["type"], serde_json::json!("work"));
     // L'extension est portée par sa clé URN (RFC 7643 §6).
     assert_eq!(
         alice[ENTERPRISE_SCHEMA]["department"],
         serde_json::json!("Engineering")
     );
-    assert_eq!(alice[ENTERPRISE_SCHEMA]["manager"]["value"], serde_json::json!(BOB_ID));
+    assert_eq!(
+        alice[ENTERPRISE_SCHEMA]["manager"]["value"],
+        serde_json::json!(BOB_ID)
+    );
     // User.groups : lecture seule, présent dans la réponse.
     assert_eq!(alice["groups"][0]["value"], serde_json::json!(ENGINEERS_ID));
-    assert_eq!(alice["groups"][0]["display"], serde_json::json!("Engineers"));
+    assert_eq!(
+        alice["groups"][0]["display"],
+        serde_json::json!("Engineers")
+    );
     assert_eq!(alice["meta"]["resourceType"], serde_json::json!("User"));
 
     // Sans extension : l'URN enterprise n'apparaît pas (bob).
     let bob = &resources[1];
     assert_eq!(bob["schemas"], serde_json::json!([USER_SCHEMA]));
     assert!(bob.get(ENTERPRISE_SCHEMA).is_none());
-    assert!(bob.get("emails").is_none(), "emails vide ≡ absent (RFC 7643 §2.5)");
+    assert!(
+        bob.get("emails").is_none(),
+        "emails vide ≡ absent (RFC 7643 §2.5)"
+    );
 }
 
 // --- Pagination : cas limites (RFC 7644 §3.4.2) --------------------------
@@ -532,17 +579,26 @@ async fn pagination_noms_de_parametres_insensibles_a_la_casse() {
 
 #[tokio::test]
 async fn get_user_renvoie_la_ressource_avec_schemas_et_meta_location() {
-    let res = get_with_host(&format!("/scim/v2/Users/{ALICE_ID}"), Some("annuaire.example.org:8888")).await;
+    let res = get_with_host(
+        &format!("/scim/v2/Users/{ALICE_ID}"),
+        Some("annuaire.example.org:8888"),
+    )
+    .await;
     assert_eq!(res.status(), axum::http::StatusCode::OK);
     assert_scim_content_type(&res);
 
     let alice = body_json(res).await;
-    assert_eq!(alice["schemas"], serde_json::json!([USER_SCHEMA, ENTERPRISE_SCHEMA]));
+    assert_eq!(
+        alice["schemas"],
+        serde_json::json!([USER_SCHEMA, ENTERPRISE_SCHEMA])
+    );
     assert_eq!(alice["userName"], serde_json::json!("alice"));
     // meta.location reconstruit depuis le header Host de la requête.
     assert_eq!(
         alice["meta"]["location"],
-        serde_json::json!(format!("http://annuaire.example.org:8888/scim/v2/Users/{ALICE_ID}"))
+        serde_json::json!(format!(
+            "http://annuaire.example.org:8888/scim/v2/Users/{ALICE_ID}"
+        ))
     );
 }
 
@@ -596,9 +652,18 @@ async fn list_groups_renvoie_les_membres_et_les_enveloppes() {
     assert_eq!(engineers["schemas"], serde_json::json!([GROUP_SCHEMA]));
     assert_eq!(engineers["displayName"], serde_json::json!("Engineers"));
     assert_eq!(engineers["externalId"], serde_json::json!("eng-idp"));
-    assert_eq!(engineers["members"][0]["value"], serde_json::json!(ALICE_ID));
-    assert_eq!(engineers["members"][0]["display"], serde_json::json!("Alice"));
-    assert_eq!(engineers["meta"]["resourceType"], serde_json::json!("Group"));
+    assert_eq!(
+        engineers["members"][0]["value"],
+        serde_json::json!(ALICE_ID)
+    );
+    assert_eq!(
+        engineers["members"][0]["display"],
+        serde_json::json!("Alice")
+    );
+    assert_eq!(
+        engineers["meta"]["resourceType"],
+        serde_json::json!("Group")
+    );
     assert_eq!(resources[1]["displayName"], serde_json::json!("Sales"));
 }
 
@@ -609,19 +674,28 @@ async fn pagination_s_applique_aux_groupes() {
     let body = body_json(res).await;
     assert_eq!(body["totalResults"], serde_json::json!(2));
     assert_eq!(body["itemsPerPage"], serde_json::json!(1));
-    assert_eq!(body["Resources"][0]["displayName"], serde_json::json!("Sales"));
+    assert_eq!(
+        body["Resources"][0]["displayName"],
+        serde_json::json!("Sales")
+    );
 }
 
 #[tokio::test]
 async fn get_group_renvoie_la_ressource_avec_meta_location() {
-    let res = get_with_host(&format!("/scim/v2/Groups/{ENGINEERS_ID}"), Some("annuaire.example.org")).await;
+    let res = get_with_host(
+        &format!("/scim/v2/Groups/{ENGINEERS_ID}"),
+        Some("annuaire.example.org"),
+    )
+    .await;
     assert_eq!(res.status(), axum::http::StatusCode::OK);
     assert_scim_content_type(&res);
     let group = body_json(res).await;
     assert_eq!(group["schemas"], serde_json::json!([GROUP_SCHEMA]));
     assert_eq!(
         group["meta"]["location"],
-        serde_json::json!(format!("http://annuaire.example.org/scim/v2/Groups/{ENGINEERS_ID}"))
+        serde_json::json!(format!(
+            "http://annuaire.example.org/scim/v2/Groups/{ENGINEERS_ID}"
+        ))
     );
 }
 
@@ -679,11 +753,7 @@ async fn methode_non_autorisee_est_un_405_au_format_scim() {
 
 /// Requête brute sans passer par les helpers authentifiés : contrôle fin
 /// du header `Authorization` (absent, faux, autre scheme).
-async fn raw(
-    method: &str,
-    uri: &str,
-    authorization: Option<&str>,
-) -> axum::http::Response<Body> {
+async fn raw(method: &str, uri: &str, authorization: Option<&str>) -> axum::http::Response<Body> {
     let mut builder = axum::http::Request::builder().method(method).uri(uri);
     if let Some(value) = authorization {
         builder = builder.header("authorization", value);
@@ -718,8 +788,14 @@ async fn sans_token_toutes_les_methodes_sont_des_401_au_format_scim() {
         ("POST", "/scim/v2/Users"),
         ("GET", "/scim/v2/Users/00000000-0000-0000-0000-000000000001"),
         ("PUT", "/scim/v2/Users/00000000-0000-0000-0000-000000000001"),
-        ("PATCH", "/scim/v2/Users/00000000-0000-0000-0000-000000000001"),
-        ("DELETE", "/scim/v2/Users/00000000-0000-0000-0000-000000000001"),
+        (
+            "PATCH",
+            "/scim/v2/Users/00000000-0000-0000-0000-000000000001",
+        ),
+        (
+            "DELETE",
+            "/scim/v2/Users/00000000-0000-0000-0000-000000000001",
+        ),
         ("GET", "/scim/v2/Groups"),
         ("GET", "/scim/v2/ResourceTypes"),
         ("GET", "/scim/v2/Schemas"),
@@ -727,7 +803,11 @@ async fn sans_token_toutes_les_methodes_sont_des_401_au_format_scim() {
         let res = raw(method, uri, None).await;
         assert_401_au_format_scim(&res);
         let body = body_json(res).await;
-        assert_eq!(body["schemas"], serde_json::json!([ERROR_SCHEMA]), "{method} {uri}");
+        assert_eq!(
+            body["schemas"],
+            serde_json::json!([ERROR_SCHEMA]),
+            "{method} {uri}"
+        );
         assert_eq!(body["status"], serde_json::json!("401"), "{method} {uri}");
         assert!(body["detail"].as_str().is_some_and(|d| !d.is_empty()));
         assert!(
@@ -788,10 +868,7 @@ async fn methode_non_autorisee_sans_token_est_un_401_pas_un_405() {
 
 /// Requête brute contre un router construit avec une liste de tokens
 /// arbitraire (rotation : ancien + nouveau acceptés simultanément).
-async fn raw_with_tokens(
-    tokens: &str,
-    authorization: Option<&str>,
-) -> axum::http::Response<Body> {
+async fn raw_with_tokens(tokens: &str, authorization: Option<&str>) -> axum::http::Response<Body> {
     let mut builder = axum::http::Request::builder()
         .method("GET")
         .uri("/scim/v2/Users");

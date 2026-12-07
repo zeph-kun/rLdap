@@ -70,7 +70,9 @@ impl BindLockout {
     /// Garde sur le mutex, insensible à un empoisonnement (un panic dans
     /// une autre session ne doit pas arrêter le serveur de binder).
     fn lock(&self) -> MutexGuard<'_, HashMap<Dn, Failures>> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Le DN est-il verrouillé ? O(1), aucune allocation. Un verrou
