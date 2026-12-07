@@ -463,3 +463,26 @@ fn urlencode(s: &str) -> String {
     }
     out
 }
+
+/// Invariant SPEC : `externalId` est stocké tel quel, sensible à la casse.
+#[tokio::test]
+async fn external_id_est_stocke_tel_quel_sensible_a_la_casse() {
+    let (status, u1) = request(
+        "POST",
+        "/scim/v2/Users",
+        Some(json!({ "userName": unique("extid"), "externalId": "MixedCase-42" })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert_eq!(u1["externalId"], "MixedCase-42", "stocké tel quel, non transformé");
+
+    // Pas d'unicité (même insensible à la casse) sur externalId : un second
+    // utilisateur avec la même valeur en casse différente est accepté.
+    let (status, u2) = request(
+        "POST",
+        "/scim/v2/Users",
+        Some(json!({ "userName": unique("extid2"), "externalId": "mixedcase-42" })),
+    )
+    .await;
+    assert_eq!(status, 201, "externalId n'est pas unique : {u2}");
+}

@@ -196,6 +196,16 @@ et que `uidNumber` et `gidNumber` restent identiques après un redémarrage.
 - chaque type d'écriture et de bind produit une entrée d'audit testée ;
 - un clone neuf démarre en suivant uniquement le README.
 
+## Écarts de conformité consignés
+
+Consignés à la fin du projet, après revue :
+
+- `/metrics` (M6) est servi sans Bearer : endpoint d'infrastructure hors de `/scim/v2`, à placer sur un réseau de supervision. L'invariant M3 « Bearer sur tous les endpoints » s'entend des endpoints SCIM.
+- LDAPS écoute par défaut sur 1636 en dev (D5 vise 636) : 636 est un port privilégié ; configurable via `LDAP_TLS_BIND`.
+- La limite de taille des messages LDAP (M4) est celle du codec `ldap3_proto` (32 Kio BER), non configurable.
+- `compare` LDAP (RFC 4511 §4.10) est implémenté bien qu'hors du texte de M4 (lecture pure).
+- Un groupe vide omet `member` (D3) : un `groupOfNames` strict l'exigerait (écart RFC assumé).
+
 ## Décisions
 
 Décisions tranchées par l'utilisateur le 2026-10-13 :
