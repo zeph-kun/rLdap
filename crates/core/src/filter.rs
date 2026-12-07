@@ -12,6 +12,9 @@
 
 use crate::error::DirectoryError;
 
+mod compile;
+mod parser;
+
 /// Valeur littérale d'une comparaison de filtre.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScimValue {
@@ -51,15 +54,15 @@ pub enum ScimFilter {
 /// littérale et toute expression mal parenthésée, avec
 /// [`DirectoryError::Invalid`]. Les noms d'attributs sont canonisés en
 /// minuscules.
-pub fn parse_filter(_input: &str) -> Result<ScimFilter, DirectoryError> {
-    Err(DirectoryError::Invalid("parse_filter: pas encore implémenté (M2)".into()))
+pub fn parse_filter(input: &str) -> Result<ScimFilter, DirectoryError> {
+    parser::parse_filter_ast(input)
 }
 
 /// Parse un `path` de PATCH (RFC 7644 §3.5.2), même grammaire que les
 /// filtres restreinte à un chemin d'attribut :
 /// `emails[type eq "work"].value`, `name.givenName`, `members`.
-pub fn parse_path(_input: &str) -> Result<AttrPath, DirectoryError> {
-    Err(DirectoryError::Invalid("parse_path: pas encore implémenté (M2)".into()))
+pub fn parse_path(input: &str) -> Result<AttrPath, DirectoryError> {
+    parser::parse_path_ast(input)
 }
 
 /// Valeur à lier à un placeholder de la clause compilée.
@@ -79,18 +82,18 @@ pub enum SqlBind {
 /// Les filtres de valeur sur `emails` exigent que TOUTES les conditions
 /// portent sur le MÊME élément du tableau jsonb (sémantique RFC).
 pub fn compile_user_filter(
-    _filter: &ScimFilter,
-    _binds: &mut Vec<SqlBind>,
+    filter: &ScimFilter,
+    binds: &mut Vec<SqlBind>,
 ) -> Result<String, DirectoryError> {
-    Err(DirectoryError::Invalid("compile_user_filter: pas encore implémenté (M2)".into()))
+    compile::compile_user(filter, binds)
 }
 
 /// Compile un filtre `Group` en condition SQL sur l'alias `g`.
 ///
 /// Attributs autorisés : id, externalid, displayname, members.value.
 pub fn compile_group_filter(
-    _filter: &ScimFilter,
-    _binds: &mut Vec<SqlBind>,
+    filter: &ScimFilter,
+    binds: &mut Vec<SqlBind>,
 ) -> Result<String, DirectoryError> {
-    Err(DirectoryError::Invalid("compile_group_filter: pas encore implémenté (M2)".into()))
+    compile::compile_group(filter, binds)
 }

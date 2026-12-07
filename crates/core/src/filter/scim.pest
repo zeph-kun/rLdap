@@ -1,0 +1,77 @@
+// Grammaire des filtres SCIM (RFC 7644 §3.4.2.2) et des `path` de PATCH
+// (RFC 7644 §3.5.2), restreinte au périmètre M2 (SPEC.md) :
+//   - comparaisons eq / co / sw (insensibles à la casse, frontière de mot) ;
+//   - opérateurs logiques and / or (idem), and plus prioritaire que or ;
+//   - parenthèses ;
+//   - sous-attributs (name.formatted) et filtres de valeur
+//     (emails[type eq "work"]), avec and/or/parenthèses à l'intérieur
+//     (errata RFC 4690/7322) ;
+//   - littéraux : chaînes "..." avec les seuls échappements \" et \\,
+//     booléens, nombres JSON.
+//
+// Tout opérateur hors périmètre (ne, gt, ge, lt, le, ew, pr, not) ne
+// figure pas dans cette grammaire : l'expression ne parse pas, ce qui
+// remonte en DirectoryError::Invalid (400 invalidFilter côté SCIM).
+
+WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
+
+// ------------------------------------------------------------------ jetons
+
+name_char = _{ ASCII_ALPHANUMERIC | "-" | "_" }
+
+// Mots-clés insensibles à la casse (ABNF RFC 5234) ; la garde !name_char
+// empêche « EQu » ou « andd » d'être pris pour un opérateur.
+kw_eq  = @{ ^"eq" ~ !name_char }
+kw_co  = @{ ^"co" ~ !name_char }
+kw_sw  = @{ ^"sw" ~ !name_char }
+kw_and = @{ ^"and" ~ !name_char }
+kw_or  = @{ ^"or" ~ !name_char }
+
+compare_op = _{ kw_eq | kw_co | kw_sw }
+
+// ------------------------------------------------------------------ chemins
+
+// ATTRNAME = ALPHA *(nameChar) (RFC 7644 §3.4.2.2).
+attr_name = @{ ASCII_ALPHA ~ name_char* }
+
+sub_attr   =  { "." ~ attr_name }
+val_filter =  { "[" ~ or_expr ~ "]" }
+
+// Chemin étendu servant aux filtres comme aux `path` de PATCH :
+// ATTRNAME, ATTRNAME.subAttr, ATTRNAME[valFilter] (valuePath nu) ou
+// ATTRNAME[valFilter].subAttr (PATH = valuePath [subAttr], §3.5.2).
+attr_path = { attr_name ~ val_filter? ~ sub_attr? }
+
+// ----------------------------------------------------------------- valeurs
+
+// Chaîne entre guillemets doubles ; seuls \" et \\ sont des échappements.
+string   = ${ "\"" ~ str_char* ~ "\"" }
+str_char =  { "\\" ~ ("\"" | "\\") | !("\"" | "\\") ~ ANY }
+
+boolean  = @{ ^"true" | ^"false" }
+
+// Nombre JSON (RFC 7159) : [minus] int [frac] [exp].
+number = @{ "-"? ~ ASCII_DIGIT+ ~ ("." ~ ASCII_DIGIT+)?
+             ~ (^"e" ~ ("-" | "+")? ~ ASCII_DIGIT+)? }
+
+comp_value = _{ string | boolean | number }
+
+// --------------------------------------------------- niveaux logiques
+// and > or (RFC 7644 §3.4.2.3) ; l'AST reflète le parenthésage.
+
+or_expr  = { and_expr ~ (kw_or ~ and_expr)* }
+and_expr = { operand ~ (kw_and ~ operand)* }
+
+operand =
+  { "(" ~ or_expr ~ ")"     // groupe parenthésé
+  | comparison              // attrPath compareOp compValue
+  | value_path              // valuePath nu : emails[type eq "work"]
+  }
+
+comparison = { attr_path ~ compare_op ~ comp_value }
+value_path = { attr_name ~ val_filter }
+
+// -------------------------------------------------------- points d'entrée
+
+filter_input = { SOI ~ or_expr ~ EOI }
+path_input   = { SOI ~ attr_path ~ EOI }

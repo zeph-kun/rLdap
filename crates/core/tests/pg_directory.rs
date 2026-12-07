@@ -321,3 +321,30 @@ async fn list_groups_charge_les_membres_de_chaque_groupe() {
     members.sort();
     assert_eq!(members, vec![ALICE_ID, BOB_ID]);
 }
+
+#[tokio::test]
+async fn list_users_filtered_user_name_eq_insensible_a_la_casse() {
+    let dir = PgDirectory::new(pool().await);
+    let filter =
+        ldap_scim_core::filter::parse_filter(r#"userName eq "ALICE""#).unwrap();
+
+    let page = dir.list_users_filtered(&filter, PageReq::new(1, 100)).await.unwrap();
+
+    assert_eq!(page.total_results, 1);
+    assert_eq!(page.items[0].user_name, "alice");
+}
+
+#[tokio::test]
+async fn list_groups_filtered_members_value_eq() {
+    let dir = PgDirectory::new(pool().await);
+    // alice ∈ engineering : le filtre par membre renvoie engineering mais pas sales.
+    let filter = ldap_scim_core::filter::parse_filter(&format!(
+        r#"members.value eq "{ALICE_ID}""#
+    ))
+    .unwrap();
+
+    let page = dir.list_groups_filtered(&filter, PageReq::new(1, 100)).await.unwrap();
+
+    assert_eq!(page.total_results, 1);
+    assert_eq!(page.items[0].display_name, "engineering");
+}
