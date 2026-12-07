@@ -6,8 +6,10 @@
 //! insensible à la casse ; `Group.displayName` unique ; `User.groups` en
 //! lecture seule ; attribut absent / `null` / `[]` ≡ non assigné (RFC 7643 §2.5).
 
+use crate::filter::AttrPath;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 use uuid::Uuid;
 
 pub const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
@@ -127,4 +129,57 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<MemberRef>,
     pub meta: Meta,
+}
+
+// ---------------------------------------------------------------------------
+// Entrées d'écriture (M2). Le mot de passe ne quitte jamais le Core en
+// clair : il y arrive, y est haché (argon2id) et n'en ressort pas.
+// ---------------------------------------------------------------------------
+
+/// Corps d'un `POST /Users` ou d'un `PUT /Users/{id}`.
+///
+/// Sémantique `PUT` (RFC 7644 §3.5.1) : tout attribut modifiable omis est
+/// effacé, SAUF `password` et `active` qui sont conservés quand ils sont
+/// `None`. Sémantique `POST` : `active: None` vaut `true`.
+#[derive(Debug, Clone, Default)]
+pub struct UserInput {
+    pub external_id: Option<String>,
+    pub user_name: String,
+    pub name: Option<Name>,
+    pub display_name: Option<String>,
+    pub emails: Vec<Email>,
+    pub active: Option<bool>,
+    /// Haché en argon2id par le Core ; jamais renvoyé par les vues.
+    pub password: Option<String>,
+    pub enterprise: Option<EnterpriseUser>,
+}
+
+/// Corps d'un `POST /Groups` ou dun `PUT /Groups/{id}` : l'appartenance se
+/// modifie uniquement ici (invariant SPEC.md).
+#[derive(Debug, Clone, Default)]
+pub struct GroupInput {
+    pub external_id: Option<String>,
+    pub display_name: String,
+    /// `value` = id d'utilisateur ; `display`/`$ref` sont ignorés à
+    /// l'écriture et recalculés à la lecture.
+    pub members: Vec<MemberRef>,
+}
+
+/// Une opération `PATCH` (RFC 7644 §3.5.2), déjà typée : la vue a validé le
+/// nom d'opération (`add`/`remove`/`replace`, insensible à la casse) et le
+/// `path` via le parser de filtres. Le Core applique les opérations de
+/// façon atomique : toutes réussissent, ou aucune n'est appliquée.
+#[derive(Debug, Clone)]
+pub enum PatchOp {
+    Add {
+        path: Option<AttrPath>,
+        value: Json,
+    },
+    Replace {
+        path: Option<AttrPath>,
+        value: Json,
+    },
+    Remove {
+        path: Option<AttrPath>,
+    },
 }

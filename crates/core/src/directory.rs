@@ -5,7 +5,8 @@
 //! l'implémentent : PostgreSQL (production) et en mémoire (tests).
 
 use crate::error::DirectoryError;
-use crate::model::{Group, User};
+use crate::filter::ScimFilter;
+use crate::model::{Group, GroupInput, PatchOp, User, UserInput};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -45,4 +46,85 @@ pub trait Directory: Send + Sync {
     /// Pagination des groupes dans un ordre stable (par `display_name`).
     async fn list_groups(&self, page: PageReq) -> Result<Page<Group>, DirectoryError>;
     async fn get_group(&self, id: Uuid) -> Result<Option<Group>, DirectoryError>;
+
+    // --- M2 : écritures et filtrage -------------------------------------
+    // Implémentations par défaut refusantes : chaque adapter les remplace
+    // (PostgreSQL en production, en mémoire dans les tests des vues).
+
+    /// Liste filtrée : le filtre a été validé par `parse_filter`.
+    async fn list_users_filtered(
+        &self,
+        _filter: &ScimFilter,
+        _page: PageReq,
+    ) -> Result<Page<User>, DirectoryError> {
+        Err(DirectoryError::Invalid("filtrage non implémenté".into()))
+    }
+
+    async fn list_groups_filtered(
+        &self,
+        _filter: &ScimFilter,
+        _page: PageReq,
+    ) -> Result<Page<Group>, DirectoryError> {
+        Err(DirectoryError::Invalid("filtrage non implémenté".into()))
+    }
+
+    /// Crée un utilisateur : `id`, `uidNumber`, `gidNumber`, `homeDirectory`
+    /// attribués par le Core et persistés ; mot de passe haché (argon2id) ;
+    /// `userName` en doublon (insensible à la casse) → `Uniqueness`.
+    /// Émet un événement `tracing` avec la source (invariant SPEC.md).
+    async fn create_user(&self, _input: UserInput) -> Result<User, DirectoryError> {
+        Err(DirectoryError::Invalid("création non implémentée".into()))
+    }
+
+    /// Remplace : attribut modifiable omis = effacé, sauf `password` et
+    /// `active` conservés quand `None`. `NotFound` si l'id n'existe pas.
+    async fn replace_user(
+        &self,
+        _id: Uuid,
+        _input: UserInput,
+    ) -> Result<User, DirectoryError> {
+        Err(DirectoryError::Invalid("remplacement non implémenté".into()))
+    }
+
+    /// Applique des opérations PATCH de façon atomique (transaction) :
+    /// toutes réussissent ou aucune n'est appliquée.
+    async fn patch_user(
+        &self,
+        _id: Uuid,
+        _ops: Vec<PatchOp>,
+    ) -> Result<User, DirectoryError> {
+        Err(DirectoryError::Invalid("patch non implémenté".into()))
+    }
+
+    /// `NotFound` si absent ; supprime aussi les appartenances.
+    async fn delete_user(&self, _id: Uuid) -> Result<(), DirectoryError> {
+        Err(DirectoryError::Invalid("suppression non implémentée".into()))
+    }
+
+    /// Crée un groupe : `gidNumber` attribué ; `displayName` en doublon
+    /// (insensible à la casse) → `Uniqueness`. Les membres référencent des
+    /// utilisateurs existants ; un id inconnu → `Invalid`.
+    async fn create_group(&self, _input: GroupInput) -> Result<Group, DirectoryError> {
+        Err(DirectoryError::Invalid("création non implémentée".into()))
+    }
+
+    async fn replace_group(
+        &self,
+        _id: Uuid,
+        _input: GroupInput,
+    ) -> Result<Group, DirectoryError> {
+        Err(DirectoryError::Invalid("remplacement non implémenté".into()))
+    }
+
+    async fn patch_group(
+        &self,
+        _id: Uuid,
+        _ops: Vec<PatchOp>,
+    ) -> Result<Group, DirectoryError> {
+        Err(DirectoryError::Invalid("patch non implémenté".into()))
+    }
+
+    async fn delete_group(&self, _id: Uuid) -> Result<(), DirectoryError> {
+        Err(DirectoryError::Invalid("suppression non implémentée".into()))
+    }
 }
