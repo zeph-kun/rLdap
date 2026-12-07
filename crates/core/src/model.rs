@@ -140,11 +140,14 @@ pub struct Group {
 
 /// Attributs `posixAccount` (RFC 2307) d'un utilisateur, attribués par le
 /// Core et persistés : `uidNumber`, `gidNumber`, `homeDirectory`.
+/// `home_directory` est optionnel : une ligne avec uid/gid mais sans
+/// homeDirectory (écriture SQL externe) ne doit jamais empêcher le
+/// chargement — l'attribut LDAP est alors simplement omis.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PosixAccount {
     pub uid_number: i64,
     pub gid_number: i64,
-    pub home_directory: String,
+    pub home_directory: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

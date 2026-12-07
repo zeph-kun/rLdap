@@ -204,4 +204,23 @@ pub trait Directory: Send + Sync {
     ) -> Result<(), DirectoryError> {
         Ok(())
     }
+
+    /// A3 : journalise une tentative de bind rejetée AVANT vérification du
+    /// mot de passe (lockout LDAP) — ce rejet saute [`Directory::verify_bind`]
+    /// et donc son propre audit. `dn` est le DN brut envoyé par le client,
+    /// `detail` la raison (ex. `"locked"`). La réponse au client reste
+    /// inchangée (invalidCredentials identique à un échec ordinaire).
+    ///
+    /// Invariant sécurité : AUCUN secret ne transite par cette ligne (le
+    /// mot de passe n'y paraît jamais). Le Core est le seul à écrire dans
+    /// `audit_log`. No-op par défaut : les adapters sans journal (fake en
+    /// mémoire) gardent ce comportement.
+    async fn audit_bind_attempt(
+        &self,
+        _dn: &str,
+        _success: bool,
+        _detail: &str,
+    ) -> Result<(), DirectoryError> {
+        Ok(())
+    }
 }

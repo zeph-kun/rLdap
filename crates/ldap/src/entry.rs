@@ -304,7 +304,9 @@ pub async fn user_entry_with_posix(
     if let Some(posix) = &posix {
         attrs.push(user_attr("uidNumber", [posix.uid_number.to_string()]));
         attrs.push(user_attr("gidNumber", [posix.gid_number.to_string()]));
-        attrs.push(user_attr("homeDirectory", [posix.home_directory.clone()]));
+        if let Some(home) = &posix.home_directory {
+            attrs.push(user_attr("homeDirectory", [home.clone()]));
+        }
     }
 
     // Opérationnels : entryUUID = id (identité stable, D4) ; verrou si

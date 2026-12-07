@@ -58,6 +58,16 @@
 //! Une instance qui était down rattrape tout à son démarrage (eager
 //! load) puis vit en temps réel.
 //!
+//! Filets de sécurité contre les NOTIFY perdus (PostgreSQL ne les file
+//! pas si la connexion LISTEN tombe) : `try_recv()` signale la perte de
+//! connexion (`Ok(None)`) → `reload()` complet avant de reprendre, et un
+//! `reload()` périodique de sécurité ([`CachedDirectory::DEFAULT_RESYNC_INTERVAL`],
+//! 5 min par défaut, paramétrable via `watch_with` pour les tests).
+//! Le reload ne prend le verrou écriture que pour l'échange de l'état
+//! (le snapshot se fait HORS verrou) : les lectures ne sont bloquées que
+//! pendant un swap de pointeurs, et un resync toutes les 5 minutes est
+//! invisible dans un bench de 10 s.
+//!
 //! # Ordre des listes (équivalence pg exacte)
 //!
 //! Les listes non filtrées doivent être EXACTEMENT équivalentes à celles
@@ -363,6 +373,11 @@ pub struct CachedDirectory {
 }
 
 impl CachedDirectory {
+    /// Intervalle par défaut du resync périodique de sécurité
+    /// (filet anti-NOTIFY perdus) : 5 minutes. Paramétrable via
+    /// [`CachedDirectory::watch_with`] (les tests passent ex. 50 ms).
+    pub const DEFAULT_RESYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
     /// Eager load de tout l'annuaire (voir l'en-tête du module) : tous
     /// les groupes avec leurs membres, tous les utilisateurs avec leurs
     /// attributs POSIX, l'index inverse d'appartenance. Quatre requêtes.
@@ -624,6 +639,15 @@ impl Directory for CachedDirectory {
         self.inner.pg.verify_bind(user_name, password).await
     }
 
+    async fn audit_bind_attempt(
+        &self,
+        dn: &str,
+        success: bool,
+        detail: &str,
+    ) -> Result<(), DirectoryError> {
+        self.inner.pg.audit_bind_attempt(dn, success, detail).await
+    }
+
     async fn audit_service_bind(&self, actor: &str, success: bool) -> Result<(), DirectoryError> {
         self.inner.pg.audit_service_bind(actor, success).await
     }
@@ -775,7 +799,38 @@ impl CachedDirectory {
     ///
     /// Chaque événement coûte une mise à jour CIBLÉE (une relecture par
     /// id + remplacement dans les index), jamais un reload complet.
+    /// Écoute `ldap_scim_cache` avec l'intervalle de resync périodique
+    /// par défaut ([`CachedDirectory::DEFAULT_RESYNC_INTERVAL`]).
     pub async fn watch(&self, pool: PgPool) -> Result<WatchHandle, DirectoryError> {
+        self.watch_with(pool, Self::DEFAULT_RESYNC_INTERVAL).await
+    }
+
+    /// Écoute `ldap_scim_cache` et maintient l'index à jour en temps
+    /// réel (A2). À appeler UNE fois après [`CachedDirectory::load`].
+    ///
+    /// LISTEN d'abord, PUIS resynchronisation (snapshot complet via
+    /// [`CachedDirectory::reload`]) : les événements émis avant le
+    /// branchement n'existent pas pour cette instance, le snapshot les
+    /// rattrape tous ; ceux émis pendant le snapshot sont en file et
+    /// appliqués après — l'application est idempotente (elle relit la
+    /// ligne), donc ce recouvrement ne peut rien corrompre : aucun trou
+    /// au branchement.
+    ///
+    /// Filets de sécurité contre les NOTIFY perdus (PostgreSQL ne les
+    /// file pas en cas de coupure de la connexion LISTEN) :
+    /// - `try_recv()` renvoie `Ok(None)` quand la connexion est morte
+    ///   (sqlx reconnecte alors tout seul) : on fait un `reload()`
+    ///   complet AVANT de reprendre le traitement des événements ;
+    /// - un `reload()` périodique toutes les `resync` (défaut 5 min ;
+    ///   `watch_with(pool, 50ms)` dans les tests).
+    ///
+    /// Chaque événement coûte une mise à jour CIBLÉE (relecture par id),
+    /// jamais un reload ; le reload ne sert qu'aux filets de sécurité.
+    pub async fn watch_with(
+        &self,
+        pool: PgPool,
+        resync: Duration,
+    ) -> Result<WatchHandle, DirectoryError> {
         // LISTEN actif AVANT le snapshot : les événements émis pendant
         // la resynchronisation sont en file, aucun trou.
         let mut listener = PgListener::connect_with(&pool).await?;
@@ -785,19 +840,42 @@ impl CachedDirectory {
         let directory = self.clone();
         let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(resync);
+            // Le premier tick d'un interval tokio est immédiat : on le
+            // consomme (le snapshot de branchement vient d'être fait).
+            ticks.tick().await;
             loop {
                 tokio::select! {
                     // stop() ou drop du handle : sortie propre.
                     _ = shutdown_rx.changed() => return,
-                    event = listener.recv() => match event {
-                        Ok(notification) => {
+                    // Filet de sécurité périodique : rattrape les NOTIFY
+                    // perdus (coupure LISTEN, événement jamais émis…).
+                    _ = ticks.tick() => {
+                        if let Err(e) = directory.reload().await {
+                            tracing::warn!(error = %e, "resync périodique échoué");
+                        }
+                    }
+                    // try_recv (et PAS recv) : recv() masque la perte de
+                    // connexion (reconnexion transparente) ; try_recv()
+                    // renvoie Ok(None) quand la connexion est morte, ce
+                    // qui est notre signal de resync.
+                    event = listener.try_recv() => match event {
+                        Ok(Some(notification)) => {
                             directory
                                 .apply_notification(notification.payload())
                                 .await
                         }
+                        Ok(None) => {
+                            // Connexion LISTEN perdue : les NOTIFY de
+                            // l'intervalle sont perdus (PostgreSQL ne les
+                            // file pas) => reload complet AVANT de
+                            // reprendre. sqlx a déjà reconnecté + re-LISTEN.
+                            tracing::warn!("connexion LISTEN perdue : resync complet");
+                            if let Err(e) = directory.reload().await {
+                                tracing::warn!(error = %e, "resync post-coupure échoué");
+                            }
+                        }
                         Err(e) => {
-                            // PgListener se reconnecte seul via le pool ;
-                            // on respire pour ne pas tourner à vide.
                             tracing::warn!(error = %e, "réception NOTIFY interrompue");
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
@@ -842,41 +920,67 @@ impl CachedDirectory {
     /// Mise à jour CIBLÉE de l'index pour un événement. L'application
     /// RELIT l'état courant de la ligne : rejouer un événement ou
     /// l'appliquer hors ordre converge toujours vers l'état de la base.
-    /// Verrou écriture pendant la relecture — même discipline que le
-    /// write-through local, un seul verrou, aucun interblocage.
+    ///
+    /// DISCIPLINE DE VERROU (perf, invariant absolu) : TOUTES les
+    /// lectures PostgreSQL (get_user, get_posix_account, get_group,
+    /// get_group_gid_number) sont faites AVANT de prendre le verrou
+    /// écriture. Le write lock ne couvre QUE la mutation d'index en
+    /// mémoire — jamais un `.await` réseau — donc une relecture en
+    /// cours ne bloque aucune lecture RAM.
     async fn apply_event(&self, event: &CacheEvent) -> Result<(), DirectoryError> {
         match (event.kind.as_str(), event.op.as_str()) {
             ("user", "upsert") => {
-                let mut state = self.inner.state.write().await;
-                let Some(user) = self.inner.pg.get_user(event.id).await? else {
-                    // Ligne déjà supprimée (événement périmé) : retirer.
-                    state.remove_user(event.id);
-                    return Ok(());
-                };
+                // Relectures pg AVANT le verrou.
+                let user = self.inner.pg.get_user(event.id).await?;
                 let posix = self.inner.pg.get_posix_account(event.id).await?;
-                state.upsert_user(user, posix);
+                // Verrou seulement pour la mutation en mémoire.
+                let mut state = self.inner.state.write().await;
+                match user {
+                    Some(user) => {
+                        // Garde anti-régression : si une version plus
+                        // récente est déjà dans l'index (écriture locale
+                        // commitée entre la relecture et le verrou), elle
+                        // gagne — on n'écrase pas avec une lecture périmée.
+                        if let Some(cached) = state.users.get(&user.id) {
+                            if cached.user.meta.last_modified >= user.meta.last_modified {
+                                return Ok(());
+                            }
+                        }
+                        state.upsert_user(user, posix);
+                    }
+                    None => {
+                        // Ligne déjà supprimée (événement périmé) : retirer.
+                        state.remove_user(event.id);
+                    }
+                }
                 Ok(())
             }
             ("user", "delete") => {
+                // Pas de lecture pg : la suppression est idempotente.
                 let mut state = self.inner.state.write().await;
                 state.remove_user(event.id);
                 Ok(())
             }
             ("group", "upsert") => {
+                // Relectures pg AVANT le verrou.
+                let group = self.inner.pg.get_group(event.id).await?;
+                let gid = self.inner.pg.get_group_gid_number(event.id).await?;
                 let mut state = self.inner.state.write().await;
-                let Some(group) = self.inner.pg.get_group(event.id).await? else {
-                    let old = state.snapshot_group(event.id);
-                    state.remove_group(event.id, old);
-                    return Ok(());
-                };
-                let old = state.snapshot_group(event.id);
-                // gidNumber stable (invariant) : garder la valeur en RAM,
-                // ne la relire que si le groupe n'y était pas.
-                let gid = match &old {
-                    Some(snapshot) => snapshot.gid,
-                    None => self.inner.pg.get_group_gid_number(event.id).await?,
-                };
-                state.swap_group(old, group, gid);
+                match group {
+                    Some(group) => {
+                        if let Some(cached) = state.groups.get(&group.id) {
+                            if cached.group.meta.last_modified >= group.meta.last_modified {
+                                return Ok(());
+                            }
+                        }
+                        let old = state.snapshot_group(event.id);
+                        state.swap_group(old, group, gid);
+                    }
+                    None => {
+                        let old = state.snapshot_group(event.id);
+                        state.remove_group(event.id, old);
+                    }
+                }
                 Ok(())
             }
             ("group", "delete") => {

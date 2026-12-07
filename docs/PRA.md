@@ -39,8 +39,9 @@ pg_restore --list ldap_scim_<UTC>.dump | head   # entête + objets
 
 ## 2. Restaurer — procédure PAS À PAS
 
-Prérequis : PostgreSQL 15+ (le dump est compressé zstd), rôle de
-restauration autorisé à `CREATE DATABASE`, dump et `.sha256` à portée.
+Prérequis : PostgreSQL 16+ (la compression zstd du dump `-Z zstd` est
+apparue en 16), rôle de restauration autorisé à `CREATE DATABASE`, dump
+et `.sha256` à portée.
 
 1. **Arrêter les écrivains.** Personne ne doit écrire pendant/après le
    choix du point de restauration :

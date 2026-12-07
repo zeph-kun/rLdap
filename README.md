@@ -153,7 +153,8 @@ docker run -d --name ldap_scim \
   ldap_scim:latest
 ```
 
-Multi-stage (builder `rust:1.85-slim`, runtime `debian:bookworm-slim`),
+Multi-stage (builder `rust:1.99-slim-bookworm` — le Cargo.lock verrouillé
+ne compile plus sur 1.85, voir SPEC.md ; runtime `debian:bookworm-slim`),
 compte non-root dédié, `HEALTHCHECK` sur `/healthz`, migrations
 embarquées dans le binaire, ports 8888 (SCIM) / 1389 (LDAP) / 1636
 (LDAPS). `SIGTERM` (docker stop) déclenche l'arrêt gracieux ci-dessus.

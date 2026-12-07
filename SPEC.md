@@ -232,6 +232,21 @@ un pointeur d'invalidation, pas un transport de valeur).
   au load-balancer (non implémenté, décision d'architecture à prendre).
 - Un échec de relecture (3 essais) laisse l'entrée périmée jusqu'au
   prochain événement la concernant ; loggé en warning.
+- **Filet de sécurité de synchro** (2026-12-07) : la perte de la
+  connexion LISTEN est détectée via `try_recv() == Ok(None)` (`recv()`
+  la masquerait — sqlx reconnecte en silence et les NOTIFY de
+  l'intervalle sont perdus) ; au reconnect, un `reload()` complet est
+  fait avant de reprendre. Un **resync périodique** complète :
+  `DEFAULT_RESYNC_INTERVAL` = 5 min (`watch(pool)`), surchargeable par
+  `watch_with(pool, durée)` — un resync ne bloque les lectures que le
+  temps d'un swap de pointeur (~100 ms pour 10k entrées, hors
+  verrou pendant le snapshot).
+- **Discipline de verrou** : aucun `.await` réseau sous le write lock
+  dans le chemin de synchro (relecture PG d'abord, mutation ensuite,
+  avec garde `meta.last_modified` contre une écriture locale plus
+  récente). Le write-through local garde volontairement son verrou
+  pendant la délégation PG (sérialise les écritures, ordre RAM =
+  ordre de commit).
 
 ### Pagination LDAP (RFC 2696) et schéma
 
@@ -256,13 +271,18 @@ un pointeur d'invalidation, pas un transport de valeur).
 - **Lockout du bind** (`LDAP_BIND_LOCKOUT_*`) : état en RAM, par DN
   exact, par instance — en multi-instance le budget d'échecs est
   multiplié par le nombre d'instances (écart assumé ; option état
-  partagé PG plus tard). Réponse identique à un échec ordinaire (le
-  lockout n'est pas divulgué) mais latence différente (µs vs ~50 ms
-  argon2) : choix assumé, la protection CPU prime. Les rejets verrouillés
-  d'utilisateurs ne passent pas par `verify_bind` donc ne produisent
-  aucune ligne d'audit (logs + `ldap_binds_total{result=failure}`) ;
-  le compte readonly reste audité. Table plafonnée (65 536 DN), fail-open
-  au-delà (borne la RAM contre les bombardements de DN distincts).
+  partagé PG plus tard). Réponse identique à un échec ordinaire (testée
+  octet-identique hors msgid) mais latence différente (µs vs ~50 ms
+  argon2) : choix assumé, la protection CPU prime. **Chaque rejet
+  verrouillé est journalisé** (critère M6 plein) : `audit_bind_attempt`
+  écrit `action='bind_failure'`, `detail="locked"`, `actor` = DN brut,
+  aucun secret — une requête PG sur ce chemin protégé uniquement.
+  Table plafonnée (65 536 DN), fail-open au-delà (borne la RAM contre
+  les bombardements de DN distincts).
+- **Conventions d'`actor` dans l'audit** : tentatives de bind ordinaires
+  = `actor` = userName (avec `resource_id` résolu si l'utilisateur
+  existe) ; rejets lockout = `actor` = DN brut (jamais résolu, rien de
+  divulgué). Les deux conventions coexistent, assumé.
 - **Tokens SCIM** : `SCIM_BEARER_TOKEN` accepte une liste (rotation sans
   coupure, fail-closed si vide) ; la comparaison en temps constant par
   élément révèle l'*indice* du token qui matche — tous publics

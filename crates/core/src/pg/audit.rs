@@ -90,3 +90,27 @@ impl PgDirectory {
         }
     }
 }
+
+/// A3 : journalise une tentative de bind rejetée AVANT vérification du mot
+/// de passe (lockout) — ce rejet saute `verify_bind` et donc son audit.
+/// `actor` = DN brut envoyé par le client (NON résolu : resource_type et
+/// resource_id restent NULL, rien n'est divulgué), `detail` = raison en
+/// jsonb (ex. `"locked"`). AUCUN secret ne transite : jamais de mot de
+/// passe, jamais de hash.
+pub(super) async fn audit_bind_attempt(
+    dir: &PgDirectory,
+    dn: &str,
+    success: bool,
+    detail: &str,
+) -> Result<(), DirectoryError> {
+    sqlx::query(
+        "INSERT INTO audit_log (source, actor, action, resource_type, resource_id, detail) \
+         VALUES ('ldap', $1, $2, NULL, NULL, to_jsonb($3::text))",
+    )
+    .bind(dn)
+    .bind(if success { "bind_success" } else { "bind_failure" })
+    .bind(detail)
+    .execute(&dir.pool)
+    .await?;
+    Ok(())
+}

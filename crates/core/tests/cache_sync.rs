@@ -23,6 +23,7 @@ use ldap_scim_core::filter::AttrPath;
 use ldap_scim_core::model::{GroupInput, MemberRef, PatchOp, UserInput};
 use serde_json::json;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -30,6 +31,14 @@ const DEV_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_sci
 const TEST_URL: &str = "postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_sync";
 
 static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+/// Verrou global du fichier : un test tue les connexions LISTEN de la
+/// base partagée (pg_terminate_backend) — les autres tests de ce fichier
+/// ne doivent pas tourner en parallèle.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn locked() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
 
 /// Installation une seule fois : base dédiée + migrations + séquences
 /// POSIX repositionnées (le seed insère des numéros fixes).
@@ -130,6 +139,7 @@ const UNE_SECONDE: Duration = Duration::from_millis(1000);
 
 #[tokio::test]
 async fn instance_b_voit_les_ecritures_de_a_sans_reload() {
+    let _lock = locked().await;
     let pool = pool().await;
     let a = CachedDirectory::load(PgDirectory::new(pool.clone()))
         .await
@@ -325,6 +335,7 @@ async fn instance_b_voit_les_ecritures_de_a_sans_reload() {
 
 #[tokio::test]
 async fn la_propagation_est_push_latence_typique_en_millisecondes() {
+    let _lock = locked().await;
     let pool = pool().await;
     let a = CachedDirectory::load(PgDirectory::new(pool.clone()))
         .await
@@ -370,6 +381,7 @@ async fn la_propagation_est_push_latence_typique_en_millisecondes() {
 
 #[tokio::test]
 async fn rafales_decriture_et_renommages_convergent() {
+    let _lock = locked().await;
     let pool = pool().await;
     let a = CachedDirectory::load(PgDirectory::new(pool.clone()))
         .await
@@ -479,6 +491,7 @@ async fn rafales_decriture_et_renommages_convergent() {
 
 #[tokio::test]
 async fn une_instance_demarree_en_retard_est_resynchronisee_au_branchement() {
+    let _lock = locked().await;
     let pool = pool().await;
     let pg = PgDirectory::new(pool.clone());
 
@@ -537,5 +550,185 @@ async fn une_instance_demarree_en_retard_est_resynchronisee_au_branchement() {
     .expect("écoute en temps réel après le branchement");
     assert_eq!(seen.id, created_live.id);
 
+    wb.stop().await;
+}
+
+// ------------------------------- 5. resync périodique (filet de sécurité)
+
+#[tokio::test]
+async fn resync_periodique_rattrape_une_ecriture_sql_directe_sans_notify() {
+    let _lock = locked().await;
+    let pool = pool().await;
+    let a = CachedDirectory::load(PgDirectory::new(pool.clone()))
+        .await
+        .unwrap();
+    // resync toutes les 50 ms (watch_with, API de test).
+    let wa = a
+        .watch_with(pool.clone(), Duration::from_millis(50))
+        .await
+        .unwrap();
+
+    // INSERT direct en SQL : AUCUN pg_notify n'est émis (contourne le
+    // contrat à dessein, comme une écriture hors processus).
+    let id = Uuid::new_v4();
+    let name = unique("sync-raw");
+    sqlx::query("INSERT INTO users (id, user_name) VALUES ($1, $2)")
+        .bind(id)
+        .bind(&name)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Seule la resynchronisation périodique peut rendre l'entrée visible.
+    let (seen, _) = until(
+        || async { a.get_user_by_user_name(&name).await.unwrap() },
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("le resync périodique rattrape l'INSERT direct sans notify");
+    assert_eq!(seen.id, id);
+
+    wa.stop().await;
+}
+
+// ------------------------- 6. coupure de la connexion LISTEN (reconnect)
+
+#[tokio::test]
+async fn coupure_de_la_connexion_listen_est_rattrapee_par_le_resync_au_reconnect() {
+    let _lock = locked().await;
+    let pool = pool().await;
+
+    // Pool dédié à A, 2 connexions max : 1 pour le listener, 1 tenue par
+    // pg_sleep ci-dessous. Le reload de resync de A est ainsi bloqué
+    // jusqu'à la fin du pg_sleep — APRÈS le commit de l'écriture de B :
+    // le test est déterministe (le reload lit forcément l'état post-
+    // écriture, et le NOTIFY de B a été perdu pendant la coupure).
+    let pool_a = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(TEST_URL)
+        .await
+        .unwrap();
+    let a = CachedDirectory::load(PgDirectory::new(pool_a.clone()))
+        .await
+        .unwrap();
+    let b = CachedDirectory::load(PgDirectory::new(pool.clone()))
+        .await
+        .unwrap();
+    // Resync périodique désactivé (1 h) : seule la coupure + le resync au
+    // reconnect peut rendre l'entrée visible.
+    let wa = a
+        .watch_with(pool_a.clone(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let wb = b.watch(pool.clone()).await.unwrap();
+
+    // Sature le pool de A (son listener occupe déjà 1 connexion).
+    let mut held = pool_a.acquire().await.unwrap();
+    let hold = tokio::spawn(async move {
+        let _ = sqlx::query("SELECT pg_sleep(4)").execute(&mut *held).await;
+    });
+
+    // Coupe les connexions LISTEN de cette base (celle de A et celle de B).
+    let terminated = sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = current_database() AND query ILIKE '%LISTEN%' \
+           AND pid <> pg_backend_pid()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        terminated.rows_affected() >= 1,
+        "au moins la connexion LISTEN du watcher est terminée"
+    );
+
+    // Écriture via B PENDANT la coupure : son NOTIFY est perdu pour A.
+    let name = unique("sync-kill");
+    let created = b.create_user(user_input(&name)).await.unwrap();
+
+    // A détecte la perte (try_recv => Ok(None)), resynchronise au
+    // reconnect : son reload, bloqué sur le pool saturé, ne lit la base
+    // qu'après le commit de B et voit donc l'entrée.
+    let (seen, _) = until(
+        || async { a.get_user_by_user_name(&name).await.unwrap() },
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("le resync au reconnect rend visible l'écriture faite pendant la coupure");
+    assert_eq!(seen.id, created.id);
+
+    let _ = hold.await;
+    wa.stop().await;
+    wb.stop().await;
+}
+
+// --------- 7. apply_event ne bloque pas les lectures pendant la relecture pg
+
+#[tokio::test]
+async fn apply_event_ne_bloque_pas_les_lectures_ram_pendant_la_relecture_pg() {
+    let _lock = locked().await;
+    let pool = pool().await;
+
+    // B a un pool à 2 connexions : 1 pour son listener, 1 saturée avec
+    // pg_sleep => la relecture pg d'un apply est bloquée ~3 s, mais
+    // (correctif) SANS tenir le write lock.
+    let pool_b = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(TEST_URL)
+        .await
+        .unwrap();
+    let a = CachedDirectory::load(PgDirectory::new(pool.clone()))
+        .await
+        .unwrap();
+    let b = CachedDirectory::load(PgDirectory::new(pool_b.clone()))
+        .await
+        .unwrap();
+    let wb = b
+        .watch_with(pool_b.clone(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+
+    // Entrée de référence, visible des deux côtés.
+    let name = unique("sync-nb");
+    let u = a.create_user(user_input(&name)).await.unwrap();
+    until(
+        || async { b.get_user_by_user_name(&name).await.unwrap() },
+        UNE_SECONDE,
+    )
+    .await
+    .expect("B voit l'écriture initiale");
+
+    // Sature le pool de B (le listener garde sa connexion).
+    let mut held = pool_b.acquire().await.unwrap();
+    let hold = tokio::spawn(async move {
+        let _ = sqlx::query("SELECT pg_sleep(3)").execute(&mut *held).await;
+    });
+
+    // Déclenche un événement : l'apply côté B bloque sur get_user (pool
+    // saturé) — il ne doit PAS tenir le write lock pendant ce temps.
+    let name2 = unique("sync-nb2");
+    a.create_user(user_input(&name2)).await.unwrap();
+    // Laisse le NOTIFY arriver et l'apply démarrer (bloqué sur le pool).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Lecture RAM pendant que l'apply est bloqué : doit être immédiate.
+    let t0 = Instant::now();
+    let got = b.get_user(u.id).await.unwrap();
+    let elapsed = t0.elapsed();
+    assert!(got.is_some(), "la lecture RAM aboutit");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "lecture RAM non bloquée par la relecture pg de l'apply en cours ({elapsed:?})"
+    );
+
+    // Pool libéré : l'apply aboutit et converge.
+    until(
+        || async { b.get_user_by_user_name(&name2).await.unwrap() },
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("l'apply converge une fois le pool libéré");
+
+    let _ = hold.await;
     wb.stop().await;
 }

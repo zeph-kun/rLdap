@@ -328,6 +328,18 @@ fn enterprise_parts(enterprise: &Option<EnterpriseUser>) -> (Option<String>, Opt
 
 #[async_trait]
 impl Directory for InMemoryDirectory {
+    /// A3 : le fake en mémoire ne journalise pas d'audit (comme
+    /// `audit_service_bind` avant lui) — no-op explicite, le trait fournit
+    /// déjà ce défaut.
+    async fn audit_bind_attempt(
+        &self,
+        _dn: &str,
+        _success: bool,
+        _detail: &str,
+    ) -> Result<(), DirectoryError> {
+        Ok(())
+    }
+
     async fn list_users(&self, req: PageReq) -> Result<Page<User>, DirectoryError> {
         let users = self.users.read().expect("in_memory lock poisoned").clone();
         let groups = self.groups.read().expect("in_memory lock poisoned").clone();

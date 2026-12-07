@@ -127,11 +127,53 @@ async fn audit_rows(actor: &str) -> i64 {
     n
 }
 
+/// Les tests de ce fichier partagent la base `ldap_scim_a3_lock` et font
+/// des assertions de COMPTAGE sur `audit_log` : ils s'exécutent en série
+/// (verrou statique) et chacun repart d'une table d'audit vide.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn exclusive() -> tokio::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().await
+}
+
+async fn clean_audit() {
+    let pool = pool().await;
+    sqlx::query("DELETE FROM audit_log")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// Nombre de lignes d'audit dont le `detail` jsonb vaut "locked".
+async fn locked_rows() -> i64 {
+    let pool = pool().await;
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE detail #>> '{}' = 'locked'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    n
+}
+
+/// Ligne 'locked' pour un actor (DN) donné, rendue en texte pour vérifier
+/// qu'aucun secret n'y transite.
+async fn locked_row_text(actor: &str) -> String {
+    let pool = pool().await;
+    sqlx::query_scalar::<_, String>(
+        "SELECT source || '|' || actor || '|' || action || '|' || coalesce(resource_type,'~')          || '|' || coalesce(resource_id::text,'~') || '|' || coalesce(detail::text,'~')          FROM audit_log WHERE actor = $1 AND detail #>> '{}' = 'locked'",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+}
+
 const PW: &str = "mot-de-passe-de-test-123";
 const MAUVAIS: &str = "mauvais-mot-de-passe";
 
 #[tokio::test]
 async fn lockout_apres_max_echecs_refuse_meme_le_bon_mot_de_passe() {
+    let _guard = exclusive().await;
+    clean_audit().await;
     let name = unique("lockout");
     create_user(&name, PW).await;
     let addr = start_server(config(3, 60, 2)).await;
@@ -157,6 +199,8 @@ async fn lockout_apres_max_echecs_refuse_meme_le_bon_mot_de_passe() {
 
 #[tokio::test]
 async fn bind_reussi_remet_le_compteur_a_zero() {
+    let _guard = exclusive().await;
+    clean_audit().await;
     let name = unique("reset");
     create_user(&name, PW).await;
     let addr = start_server(config(3, 60, 60)).await;
@@ -187,6 +231,8 @@ async fn bind_reussi_remet_le_compteur_a_zero() {
 
 #[tokio::test]
 async fn le_lockout_expire_automatiquement() {
+    let _guard = exclusive().await;
+    clean_audit().await;
     let name = unique("expire");
     create_user(&name, PW).await;
     // max=1 : un seul échec verrouille, pour 1 seconde.
@@ -203,6 +249,8 @@ async fn le_lockout_expire_automatiquement() {
 
 #[tokio::test]
 async fn fenetre_glissante_les_echecs_trop_vieux_ne_comptent_plus() {
+    let _guard = exclusive().await;
+    clean_audit().await;
     let name = unique("glissant");
     create_user(&name, PW).await;
     // max=3 sur une fenêtre de 1 seconde : seuls les échecs de la
@@ -222,34 +270,118 @@ async fn fenetre_glissante_les_echecs_trop_vieux_ne_comptent_plus() {
 }
 
 #[tokio::test]
-async fn pendant_le_lockout_aucun_argon2_n_est_execute() {
-    let name = unique("silence");
+async fn rejet_lockout_audite_une_ligne_locked_sans_appeler_verify_bind() {
+    let _guard = exclusive().await;
+    clean_audit().await;
+    let name = unique("auditlock");
     create_user(&name, PW).await;
-    // max=1, lockout long : une fois verrouillé, les tentatives suivantes
-    // ne doivent JAMAIS atteindre la vérification argon2 du Core.
+    // max=1 : un seul échec verrouille, lockout long.
     let addr = start_server(config(1, 60, 300)).await;
 
-    // Un échec normal EST audité par le Core (verify_bind passe).
-    // L'actor d'audit est le userName, pas le DN.
+    // Un échec ordinaire EST audité par verify_bind : actor = userName,
+    // detail NULL (comportement M6 inchangé).
     let _ = bind(addr, &user_dn(&name), MAUVAIS).await;
-    let apres_echec = audit_rows(&name).await;
-    assert_eq!(apres_echec, 1, "l'échec ordinaire laisse une trace d'audit");
+    assert_eq!(audit_rows(&name).await, 1, "échec ordinaire audité");
+    assert_eq!(locked_rows().await, 0, "pas encore de ligne 'locked'");
 
-    // Le bind verrouillé (avec le BON mot de passe) : la tentative ne
-    // descend JUSQU'À la vérification — aucun verify_bind, donc aucune
-    // ligne d'audit écrite. C'est le seam public qui prouve qu'argon2
-    // (et la base) n'ont pas été sollicités.
+    // Le bind verrouillé (AVEC le bon mot de passe) : exactement UNE
+    // ligne 'locked', actor = DN brut, resource_id NULL (le DN n'est pas
+    // résolu : rien n'est divulgué) — et toujours AUCUNE ligne avec
+    // actor = userName, preuve que verify_bind (donc argon2) n'a pas été
+    // appelé.
     let res = bind(addr, &user_dn(&name), PW).await;
     assert_eq!(res.rc, 49, "verrouillé");
-    let apres_lockout = audit_rows(&name).await;
-    assert_eq!(
-        apres_lockout, apres_echec,
-        "aucune nouvelle ligne : le lockout court-circuite verify_bind (argon2)"
-    );
+    assert_eq!(audit_rows(&name).await, 1, "verify_bind toujours pas appelé (pas d'argon2)");
+    assert_eq!(locked_rows().await, 1, "exactement UNE ligne 'locked' pour le rejet");
+
+    let dn = user_dn(&name);
+    let row = locked_row_text(&dn).await;
+    let fields: Vec<&str> = row.split('|').collect();
+    assert_eq!(fields[0], "ldap", "source : {row}");
+    assert_eq!(fields[1], dn, "actor = DN brut : {row}");
+    assert_eq!(fields[2], "bind_failure", "action : {row}");
+    assert_eq!(fields[3], "~", "resource_type NULL : {row}");
+    assert_eq!(fields[4], "~", "resource_id NULL : {row}");
+    assert_eq!(fields[5], "\"locked\"", "detail = locked : {row}");
+    assert!(!row.contains(PW), "jamais le mot de passe dans la ligne : {row}");
+    assert!(!row.contains(MAUVAIS), "jamais de secret dans la ligne : {row}");
+
+    // Un second bind verrouillé ajoute une seconde ligne 'locked' (une
+    // par tentative rejetée), toujours sans toucher verify_bind.
+    let res = bind(addr, &user_dn(&name), PW).await;
+    assert_eq!(res.rc, 49);
+    assert_eq!(locked_rows().await, 2);
+    assert_eq!(audit_rows(&name).await, 1);
 }
 
 #[tokio::test]
+async fn echec_ordinaire_reste_audite_comme_avant_sans_doublon() {
+    let _guard = exclusive().await;
+    clean_audit().await;
+    let name = unique("auditordinaire");
+    create_user(&name, PW).await;
+    let addr = start_server(config(5, 60, 60)).await;
+
+    // Mauvais mot de passe, PAS de lockout : une seule ligne, actor =
+    // userName, detail NULL — exactement le comportement M6 d'avant.
+    let res = bind(addr, &user_dn(&name), MAUVAIS).await;
+    assert_eq!(res.rc, 49);
+    assert_eq!(audit_rows(&name).await, 1, "une ligne d'échec, pas de doublon");
+    assert_eq!(locked_rows().await, 0, "aucune ligne 'locked' hors lockout");
+
+    let pool = pool().await;
+    let (detail,): (Option<String>,) =
+        sqlx::query_as("SELECT detail::text FROM audit_log WHERE actor = $1")
+            .bind(&name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(detail.is_none(), "l'échec ordinaire a detail NULL : {detail:?}");
+}
+
+#[tokio::test]
+async fn bind_reussi_n_ecrit_pas_de_ligne_locked() {
+    let _guard = exclusive().await;
+    clean_audit().await;
+    let name = unique("auditsuccess");
+    create_user(&name, PW).await;
+    let addr = start_server(config(5, 60, 60)).await;
+
+    let res = bind(addr, &user_dn(&name), PW).await;
+    assert_eq!(res.rc, 0, "bind réussi");
+    assert_eq!(locked_rows().await, 0, "jamais de ligne 'locked' sur un succès");
+    assert_eq!(audit_rows(&name).await, 1, "succès audité par verify_bind (bind_success)");
+}
+
+#[tokio::test]
+async fn reponse_du_rejet_lockout_identique_a_un_echec_ordinaire() {
+    let _guard = exclusive().await;
+    clean_audit().await;
+    let name = unique("identique");
+    create_user(&name, PW).await;
+    // max=1 : le premier échec verrouille immédiatement.
+    let addr = start_server(config(1, 60, 300)).await;
+
+    // Échec ordinaire (mauvais mot de passe) : capture de la réponse.
+    let ordinaire = bind(addr, &user_dn(&name), MAUVAIS).await;
+    assert_eq!(ordinaire.rc, 49);
+
+    // Rejet par lockout (bon mot de passe, DN verrouillé).
+    let verrouille = bind(addr, &user_dn(&name), PW).await;
+    assert_eq!(verrouille.rc, 49);
+
+    // Champ par champ, la réponse est identique : même code, même
+    // matched DN, même texte, mêmes refs — le BER émis est donc
+    // octet-identique (hors msgid, propre à chaque requête).
+    assert_eq!(verrouille.rc, ordinaire.rc, "même code");
+    assert_eq!(verrouille.matched, ordinaire.matched, "même matched DN");
+    assert_eq!(verrouille.text, ordinaire.text, "même texte (vide) : pas de divulgation du lockout");
+    assert_eq!(verrouille.refs, ordinaire.refs, "mêmes refs");
+}
+#[tokio::test]
 async fn le_compte_readonly_est_couvert_par_le_lockout() {
+    let _guard = exclusive().await;
+    clean_audit().await;
     // Le compte de service n'a pas d'argon2 (comparaison en temps
     // constant), mais le lockout s'applique à lui aussi.
     let addr = start_server(config(2, 60, 60)).await;
@@ -265,6 +397,8 @@ async fn le_compte_readonly_est_couvert_par_le_lockout() {
 
 #[tokio::test]
 async fn un_autre_dn_n_est_pas_affecte_par_le_lockout_d_un_voisin() {
+    let _guard = exclusive().await;
+    clean_audit().await;
     // Le lockout est PAR DN : verrouiller alice ne verrouille pas bob.
     let alice = unique("voisine");
     let bob = unique("voisin");
@@ -279,6 +413,8 @@ async fn un_autre_dn_n_est_pas_affecte_par_le_lockout_d_un_voisin() {
 
 #[tokio::test]
 async fn les_structures_prealables_ne_sont_pas_comme_des_echecs() {
+    let _guard = exclusive().await;
+    clean_audit().await;
     // Le bind « unauthenticated » (DN + mot de passe vide) reste
     // refusé SANS compter comme un échec de lockout : c'est une erreur
     // de protocole (RFC 4513 §5.1.2), pas une tentative de credentials.

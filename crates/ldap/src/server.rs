@@ -603,6 +603,12 @@ impl Session {
         // travaillent ensuite sur le [`Dn`].
         let dn = Dn::parse(&raw_dn);
         let is_readonly = self.app.readonly_match(&dn);
+        // A3 : un DN déjà verrouillé sera rejeté par do_bind_inner AVANT
+        // toute vérification — ce rejet écrit LUI-MÊME la ligne d'audit
+        // 'locked' : on ne double pas avec audit_service_bind ici.
+        let was_locked = dn
+            .as_ref()
+            .is_some_and(|d| self.app.lockout.is_locked(d));
         let resp = self.do_bind_inner(msgid, req, dn).await;
         let success = matches!(
             &resp.op,
@@ -613,7 +619,7 @@ impl Session {
                 m.record_bind(success);
             }
         }
-        if is_readonly {
+        if is_readonly && !was_locked {
             // M6 : tentative de bind readonly journalisée avec
             // resource_id NULL (choix documenté), succès comme échec.
             // L'audit reçoit le DN brut du client, tel qu'envoyé.
@@ -661,8 +667,19 @@ impl Session {
         if self.app.readonly_match(&dn) {
             let dn = dn.expect("readonly_match garantit Some");
             // A3 : DN verrouillé => même réponse qu'un échec ordinaire,
-            // sans même comparer (le lockout n'est jamais divulgué).
+            // sans même comparer (le lockout n'est jamais divulgué). Le
+            // rejet est journalisé AVANT la réponse (ligne 'locked', sans
+            // secret) : le lockout saute la vérification, donc l'audit
+            // interne de verify_bind.
             if self.app.lockout.is_locked(&dn) {
+                if let Err(err) = self
+                    .app
+                    .directory
+                    .audit_bind_attempt(&raw_dn, false, "locked")
+                    .await
+                {
+                    tracing::error!(error = %err, "audit du rejet lockout impossible");
+                }
                 tracing::warn!(source = "ldap", dn = %dn, "bind readonly refusé : DN verrouillé (A3)");
                 return bind_response(msgid, LdapResultCode::InvalidCredentials, "");
             }
@@ -690,9 +707,18 @@ impl Session {
                 // A3 : DN verrouillé => refus IMMÉDIAT, indiscernable d'un
                 // échec ordinaire, et surtout SANS verify_bind : aucun
                 // argon2 exécuté, la base n'est même pas consultée. Le
-                // verrou protège le CPU ; le rejet n'écrit pas d'audit
-                // (aucune vérification de mot de passe n'a eu lieu).
+                // verrou protège le CPU ; le rejet est journalisé AVANT
+                // la réponse (une ligne 'locked', sans secret) pour boucher
+                // le critère M6 « chaque tentative de bind est auditée ».
                 if self.app.lockout.is_locked(&dn) {
+                    if let Err(err) = self
+                        .app
+                        .directory
+                        .audit_bind_attempt(&raw_dn, false, "locked")
+                        .await
+                    {
+                        tracing::error!(error = %err, "audit du rejet lockout impossible");
+                    }
                     tracing::warn!(source = "ldap", dn = %dn, "bind refusé : DN verrouillé (A3)");
                     return bind_response(msgid, LdapResultCode::InvalidCredentials, "");
                 }

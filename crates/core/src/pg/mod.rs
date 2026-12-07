@@ -520,4 +520,8 @@ impl Directory for PgDirectory {
     async fn audit_service_bind(&self, actor: &str, success: bool) -> Result<(), DirectoryError> {
         audit::audit_service_bind(self, actor, success).await
     }
+
+    async fn audit_bind_attempt(&self, dn: &str, success: bool, detail: &str) -> Result<(), DirectoryError> {
+        audit::audit_bind_attempt(self, dn, success, detail).await
+    }
 }

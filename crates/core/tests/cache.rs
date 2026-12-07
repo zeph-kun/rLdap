@@ -367,7 +367,7 @@ async fn write_through_create_est_visible_dans_la_ram() {
 
     // POSIX attribué à la création : servi depuis l'entrée RAM.
     let posix = cache.get_posix_account(created.id).await.unwrap().unwrap();
-    assert_eq!(posix.home_directory, format!("/home/{name}"));
+    assert_eq!(posix.home_directory.as_deref(), Some(format!("/home/{name}").as_str()));
     assert_eq!(posix.uid_number, posix.gid_number);
 
     // Le groupe créé via le cache apparaît dans les deux sens : le
@@ -944,4 +944,36 @@ async fn sw_displayname_insensible_a_la_casse_ram_et_pg_toujours_daccord() {
 
     cache.delete_group(g1.id).await.unwrap();
     cache.delete_group(_other.id).await.unwrap();
+}
+
+// ------------------------------- 6. homeDirectory NULL : le chargement ne panique pas
+
+/// Régression : une ligne avec uid/gid mais home_directory NULL (écriture
+/// SQL externe) faisait paniquer `row.get::<String>` au chargement du
+/// cache -> panne totale au démarrage. home_directory est Option : le
+/// chargement réussit et l'attribut LDAP est omis.
+#[tokio::test]
+async fn load_avec_home_directory_null_ne_panique_pas() {
+    let _lock = locked().await;
+    let (pool, _cache) = cache().await;
+    let name = unique("nohome");
+    sqlx::query(
+        "INSERT INTO users (id, user_name, display_name, emails, active, uid_number, gid_number, home_directory) \
+         VALUES (gen_random_uuid(), $1, $2, '[]'::jsonb, true, nextval('uid_number_seq')::int, nextval('uid_number_seq')::int, NULL)",
+    )
+    .bind(&name)
+    .bind(&name)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Le chargement complet (eager load) ne doit pas paniquer.
+    let reloaded = CachedDirectory::load(PgDirectory::new(pool.clone())).await.unwrap();
+    let page = reloaded.list_users(PageReq::new(1, 1000)).await.unwrap();
+    assert!(page.items.iter().any(|u| u.user_name == name), "l'utilisateur est listé");
+    let u = reloaded.get_user_by_user_name(&name).await.unwrap().expect("présent");
+    let posix = reloaded.get_posix_account(u.id).await.unwrap().expect("uid/gid présents => posix");
+    assert_eq!(posix.home_directory, None, "home_directory NULL => None, pas de panique");
+
+    sqlx::query("DELETE FROM users WHERE user_name = $1").bind(&name).execute(&pool).await.unwrap();
 }
