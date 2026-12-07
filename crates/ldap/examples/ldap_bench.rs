@@ -143,7 +143,7 @@ fn main() {
                             };
                             let user = &args.users[i % args.users.len()];
                             let filter = format!("({}={})", args.attr, user);
-                            match ldap.search(&args.base, Scope::Subtree, &filter, &[&args.attr])
+                            match ldap.search(&args.base, Scope::Subtree, &filter, [&args.attr])
                             {
                                 Ok(res) => res.success().is_ok(),
                                 Err(_) => false,
