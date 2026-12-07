@@ -5,7 +5,7 @@
 use axum::body::Body;
 use http_body_util::BodyExt;
 use ldap_scim_core::{Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User};
-use ldap_scim_scim::in_memory::InMemoryDirectory;
+use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_scim::router;
 use serde_json::json;
 use tower::util::ServiceExt;
@@ -289,6 +289,59 @@ async fn post_user_accepte_les_cles_json_insensibles_a_la_casse() {
 }
 
 #[tokio::test]
+async fn post_user_urn_extension_casse_canonique_et_deformee() {
+    // RFC 7643 §6 : l'URN de schéma de l'extension est un identifiant, pas
+    // un nom d'attribut — `normalize_keys` préserve sa casse et la vue la
+    // compare à l'URN canonique SANS la casse (robustesse clients). Un POST
+    // avec la casse canonique ET un avec une casse déformée doivent tous
+    // deux fonctionner et produire la même extension.
+    for (urn, user) in [
+        (
+            "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User",
+            "urn-canonique",
+        ),
+        (
+            "URN:IETF:PARAMS:SCIM:SCHEMAS:EXTENSION:ENTERPRISE:2.0:USER",
+            "urn-deforme",
+        ),
+    ] {
+        let body = json!({
+            "userName": user,
+            "urn__ext": urn, // placeholder remplacé ci-dessous
+        });
+        // serde_json! ne peut pas interpoler une clé : on reconstruit l'objet.
+        let mut body = body;
+        body.as_object_mut().unwrap().remove("urn__ext");
+        body.as_object_mut().unwrap().insert(
+            urn.to_string(),
+            json!({ "employeeNumber": "E-99", "department": "Dev" }),
+        );
+
+        let res = request("POST", "/scim/v2/Users", Some(body)).await;
+        assert_eq!(
+            res.status(),
+            axum::http::StatusCode::CREATED,
+            "l'URN {urn} doit être acceptée"
+        );
+        let body = body_json(res).await;
+        assert_eq!(body[ENTERPRISE_SCHEMA]["employeeNumber"], json!("E-99"), "{urn}");
+        assert_eq!(body[ENTERPRISE_SCHEMA]["department"], json!("Dev"), "{urn}");
+    }
+
+    // Une URN de schéma INCONNUE reste un champ inconnu → 400 invalidValue.
+    let res = request(
+        "POST",
+        "/scim/v2/Users",
+        Some(json!({
+            "userName": "urn-inconnue",
+            "urn:ietf:params:scim:schemas:extension:unknown:9.9:User": { "x": 1 },
+        })),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn post_user_sans_username_est_un_400_invalid_value() {
     let res = request(
         "POST",
@@ -436,7 +489,7 @@ async fn put_user_conserve_le_password_omis_au_niveau_du_fake() {
     // observable par HTTP (il ne sort jamais). On la vérifie donc au
     // seam Directory lui-même, via le helper de test du fake.
     use ldap_scim_core::{Directory, UserInput};
-    use ldap_scim_scim::in_memory::InMemoryDirectory;
+    use ldap_scim_core::memory::InMemoryDirectory;
 
     let dir = InMemoryDirectory::new();
     let created = dir

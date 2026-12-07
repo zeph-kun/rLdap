@@ -7,7 +7,7 @@ use http_body_util::BodyExt;
 use ldap_scim_core::{
     Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User,
 };
-use ldap_scim_scim::in_memory::InMemoryDirectory;
+use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_scim::router;
 use tower::util::ServiceExt;
 use uuid::Uuid;

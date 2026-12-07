@@ -11,7 +11,7 @@
 //! l'annuaire et ne passe pas par `verify_bind`.
 
 use crate::config::{LdapConfig, TlsConfig};
-use crate::dn::{self, Target};
+use crate::dn::{constant_time_eq, Dn, Target};
 use crate::entry::{self, LdapEntry};
 use crate::filter;
 use futures::{SinkExt, StreamExt};
@@ -38,10 +38,61 @@ const OID_WHOAMI: &str = "1.3.6.1.4.1.4203.1.11.3";
 /// Taille de page pour la pagination des utilisateurs/groupes côté Core.
 const PAGE_SIZE: i64 = 500;
 
-/// État partagé : le seam du Core + la configuration.
+/// État partagé : le seam du Core + la configuration. Les DN de la config
+/// (`base_dn`, `readonly_dn` : des `String` publiques) sont convertis en
+/// [`Dn`] UNE FOIS au démarrage ; plus aucune chaîne DN ne circule ensuite.
 pub struct App {
     directory: Arc<dyn Directory>,
     config: LdapConfig,
+    /// `base_dn` parsée au démarrage (racine de tout DN construit).
+    base: Dn,
+    /// `readonly_dn` parsée au démarrage ; `None` si sa syntaxe est
+    /// invalide — le compte readonly ne peut alors jamais être lié
+    /// (même sémantique que l'ancienne comparaison par parsing).
+    readonly: Option<Dn>,
+}
+
+impl App {
+    /// Valide et convertit les DN de la configuration. `base_dn` doit être
+    /// un DN RFC 4514 lisible : refuser de démarrer vaut mieux que de
+    /// servir un arbre depuis une racine absurde.
+    fn new(directory: Arc<dyn Directory>, config: LdapConfig) -> std::io::Result<App> {
+        let base = Dn::parse(&config.base_dn).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("base_dn illisible (RFC 4514) : {:?}", config.base_dn),
+            )
+        })?;
+        let readonly = Dn::parse(&config.readonly_dn);
+        if readonly.is_none() {
+            tracing::warn!(
+                readonly_dn = %config.readonly_dn,
+                "readonly_dn illisible (RFC 4514) : le compte de service ne pourra jamais être lié"
+            );
+        }
+        Ok(App {
+            directory,
+            config,
+            base,
+            readonly,
+        })
+    }
+
+    /// Le DN de requête (déjà parsé) est-il exactement le compte readonly ?
+    fn readonly_match(&self, dn: &Option<Dn>) -> bool {
+        matches!((dn, self.readonly.as_ref()), (Some(d), Some(ro)) if d == ro)
+    }
+
+    /// Classe un DN de requête brut contre la base parsée : base vide =
+    /// root DSE, DN illisible = `Unknown`.
+    fn classify_request(&self, raw: &str) -> Target {
+        if raw.trim().is_empty() {
+            return Target::RootDse;
+        }
+        Dn::parse(raw)
+            .map(|dn| dn.classify(&self.base))
+            .unwrap_or(Target::Unknown)
+    }
 }
 
 /// Lance le serveur : bind sur `config.bind`, boucle d'acceptation en
@@ -56,7 +107,7 @@ pub async fn serve(
     let listener = TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
     tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute");
-    let app = Arc::new(App { directory, config });
+    let app = Arc::new(App::new(directory, config)?);
     tokio::spawn(accept_loop(listener, app));
     Ok(addr)
 }
@@ -85,7 +136,7 @@ pub async fn serve_tls(
     let listener = TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
     tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute (LDAPS)");
-    let app = Arc::new(App { directory, config });
+    let app = Arc::new(App::new(directory, config)?);
     tokio::spawn(accept_loop_tls(listener, app, acceptor));
     Ok(addr)
 }
@@ -197,7 +248,7 @@ async fn accept_loop_tls(listener: TcpListener, app: Arc<App>, acceptor: TlsAcce
 /// (toute recherche/compare avant bind => `unwillingToPerform`).
 struct Session {
     app: Arc<App>,
-    bound_dn: Option<String>,
+    bound_dn: Option<Dn>,
 }
 
 /// Erreur de recherche : code + message, prêts pour le SearchResultDone.
@@ -342,9 +393,13 @@ impl Session {
     /// utilisateur de l'annuaire et ne passe pas par `verify_bind`).
     async fn do_bind(&mut self, msgid: i32, req: LdapBindRequest) -> LdapMsg {
         let is_simple = matches!(req.cred, LdapBindCred::Simple(_));
-        let dn = req.dn.clone();
-        let is_readonly = dn::dn_equal(&dn, &self.app.config.readonly_dn);
-        let resp = self.do_bind_inner(msgid, req).await;
+        let raw_dn = req.dn.clone();
+        // Le DN du bind est parsé ici, une seule fois (RFC 4514) : la
+        // comparaison readonly comme la classification utilisateur
+        // travaillent ensuite sur le [`Dn`].
+        let dn = Dn::parse(&raw_dn);
+        let is_readonly = self.app.readonly_match(&dn);
+        let resp = self.do_bind_inner(msgid, req, dn).await;
         let success = matches!(
             &resp.op,
             LdapOp::BindResponse(r) if r.res.code == LdapResultCode::Success
@@ -357,7 +412,8 @@ impl Session {
         if is_readonly {
             // M6 : tentative de bind readonly journalisée avec
             // resource_id NULL (choix documenté), succès comme échec.
-            if let Err(err) = self.app.directory.audit_service_bind(&dn, success).await {
+            // L'audit reçoit le DN brut du client, tel qu'envoyé.
+            if let Err(err) = self.app.directory.audit_service_bind(&raw_dn, success).await {
                 tracing::error!(error = %err, "audit du bind readonly impossible");
             }
         }
@@ -369,10 +425,10 @@ impl Session {
     /// comparé en temps constant). Toute issue défavorable renvoie le même
     /// `invalidCredentials`, sans distinguer « utilisateur inconnu » et
     /// « mot de passe erroné » : rien n'est divulgué.
-    async fn do_bind_inner(&mut self, msgid: i32, req: LdapBindRequest) -> LdapMsg {
+    async fn do_bind_inner(&mut self, msgid: i32, req: LdapBindRequest, dn: Option<Dn>) -> LdapMsg {
         // RFC 4511 §4.2.1 : un bind réinitialise l'état d'authentification.
         self.bound_dn = None;
-        let (dn, pw) = match req.cred {
+        let (raw_dn, pw) = match req.cred {
             LdapBindCred::Simple(pw) => (req.dn, pw),
             LdapBindCred::SASL(_) => {
                 return bind_response(
@@ -383,7 +439,7 @@ impl Session {
             }
         };
 
-        if dn.trim().is_empty() {
+        if raw_dn.trim().is_empty() {
             // D2 : pas d'accès anonyme (DN et mot de passe vides).
             return bind_response(msgid, LdapResultCode::UnwillingToPerform, "bind anonyme refusé");
         }
@@ -398,8 +454,9 @@ impl Session {
         }
 
         // Compte de service readonly : DN exact, mot de passe en temps constant.
-        if dn::dn_equal(&dn, &self.app.config.readonly_dn) {
-            return if dn::constant_time_eq(
+        if self.app.readonly_match(&dn) {
+            let dn = dn.expect("readonly_match garantit Some");
+            return if constant_time_eq(
                 self.app.config.readonly_password.as_bytes(),
                 pw.as_bytes(),
             ) {
@@ -412,15 +469,19 @@ impl Session {
         }
 
         // Utilisateur : uid=<userName>,ou=people,<base>.
-        match dn::classify(&dn, &self.app.config.base_dn) {
+        // Un DN illisible n'est jamais un utilisateur : invalidCredentials.
+        let Some(dn) = dn else {
+            return bind_response(msgid, LdapResultCode::InvalidCredentials, "");
+        };
+        match dn.classify(&self.app.base) {
             Target::User(user_name) => {
                 match self.app.directory.verify_bind(&user_name, &pw).await {
                     // Le Core renvoie None pour : utilisateur inconnu, mot
                     // de passe erroné, compte inactif, compte sans mot de
                     // passe — indiscernables ici comme là-bas.
                     Ok(Some(_)) => {
+                        tracing::info!(source = "ldap", dn = %dn, "bind utilisateur réussi");
                         self.bound_dn = Some(dn);
-                        tracing::info!(source = "ldap", dn = %self.bound_dn.as_deref().unwrap_or_default(), "bind utilisateur réussi");
                         bind_response(msgid, LdapResultCode::Success, "")
                     }
                     Ok(None) => bind_response(msgid, LdapResultCode::InvalidCredentials, ""),
@@ -490,7 +551,7 @@ impl Session {
             .map(|e| LdapMsg {
                 msgid,
                 op: LdapOp::SearchResultEntry(LdapSearchResultEntry {
-                    dn: e.dn.clone(),
+                    dn: e.dn.to_string(),
                     attributes: e.select(&req.attrs, req.typesonly),
                 }),
                 ctrl: Vec::new(),
@@ -513,14 +574,14 @@ impl Session {
         limit: usize,
     ) -> Result<Vec<LdapEntry>, SearchError> {
         let f = &req.filter;
-        let base = &self.app.config.base_dn;
+        let base = &self.app.base;
         let mut out: Vec<LdapEntry> = Vec::new();
         let push = |e: LdapEntry, out: &mut Vec<LdapEntry>| {
             if filter::matches(f, &e) {
                 out.push(e);
             }
         };
-        let target = dn::classify(&req.base, base);
+        let target = self.app.classify_request(&req.base);
 
         use LdapSearchScope::{Base, Children, OneLevel, Subtree};
         match target {
@@ -571,7 +632,7 @@ impl Session {
                     else {
                         return Err((LdapResultCode::NoSuchObject, "base inexistante"));
                     };
-                    let e = entry::user_entry(&*self.app.directory, &self.app.config, &user)
+                    let e = entry::user_entry(&*self.app.directory, base, &user)
                         .await
                         .map_err(internal)?;
                     push(e, &mut out);
@@ -584,7 +645,7 @@ impl Session {
                     else {
                         return Err((LdapResultCode::NoSuchObject, "base inexistante"));
                     };
-                    let e = entry::group_entry(&*self.app.directory, &self.app.config, &group)
+                    let e = entry::group_entry(&*self.app.directory, base, &group)
                         .await
                         .map_err(internal)?;
                     push(e, &mut out);
@@ -603,7 +664,7 @@ impl Session {
         limit: usize,
         out: &mut Vec<LdapEntry>,
     ) -> Result<(), SearchError> {
-        let base = &self.app.config.base_dn;
+        let base = &self.app.base;
         if filter::matches(f, &entry::base_entry(base)) {
             out.push(entry::base_entry(base));
         }
@@ -645,7 +706,7 @@ impl Session {
                 .map_err(internal)?;
             let n = page.items.len() as i64;
             for user in &page.items {
-                let e = entry::user_entry(&*self.app.directory, &self.app.config, user)
+                let e = entry::user_entry(&*self.app.directory, &self.app.base, user)
                     .await
                     .map_err(internal)?;
                 if filter::matches(f, &e) {
@@ -679,7 +740,7 @@ impl Session {
                 .map_err(internal)?;
             let n = page.items.len() as i64;
             for group in &page.items {
-                let e = entry::group_entry(&*self.app.directory, &self.app.config, group)
+                let e = entry::group_entry(&*self.app.directory, &self.app.base, group)
                     .await
                     .map_err(internal)?;
                 if filter::matches(f, &e) {
@@ -736,7 +797,7 @@ impl Session {
             );
         }
         let value = String::from_utf8_lossy(&req.val).into_owned();
-        let target = dn::classify(&req.dn, &self.app.config.base_dn);
+        let target = self.app.classify_request(&req.dn);
         let entry = match self.entry_for_target(&target).await {
             Ok(Some(e)) => e,
             Ok(None) => {
@@ -765,7 +826,7 @@ impl Session {
         &self,
         target: &Target,
     ) -> Result<Option<LdapEntry>, DirectoryError> {
-        let base = &self.app.config.base_dn;
+        let base = &self.app.base;
         match target {
             Target::RootDse => Ok(Some(entry::root_dse(base))),
             Target::Base => Ok(Some(entry::base_entry(base))),
@@ -777,7 +838,7 @@ impl Session {
                     return Ok(None);
                 };
                 Ok(Some(
-                    entry::user_entry(&*self.app.directory, &self.app.config, &user).await?,
+                    entry::user_entry(&*self.app.directory, base, &user).await?,
                 ))
             }
             Target::Group(display) => {
@@ -785,7 +846,7 @@ impl Session {
                     return Ok(None);
                 };
                 Ok(Some(
-                    entry::group_entry(&*self.app.directory, &self.app.config, &group).await?,
+                    entry::group_entry(&*self.app.directory, base, &group).await?,
                 ))
             }
             Target::Unknown => Ok(None),

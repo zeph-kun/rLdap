@@ -3,7 +3,8 @@
 
 pub mod defs;
 pub mod error;
-pub mod in_memory;
+/// Compat : le fake vit désormais dans le Core
+/// (`ldap_scim_core::memory::InMemoryDirectory`) — la crate `scim` est un
 pub mod messages;
 pub mod payload;
 pub mod router;

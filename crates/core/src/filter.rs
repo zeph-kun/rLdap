@@ -12,6 +12,7 @@
 
 use crate::error::DirectoryError;
 
+pub mod eval;
 mod compile;
 mod parser;
 

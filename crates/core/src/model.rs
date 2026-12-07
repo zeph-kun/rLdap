@@ -111,7 +111,9 @@ pub struct User {
     /// Lecture seule : dérivée de `Group.members`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<GroupRef>,
-    /// Sérialisée sous la clé URN de l'extension (RFC 7643 §6).
+    /// Sérialisée sous la clé URN de l'extension (RFC 7643 §6). Le
+    /// `rename` serde exige un littéral : il DOIT rester identique à
+    /// [`ENTERPRISE_USER_SCHEMA`] ci-dessus (source de vérité).
     #[serde(rename = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enterprise: Option<EnterpriseUser>,

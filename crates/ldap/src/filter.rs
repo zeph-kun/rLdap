@@ -93,7 +93,8 @@ mod tests {
 
     fn entry(attrs: Vec<(&'static str, Vec<Vec<u8>>)>) -> LdapEntry {
         LdapEntry {
-            dn: "uid=alice,ou=people,dc=example,dc=org".into(),
+            dn: crate::dn::Dn::parse("uid=alice,ou=people,dc=example,dc=org")
+                .expect("DN de test valide"),
             attrs: attrs
                 .into_iter()
                 .map(|(name, vals)| LdapAttr { name, vals, operational: false })

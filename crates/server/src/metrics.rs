@@ -165,7 +165,7 @@ mod tests {
     use http_body_util::BodyExt;
     use ldap3::LdapConnAsync;
     use ldap_scim_ldap::{LdapConfig, serve};
-    use ldap_scim_scim::in_memory::InMemoryDirectory;
+    use ldap_scim_core::memory::InMemoryDirectory;
     use tower::ServiceExt;
 
     const TOKEN: &str = "token-de-test-metrics";

@@ -4,8 +4,7 @@
 //! Aucun secret ne sort jamais : ni `userPassword`, ni un hash, ni rien
 //! qui ne figure dans le mapping (invariant sécurité SPEC.md).
 
-use crate::config::LdapConfig;
-use crate::dn;
+use crate::dn::Dn;
 use ldap3_proto::proto::LdapPartialAttribute;
 use ldap_scim_core::directory::Directory;
 use ldap_scim_core::error::DirectoryError;
@@ -19,9 +18,11 @@ pub struct LdapAttr {
     pub operational: bool,
 }
 
-/// Entrée LDAP complète, prête à être filtrée puis projetée.
+/// Entrée LDAP complète, prête à être filtrée puis projetée. Le DN est
+/// typé ([`Dn`]) ; la sérialisation en chaîne RFC 4514 se fait au moment
+/// de l'émettre sur le fil.
 pub struct LdapEntry {
-    pub dn: String,
+    pub dn: Dn,
     pub attrs: Vec<LdapAttr>,
 }
 
@@ -93,29 +94,27 @@ pub const LOCKED_TIME: &str = "000001010000Z";
 // ------------------------------------------------------- entrées structure
 
 /// Root DSE (RFC 4511 §5.1), uniquement en scope base.
-pub fn root_dse(base_dn: &str) -> LdapEntry {
+pub fn root_dse(base: &Dn) -> LdapEntry {
     LdapEntry {
-        dn: String::new(),
+        dn: Dn::root(),
         attrs: vec![
             user_attr("objectClass", ["top"]),
-            op_attr("namingContexts", [base_dn]),
+            op_attr("namingContexts", [base.to_string()]),
             op_attr("supportedLDAPVersion", ["3"]),
         ],
     }
 }
 
 /// Entrée de la base `dc=example,dc=org` (objet `domain`, RFC 4519).
-pub fn base_entry(base_dn: &str) -> LdapEntry {
-    let dc = parse_dn(base_dn)
-        .and_then(|rdns| {
-            rdns
-                .iter()
-                .find(|r| r.attr == "dc")
-                .map(|r| r.value.clone())
-        })
+pub fn base_entry(base: &Dn) -> LdapEntry {
+    let dc = base
+        .rdns()
+        .iter()
+        .find(|r| r.attr == "dc")
+        .map(|r| r.value.clone())
         .unwrap_or_default();
     LdapEntry {
-        dn: base_dn.to_string(),
+        dn: base.clone(),
         attrs: vec![
             user_attr("objectClass", ["top", "domain"]),
             user_attr("dc", [dc]),
@@ -123,14 +122,10 @@ pub fn base_entry(base_dn: &str) -> LdapEntry {
     }
 }
 
-fn parse_dn(base_dn: &str) -> Option<Vec<crate::dn::Rdn>> {
-    crate::dn::parse_dn(base_dn)
-}
-
 /// Entrée `ou=people,<base>` ou `ou=groups,<base>`.
-pub fn ou_entry(ou: &str, base_dn: &str) -> LdapEntry {
+pub fn ou_entry(ou: &str, base: &Dn) -> LdapEntry {
     LdapEntry {
-        dn: format!("ou={ou},{base_dn}"),
+        dn: base.child("ou", ou),
         attrs: vec![
             user_attr("objectClass", ["top", "organizationalUnit"]),
             user_attr("ou", [ou]),
@@ -145,7 +140,7 @@ pub fn ou_entry(ou: &str, base_dn: &str) -> LdapEntry {
 /// `uidNumber`/`gidNumber`/`homeDirectory` viennent du Core (stables).
 pub async fn user_entry(
     dir: &dyn Directory,
-    cfg: &LdapConfig,
+    base: &Dn,
     user: &User,
 ) -> Result<LdapEntry, DirectoryError> {
     let posix = dir.get_posix_account(user.id).await?;
@@ -192,7 +187,7 @@ pub async fn user_entry(
         if let Some(manager) = &enterprise.manager {
             // manager = DN de l'utilisateur référencé (résolu via le Core).
             if let Some(mgr) = dir.get_user(manager.value).await? {
-                attrs.push(user_attr("manager", [dn::user_dn(&mgr.user_name, &cfg.base_dn)]));
+                attrs.push(user_attr("manager", [Dn::user(&mgr.user_name, base).to_string()]));
             }
         }
     }
@@ -202,7 +197,7 @@ pub async fn user_entry(
         .groups
         .iter()
         .filter_map(|g| g.display.as_ref())
-        .map(|display| dn::group_dn(display, &cfg.base_dn))
+        .map(|display| Dn::group(display, base).to_string())
         .collect();
     if !member_of.is_empty() {
         attrs.push(user_attr("memberOf", member_of));
@@ -223,7 +218,7 @@ pub async fn user_entry(
     }
 
     Ok(LdapEntry {
-        dn: dn::user_dn(&user.user_name, &cfg.base_dn),
+        dn: Dn::user(&user.user_name, base),
         attrs,
     })
 }
@@ -233,7 +228,7 @@ pub async fn user_entry(
 /// strict l'exigerait, l'omission est l'écart assumé.
 pub async fn group_entry(
     dir: &dyn Directory,
-    cfg: &LdapConfig,
+    base: &Dn,
     group: &Group,
 ) -> Result<LdapEntry, DirectoryError> {
     let gid = dir.get_group_gid_number(group.id).await?;
@@ -258,7 +253,7 @@ pub async fn group_entry(
                 .unwrap_or_default(),
         };
         if !name.is_empty() {
-            members.push(dn::user_dn(&name, &cfg.base_dn));
+            members.push(Dn::user(&name, base).to_string());
         }
     }
     if !members.is_empty() {
@@ -268,7 +263,7 @@ pub async fn group_entry(
     attrs.push(op_attr("entryUUID", [group.id.to_string()]));
 
     Ok(LdapEntry {
-        dn: dn::group_dn(&group.display_name, &cfg.base_dn),
+        dn: Dn::group(&group.display_name, base),
         attrs,
     })
 }

@@ -13,10 +13,11 @@ pub(crate) const SCHEMA_RESOURCE_TYPE: &str =
     "urn:ietf:params:scim:schemas:core:2.0:ResourceType";
 pub(crate) const SCHEMA_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Schema";
 
-pub(crate) const URN_USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
-pub(crate) const URN_GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
-pub(crate) const URN_ENTERPRISE: &str =
-    "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+// Source de vérité des URN de schéma : le modèle du Core. La vue ne fait
+// que les référencer (aucune duplication, plus de divergence possible).
+pub(crate) const URN_USER: &str = ldap_scim_core::model::USER_SCHEMA;
+pub(crate) const URN_GROUP: &str = ldap_scim_core::model::GROUP_SCHEMA;
+pub(crate) const URN_ENTERPRISE: &str = ldap_scim_core::model::ENTERPRISE_USER_SCHEMA;
 
 /// Plafond de pagination annoncé dans ServiceProviderConfig.
 pub(crate) const MAX_RESULTS: i64 = 200;

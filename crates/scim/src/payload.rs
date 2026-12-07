@@ -2,11 +2,15 @@
 //! puis désérialisation vers les entrées du Core.
 //!
 //! RFC 7643 §2.1 : les noms d'attributs sont insensibles à la casse. Les
-//! clients envoient `userName` (camelCase, Entra), `USERNAME` ou la clé URN
-//! de l'extension enterprise avec n'importe quelle casse. On normalise
-//! donc récursivement TOUTES les clés des objets entrants en minuscules
-//! avant désérialisation — les valeurs de chaînes restent intactes — et
-//! les DTO ci-dessous matchent sur les clés minuscules.
+//! clients envoient `userName` (camelCase, Entra) ou `USERNAME` : on
+//! normalise donc récursivement les clés d'ATTRIBUTS en minuscules avant
+//! désérialisation. Les URN de schéma (`urn:...`, contenant `:`), elles,
+//! sont des identifiants et NON des noms d'attributs : leur casse est
+//! préservée telle quelle et la correspondance de l'extension
+//! enterprise se fait en comparant la clé à l'URN canonique
+//! (`ldap_scim_core::model::ENTERPRISE_USER_SCHEMA`) sans la casse —
+//! robustesse contre les clients qui déforment l'URN. Les valeurs de
+//! chaînes restent intactes.
 //!
 //! Attributs echoés par les IdP mais gérés par le serveur (`schemas`, `id`,
 //! `meta`, `groups` en lecture seule) : absorbés puis ignorés. Tout autre
@@ -20,7 +24,10 @@ use uuid::Uuid;
 
 use crate::error::ScimError;
 
-/// Normalise récursivement les clés de tous les objets JSON en minuscules.
+/// Normalise récursivement les clés d'attributs en minuscules (RFC 7643
+/// §2.1). Les clés contenant `:` (URN de schéma, RFC 7643 §6) ne sont PAS
+/// des noms d'attributs : leur casse est préservée — la correspondance
+/// de l'extension se fait sans la casse dans [`UserPayload::from_normalized`].
 /// Les valeurs (chaînes comprises) et les tableaux restent intacts.
 pub(crate) fn normalize_keys(value: &mut Json) {
     match value {
@@ -30,7 +37,11 @@ pub(crate) fn normalize_keys(value: &mut Json) {
                 .map(|(key, v)| {
                     let mut v = v.clone();
                     normalize_keys(&mut v);
-                    (key.to_ascii_lowercase(), v)
+                    if key.contains(':') {
+                        (key.clone(), v)
+                    } else {
+                        (key.to_ascii_lowercase(), v)
+                    }
                 })
                 .collect();
             *map = normalized;
@@ -79,7 +90,10 @@ pub(crate) struct UserPayload {
     active: Option<bool>,
     #[serde(default)]
     password: Option<String>,
-    #[serde(rename = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:user", default)]
+    /// Rempli par [`UserPayload::from_normalized`] après extraction de la
+    /// clé URN (comparaison insensible à la casse avec l'URN canonique) :
+    /// un `rename` serde ne peut pas être insensible à la casse.
+    #[serde(skip)]
     enterprise: Option<EnterprisePayload>,
 }
 
@@ -130,9 +144,44 @@ pub(crate) struct ManagerPayload {
 impl UserPayload {
     /// Désérialise depuis un corps déjà normalisé, puis convertit vers
     /// `UserInput`. `userName` manquant → 400 invalidValue.
+    ///
+    /// La clé URN de l'extension enterprise (casse préservée par
+    /// `normalize_keys`) est EXTRAITE ici, en la comparant sans la casse à
+    /// l'URN canonique du Core : les clients envoient l'URN avec des casses
+    /// variées. Toute AUTRE clé URN est un champ inconnu → 400 invalidValue
+    /// (deny_unknown_fields la refuserait de toute façon).
     pub(crate) fn from_normalized(body: &Json) -> Result<Self, ScimError> {
-        serde_json::from_value(body.clone())
-            .map_err(|e| ScimError::invalid_value(format!("invalid User payload: {e}")))
+        let mut body = body.clone();
+        let mut enterprise = None;
+        if let Json::Object(map) = &mut body {
+            let urn_keys: Vec<String> = map
+                .keys()
+                .filter(|k| k.contains(':'))
+                .cloned()
+                .collect();
+            for key in urn_keys {
+                if key.eq_ignore_ascii_case(ldap_scim_core::model::ENTERPRISE_USER_SCHEMA) {
+                    let value = map
+                        .remove(&key)
+                        .expect("la clé vient d'être lue dans ce objet");
+                    enterprise = Some(
+                        serde_json::from_value(value).map_err(|e| {
+                            ScimError::invalid_value(format!(
+                                "invalid enterprise extension payload: {e}"
+                            ))
+                        })?,
+                    );
+                } else {
+                    return Err(ScimError::invalid_value(format!(
+                        "unknown field: {key}"
+                    )));
+                }
+            }
+        }
+        let mut payload: UserPayload = serde_json::from_value(body)
+            .map_err(|e| ScimError::invalid_value(format!("invalid User payload: {e}")))?;
+        payload.enterprise = enterprise;
+        Ok(payload)
     }
 
     pub(crate) fn into_input(self) -> Result<UserInput, ScimError> {
