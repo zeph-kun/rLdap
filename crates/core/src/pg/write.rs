@@ -85,6 +85,29 @@ pub(super) fn name_parts(name: &Option<Name>) -> (Option<String>, Option<String>
     }
 }
 
+/// Annonce une écriture aux autres instances (A2 : synchronisation temps
+/// réel multi-instances). CONTRAT FIGÉ, ne pas modifier : canal
+/// `ldap_scim_cache`, payload JSON `{"kind","id","op"}`.
+///
+/// `pg_notify` DANS la transaction, avec l'audit : une écriture commitée
+/// est TOUJOURS annoncée, un rollback n'annonce rien (atomicité). Le
+/// payload est un pointeur d'invalidation (id), pas un diff : l'auditeur
+/// relit la ligne — quelques dizaines d'octets, très loin de la limite
+/// NOTIFY de 8000.
+pub(super) async fn notify(
+    tx: &mut PgConnection,
+    kind: &str,
+    id: Uuid,
+    op: &str,
+) -> Result<(), DirectoryError> {
+    let payload = format!(r#"{{"kind":"{kind}","id":"{id}","op":"{op}"}}"#);
+    sqlx::query("SELECT pg_notify('ldap_scim_cache', $1)")
+        .bind(&payload)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
 /// Insère une entrée d'audit d'écriture dans la transaction ouverte.
 /// Source `scim`, actor `scim-client` : la vue SCIM est le seul auteur
 /// d'écritures (l'annuaire LDAP est en lecture seule, invariant SPEC.md),
@@ -165,6 +188,7 @@ pub(super) async fn audit_write(
                         Some(serde_json::json!({ "userName": input.user_name })),
                     )
                     .await?;
+                    notify(&mut tx, "user", id, "upsert").await?;
                     tx.commit().await?;
                     created = true;
                     break;
@@ -244,6 +268,7 @@ pub(super) async fn audit_write(
             Some(serde_json::json!({ "userName": input.user_name })),
         )
         .await?;
+        notify(&mut tx, "user", id, "upsert").await?;
         tx.commit().await?;
         tracing::info!(resource = "User", id = %id, operation = "replace", "utilisateur remplacé");
         dir.get_user(id).await?.ok_or(DirectoryError::NotFound)
@@ -262,6 +287,7 @@ pub(super) async fn audit_write(
             return Err(DirectoryError::NotFound); // tx abandonnée => rollback
         }
         audit_write(&mut tx, "delete", "user", id, None).await?;
+        notify(&mut tx, "user", id, "delete").await?;
         tx.commit().await?;
         tracing::info!(resource = "User", id = %id, operation = "delete", "utilisateur supprimé");
         Ok(())
@@ -308,6 +334,7 @@ pub(super) async fn audit_write(
                         Some(serde_json::json!({ "displayName": input.display_name })),
                     )
                     .await?;
+                    notify(&mut tx, "group", id, "upsert").await?;
                     tx.commit().await?;
                     created = true;
                     break;
@@ -370,6 +397,7 @@ pub(super) async fn audit_write(
             Some(serde_json::json!({ "displayName": input.display_name })),
         )
         .await?;
+        notify(&mut tx, "group", id, "upsert").await?;
         tx.commit().await?;
         tracing::info!(resource = "Group", id = %id, operation = "replace", "groupe remplacé");
         dir.get_group(id).await?.ok_or(DirectoryError::NotFound)
@@ -388,6 +416,7 @@ pub(super) async fn audit_write(
             return Err(DirectoryError::NotFound); // tx abandonnée => rollback
         }
         audit_write(&mut tx, "delete", "group", id, None).await?;
+        notify(&mut tx, "group", id, "delete").await?;
         tx.commit().await?;
         tracing::info!(resource = "Group", id = %id, operation = "delete", "groupe supprimé");
         Ok(())

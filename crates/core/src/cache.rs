@@ -39,6 +39,25 @@
 //! l'ordre de commit en base. Aucune imbrication de verrous : pas de
 //! deadlock possible.
 //!
+//! # Synchronisation multi-instances (A2)
+//!
+//! L'annuaire cible remplace un IBM SDS multi-serveurs : N instances
+//! derrière un load-balancer, chacune avec son index RAM. Chaque écriture
+//! (de N'IMPORTE QUELLE instance) émet `pg_notify('ldap_scim_cache', …)`
+//! DANS sa transaction (voir `pg::write::notify`, contrat figé :
+//! `{"kind":"user"|"group","id":"<uuid>","op":"upsert"|"delete"}`).
+//! [`CachedDirectory::watch`] écoute ce canal et met à jour l'index de
+//! manière CIBLÉE : upsert = relire la ligne par id et remplacer dans
+//! les index ; delete = retirer. Jamais un reload par événement.
+//!
+//! Sémantique : l'événement est un POINTEUR D'INVALIDATION, pas un diff —
+//! l'application relit l'état courant de la ligne, donc le rejeu, la
+//! perte d'ordre inter-sessions ou le coalescing NOTIFY convergent
+//! toujours vers l'état de la base. `watch()` écoute D'ABORD puis
+//! resynchronise (LISTEN avant snapshot) : aucun trou au branchement.
+//! Une instance qui était down rattrape tout à son démarrage (eager
+//! load) puis vit en temps réel.
+//!
 //! # Ordre des listes (équivalence pg exacte)
 //!
 //! Les listes non filtrées doivent être EXACTEMENT équivalentes à celles
@@ -62,8 +81,12 @@ use crate::model::{
     Group, GroupInput, GroupRef, PatchOp, PosixAccount, User, UserInput,
 };
 use crate::pg::PgDirectory;
+use serde::Deserialize;
+use sqlx::postgres::PgListener;
+use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Utilisateur en RAM. Le champ `User.groups` est laissé vide en stockage :
@@ -99,9 +122,14 @@ struct State {
     user_order: BTreeMap<String, Uuid>,
     groups: HashMap<Uuid, CachedGroup>,
     /// `display_name` BRUT → id : ordre de `list_groups` (même raison que
-    /// `user_order`). Aucune méthode du seam ne cherche un groupe par
-    /// nom : pas d'index lower() inutile ici.
+    /// `user_order`).
     group_order: BTreeMap<String, Uuid>,
+    /// `lower(display_name)` → id : RECHERCHE insensible à la casse
+    /// (`displayName sw "x"`, même sémantique que le SQL
+    /// `lower(display_name) LIKE 'x%'`). Distinct de `group_order`,
+    /// dont les clés brutes (ordre octet) ne peuvent PAS être parcourues
+    /// avec un préfixe lower().
+    group_lower_index: BTreeMap<String, Uuid>,
     /// Index inverse d'appartenance : user → groupes dont il est membre.
     /// Source de vérité des `User.groups` dérivés.
     memberships: HashMap<Uuid, Vec<Uuid>>,
@@ -167,6 +195,21 @@ impl State {
         self.users.insert(user.id, CachedUser { user, posix });
     }
 
+    /// Écriture ciblée d'une entrée utilisateur : remplace l'entrée et
+    /// suit un éventuel renommage (index lower + ordre, MemberRef des
+    /// groupes contenant l'utilisateur). UN code path partagé par le
+    /// write-through local et la synchronisation inter-instances.
+    fn upsert_user(&mut self, user: User, posix: Option<PosixAccount>) {
+        if let Some(cached) = self.users.get(&user.id) {
+            let old = cached.user.user_name.clone();
+            if old != user.user_name {
+                self.drop_user_name(&old);
+                self.refresh_member(user.id, &user.user_name);
+            }
+        }
+        self.put_user(user, posix);
+    }
+
     /// Retire un utilisateur de TOUT l'état : entrée, index userName,
     /// index inverse, et `MemberRef` dans chaque groupe le contenant
     /// (l'ordre des membres restants est préservé).
@@ -219,6 +262,8 @@ impl State {
         }
         self.group_order
             .insert(group.display_name.clone(), group.id);
+        self.group_lower_index
+            .insert(group.display_name.to_lowercase(), group.id);
         self.groups.insert(group.id, CachedGroup { group, gid });
     }
 
@@ -267,9 +312,12 @@ impl State {
         if old.as_ref().map(|s| s.display_name.as_str()) != Some(group.display_name.as_str()) {
             if let Some(s) = &old {
                 self.group_order.remove(&s.display_name);
+                self.group_lower_index.remove(&s.display_name.to_lowercase());
             }
             self.group_order
                 .insert(group.display_name.clone(), group.id);
+            self.group_lower_index
+                .insert(group.display_name.to_lowercase(), group.id);
         }
         self.groups.insert(group.id, CachedGroup { group, gid });
     }
@@ -282,6 +330,7 @@ impl State {
                 self.remove_membership(*uid, id);
             }
             self.group_order.remove(&s.display_name);
+            self.group_lower_index.remove(&s.display_name.to_lowercase());
         }
         self.groups.remove(&id);
     }
@@ -299,11 +348,15 @@ struct Inner {
 /// pool — un pool `sqlx` est lui-même un handle). Les deux vues du binaire
 /// (SCIM et LDAP) partagent UNE instance de l'annuaire via des clones.
 ///
-/// Cohérence par construction (invariant SPEC.md : un seul processus
-/// écrit, LDAP est en lecture seule) : toutes les écritures passent par
-/// CE décorateur, donc l'état RAM suit chaque écriture au plus près.
-/// Une modification faite en SQL directement derrière le dos du cache
-/// n'est visible qu'après [`CachedDirectory::reload`].
+/// A2 — l'invariant « un seul processus écrit » est LEVÉ : plusieurs
+/// instances derrière un load-balancer. Les écritures locales restent
+/// write-through (RAM mise à jour depuis la valeur renvoyée) et
+/// ANNONCENT les autres instances par `pg_notify`, dans la même
+/// transaction. Pour voir les écritures des AUTRES instances, appeler
+/// [`CachedDirectory::watch`] une fois après le chargement. Une écriture
+/// SQL directe derrière le dos du cache n'est visible qu'au
+/// branchement de `watch` (resynchronisation) ou après
+/// [`CachedDirectory::reload`].
 #[derive(Clone)]
 pub struct CachedDirectory {
     inner: Arc<Inner>,
@@ -533,20 +586,23 @@ impl Directory for CachedDirectory {
         filter: &ScimFilter,
         page: PageReq,
     ) -> Result<Page<Group>, DirectoryError> {
-        // Chemin rapide RAM : displayName sw "x" → plage du B-tree group_order.
+        // Chemin rapide RAM : displayName sw "x" → plage du B-tree
+        // group_lower_index (clés lower : sémantique identique au SQL
+        // `lower(display_name) LIKE 'x%'` — l'index d'ordre, aux clés
+        // brutes, ne serait PAS filtrable par un préfixe lower()).
         if let ScimFilter::Sw(path, ScimValue::Str(prefix)) = filter {
             if path.attr == "displayname" && path.sub_attr.is_none() && path.value_filter.is_none()
             {
                 let state = self.inner.state.read().await;
                 let lower = prefix.to_lowercase();
                 let total = state
-                    .group_order
+                    .group_lower_index
                     .range(lower.clone()..)
                     .take_while(|(k, _)| k.starts_with(&lower))
                     .count() as i64;
                 let (skip, take) = page_slice(page);
                 let items = state
-                    .group_order
+                    .group_lower_index
                     .range(lower.clone()..)
                     .filter(|(k, _)| k.starts_with(&lower))
                     .map(|(_, id)| *id)
@@ -593,19 +649,10 @@ impl Directory for CachedDirectory {
         input: UserInput,
     ) -> Result<User, DirectoryError> {
         let mut state = self.inner.state.write().await;
-        let old_name = state.users.get(&id).map(|cu| cu.user.user_name.clone());
         let user = self.inner.pg.replace_user(id, input).await?;
         let posix = self.inner.pg.get_posix_account(id).await?;
-        if let Some(old) = &old_name {
-            if old != &user.user_name {
-                // Renommage : les anciennes clés disparaissent, les
-                // nouvelles sont posées par put_user ; les MemberRef des
-                // groupes contenant l'utilisateur suivent.
-                state.drop_user_name(old);
-                state.refresh_member(id, &user.user_name);
-            }
-        }
-        state.put_user(user.clone(), posix);
+        // Renommage, index et MemberRef : code path unique d'upsert.
+        state.upsert_user(user.clone(), posix);
         Ok(user)
     }
 
@@ -615,16 +662,9 @@ impl Directory for CachedDirectory {
         ops: Vec<PatchOp>,
     ) -> Result<User, DirectoryError> {
         let mut state = self.inner.state.write().await;
-        let old_name = state.users.get(&id).map(|cu| cu.user.user_name.clone());
         let user = self.inner.pg.patch_user(id, ops).await?;
         let posix = self.inner.pg.get_posix_account(id).await?;
-        if let Some(old) = &old_name {
-            if old != &user.user_name {
-                state.drop_user_name(old);
-                state.refresh_member(id, &user.user_name);
-            }
-        }
-        state.put_user(user.clone(), posix);
+        state.upsert_user(user.clone(), posix);
         Ok(user)
     }
 
@@ -684,5 +724,175 @@ impl Directory for CachedDirectory {
         self.inner.pg.delete_group(id).await?;
         state.remove_group(id, old);
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A2 : synchronisation temps réel inter-instances (LISTEN/NOTIFY).
+// ---------------------------------------------------------------------------
+
+/// Événement du canal `ldap_scim_cache` — CONTRAT FIGÉ inter-instances,
+/// voir l'en-tête du module : un pointeur d'invalidation, pas un diff.
+#[derive(Debug, Deserialize)]
+struct CacheEvent {
+    kind: String,
+    id: Uuid,
+    op: String,
+}
+
+/// Nom du canal NOTIFY (contrat figé, même littéral que dans `pg::write`).
+const NOTIFY_CHANNEL: &str = "ldap_scim_cache";
+
+/// Handle de la tâche d'écoute du canal de synchronisation. Le garder
+/// vivant aussi longtemps que l'instance sert : le drop ferme le canal
+/// et la tâche s'arrête proprement (les autres instances continuent
+/// sans celle-ci). [`WatchHandle::stop`] pour un arrêt explicite
+/// (tests, arrêt contrôlé).
+pub struct WatchHandle {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl WatchHandle {
+    /// Arrête l'écoute et attend la fin effective de la tâche.
+    pub async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+    }
+}
+
+impl CachedDirectory {
+    /// Écoute `ldap_scim_cache` et maintient l'index à jour en temps
+    /// réel (A2). À appeler UNE fois après [`CachedDirectory::load`].
+    ///
+    /// LISTEN d'abord, PUIS resynchronisation (snapshot complet via
+    /// [`CachedDirectory::reload`]) : les événements émis avant le
+    /// branchement n'existent pas pour cette instance, le snapshot les
+    /// rattrape tous ; ceux qui arrivent PENDANT le snapshot sont en
+    /// file et appliqués après. L'application est idempotente (elle
+    /// relit la ligne), donc ce recouvrement ne peut rien corrompre :
+    /// aucun trou au branchement.
+    ///
+    /// Chaque événement coûte une mise à jour CIBLÉE (une relecture par
+    /// id + remplacement dans les index), jamais un reload complet.
+    pub async fn watch(&self, pool: PgPool) -> Result<WatchHandle, DirectoryError> {
+        // LISTEN actif AVANT le snapshot : les événements émis pendant
+        // la resynchronisation sont en file, aucun trou.
+        let mut listener = PgListener::connect_with(&pool).await?;
+        listener.listen(NOTIFY_CHANNEL).await?;
+        self.reload().await?;
+
+        let directory = self.clone();
+        let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    // stop() ou drop du handle : sortie propre.
+                    _ = shutdown_rx.changed() => return,
+                    event = listener.recv() => match event {
+                        Ok(notification) => {
+                            directory
+                                .apply_notification(notification.payload())
+                                .await
+                        }
+                        Err(e) => {
+                            // PgListener se reconnecte seul via le pool ;
+                            // on respire pour ne pas tourner à vide.
+                            tracing::warn!(error = %e, "réception NOTIFY interrompue");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(WatchHandle { shutdown, task })
+    }
+
+    /// Applique UN événement : parse puis mise à jour ciblée avec retry
+    /// borné (la ligne annoncée est commitée — NOTIFY part après le
+    /// commit — donc un échec de lecture est transitoire). Ne panique
+    /// jamais : la tâche d'écoute doit survivre à un événement malade.
+    async fn apply_notification(&self, payload: &str) {
+        let event: CacheEvent = match serde_json::from_str(payload) {
+            Ok(event) => event,
+            Err(e) => {
+                // Compatibilité descendante : un payload inconnu est
+                // ignoré, l'écoute continue.
+                tracing::warn!(payload = %payload, error = %e, "payload NOTIFY ignoré");
+                return;
+            }
+        };
+        const ATTEMPTS: u32 = 3;
+        for attempt in 1..=ATTEMPTS {
+            match self.apply_event(&event).await {
+                Ok(()) => return,
+                Err(e) if attempt == ATTEMPTS => {
+                    tracing::warn!(
+                        kind = %event.kind, id = %event.id, error = %e,
+                        "événement non appliqué : l'entrée restera périmée \
+                         jusqu'au prochain événement la concernant ou au \
+                         prochain branchement de watch()"
+                    );
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
+    }
+
+    /// Mise à jour CIBLÉE de l'index pour un événement. L'application
+    /// RELIT l'état courant de la ligne : rejouer un événement ou
+    /// l'appliquer hors ordre converge toujours vers l'état de la base.
+    /// Verrou écriture pendant la relecture — même discipline que le
+    /// write-through local, un seul verrou, aucun interblocage.
+    async fn apply_event(&self, event: &CacheEvent) -> Result<(), DirectoryError> {
+        match (event.kind.as_str(), event.op.as_str()) {
+            ("user", "upsert") => {
+                let mut state = self.inner.state.write().await;
+                let Some(user) = self.inner.pg.get_user(event.id).await? else {
+                    // Ligne déjà supprimée (événement périmé) : retirer.
+                    state.remove_user(event.id);
+                    return Ok(());
+                };
+                let posix = self.inner.pg.get_posix_account(event.id).await?;
+                state.upsert_user(user, posix);
+                Ok(())
+            }
+            ("user", "delete") => {
+                let mut state = self.inner.state.write().await;
+                state.remove_user(event.id);
+                Ok(())
+            }
+            ("group", "upsert") => {
+                let mut state = self.inner.state.write().await;
+                let Some(group) = self.inner.pg.get_group(event.id).await? else {
+                    let old = state.snapshot_group(event.id);
+                    state.remove_group(event.id, old);
+                    return Ok(());
+                };
+                let old = state.snapshot_group(event.id);
+                // gidNumber stable (invariant) : garder la valeur en RAM,
+                // ne la relire que si le groupe n'y était pas.
+                let gid = match &old {
+                    Some(snapshot) => snapshot.gid,
+                    None => self.inner.pg.get_group_gid_number(event.id).await?,
+                };
+                state.swap_group(old, group, gid);
+                Ok(())
+            }
+            ("group", "delete") => {
+                let mut state = self.inner.state.write().await;
+                let old = state.snapshot_group(event.id);
+                state.remove_group(event.id, old);
+                Ok(())
+            }
+            _ => {
+                tracing::warn!(
+                    kind = %event.kind, op = %event.op,
+                    "événement hors contrat ignoré (contrat figé : \
+                     user|group × upsert|delete)"
+                );
+                Ok(())
+            }
+        }
     }
 }

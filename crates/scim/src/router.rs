@@ -31,12 +31,40 @@ impl<D> Clone for ScimState<D> {
     }
 }
 
-/// Token Bearer attendu (SPEC.md M3 : secret fourni par l'environnement).
+/// Tokens Bearer acceptés (SPEC.md : secret fourni par l'environnement).
+///
+/// Durcissement A3 : `SCIM_BEARER_TOKEN` est une LISTE séparée par des
+/// virgules — rotation sans coupure (l'ancien et le nouveau token sont
+/// acceptés simultanément le temps que les clients migrent ; l'ancien
+/// est retiré au redémarrage suivant). Chaque élément est comparé en
+/// temps constant ; l'ordre de la liste est public (configuration) et
+/// la comparaison itérative ne révèle donc rien de plus.
 #[derive(Clone)]
 pub(crate) struct BearerAuth {
-    /// `Arc<str>` : la comparaison en temps constant n'a pas besoin de
-    /// le cloner, et le middleware le partage entre les requêtes.
-    token: Arc<str>,
+    tokens: Arc<[Box<str>]>,
+}
+
+impl BearerAuth {
+    /// Découpe la valeur de configuration : virgules, espaces parasites
+    /// ignorés, éléments vides écartés. Une liste sans AUCUN token
+    /// valide refuse tout (fail closed) — le démarrage l'ayant déjà
+    /// rejeté côté serveur, ce repli ne concerne que l'API de la crate.
+    fn parse(raw: &str) -> Self {
+        Self {
+            tokens: raw
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(Box::from)
+                .collect(),
+        }
+    }
+
+    /// Le token présenté correspond-il à un token de la liste ? Chaque
+    /// comparaison est en temps constant ([`token_matches`]).
+    fn accepts(&self, presented: &str) -> bool {
+        self.tokens.iter().any(|t| token_matches(presented, t))
+    }
 }
 
 /// Router HTTP de la vue SCIM 2.0, monté sous `/scim/v2`.
@@ -44,11 +72,13 @@ pub(crate) struct BearerAuth {
 /// Toutes les routes (y compris `/ServiceProviderConfig` et les fallbacks
 /// 404/405) exigent `Authorization: Bearer <bearer_token>` ; toute requête
 /// sans token valide reçoit un 401 au format Error de la RFC 7644.
-/// Écart assumé avec RFC 7644 §4, qui suggère un SPC accessible sans
-/// authentification : SPEC.md exige le token partout, SPEC.md fait foi.
+/// `bearer_token` accepte une liste séparée par des virgules (rotation
+/// sans coupure, voir [`BearerAuth`]). Écart assumé avec RFC 7644 §4,
+/// qui suggère un SPC accessible sans authentification : SPEC.md exige le
+/// token partout, SPEC.md fait foi.
 pub fn router<D: Directory + 'static>(dir: D, bearer_token: &str) -> Router {
     let state = ScimState { dir: Arc::new(dir) };
-    let auth = BearerAuth { token: Arc::from(bearer_token) };
+    let auth = BearerAuth::parse(bearer_token);
     Router::new()
         .route("/scim/v2/ServiceProviderConfig", get(service_provider_config))
         .route("/scim/v2/ResourceTypes", get(resource_types))
@@ -88,10 +118,11 @@ async fn require_bearer(
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        // RFC 7235 §2.1 : scheme case-insensitive, puis token exact.
+        // RFC 7235 §2.1 : scheme case-insensitive, puis token exact
+        // (temps constant sur CHAQUE token de la liste).
         .and_then(|h| h.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token_matches(token, &auth.token))
+        .map(|(_, token)| auth.accepts(token))
         .unwrap_or(false);
     if !ok {
         // 401 au format SCIM + défi RFC 6750 §3 (WWW-Authenticate: Bearer).

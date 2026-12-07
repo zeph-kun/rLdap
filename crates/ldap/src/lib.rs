@@ -24,7 +24,9 @@ pub mod config;
 pub mod dn;
 pub mod entry;
 pub mod filter;
+// A3 : lockout du bind — état RAM par DN (le chemin search n'en dépend pas).
+mod bind_lockout;
 mod server;
 
 pub use config::{LdapConfig, LdapMetrics, TlsConfig};
-pub use server::{serve, serve_tls};
+pub use server::{LdapServer, serve, serve_tls, serve_tls_with_shutdown, serve_with_shutdown};

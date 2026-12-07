@@ -29,6 +29,24 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Applique une variable d'environnement numérique (A3) : définie et non
+/// vide => analyse et écrase ; mal formée => l'erreur est enregistrée dans
+/// `config_errors` et `validate` refuse le démarrage (pas de repli
+/// silencieux sur le défaut : l'opérateur doit l'apprendre).
+fn set_num<T: std::str::FromStr + Copy>(
+    get: &dyn Fn(&str) -> Option<String>,
+    key: &str,
+    slot: &mut T,
+    errors: &mut Vec<String>,
+) {
+    if let Some(raw) = get(key) {
+        match raw.parse() {
+            Ok(value) => *slot = value,
+            Err(_) => errors.push(format!("{key}={raw:?} : valeur numérique invalide")),
+        }
+    }
+}
+
 /// Configuration complète du binaire (SCIM + LDAP + LDAPS).
 ///
 /// Sérialisable : un `config.toml` minimal ne fixe que les champs
@@ -55,14 +73,35 @@ pub struct Config {
     #[serde(skip_serializing)]
     pub ldap_readonly_password: String,
     /// Token Bearer exigé sur toute la vue SCIM (M3). Secret.
+    ///
+    /// A3 : LISTE séparée par des virgules — rotation sans coupure
+    /// (l'ancien et le nouveau token acceptés simultanément, l'ancien
+    /// retiré au redémarrage suivant).
     #[serde(skip_serializing)]
     pub scim_bearer_token: String,
+    /// Nombre d'échecs de bind qui déclenchent le lockout (A3).
+    pub ldap_bind_lockout_max: u32,
+    /// Fenêtre glissante (secondes) dans laquelle les échecs comptent (A3).
+    pub ldap_bind_lockout_window_secs: u64,
+    /// Durée du lockout une fois déclenché, en secondes (A3).
+    pub ldap_bind_lockout_seconds: u64,
+    /// Rétention du journal d'audit, en jours (A3, purge quotidienne).
+    pub audit_retention_days: i64,
     /// Certificat PEM du LDAPS : `Some` avec `ldap_tls_key` => LDAPS actif.
     pub ldap_tls_cert: Option<String>,
     /// Clé privée PEM du LDAPS.
     pub ldap_tls_key: Option<String>,
     /// Niveau de log (`RUST_LOG`, ex. `ldap_scim=debug,tower_http=info`).
     pub log_level: Option<String>,
+    /// Erreurs de parsing rencontrées dans les variables d'environnement
+    /// numériques (A3) : la signature de `apply_env_overrides` reste
+    /// stable, `validate` fait remonter ces erreurs au démarrage.
+    #[serde(skip)]
+    pub config_errors: Vec<String>,
+    /// Logs JSON (`LOG_JSON=1`) pour les collecteurs de logs en prod ;
+    /// défaut : format texte inchangé.
+    #[serde(default)]
+    pub log_json: bool,
 }
 
 impl Default for Config {
@@ -76,9 +115,15 @@ impl Default for Config {
             ldap_readonly_dn: "cn=readonly,dc=example,dc=org".to_string(),
             ldap_readonly_password: String::new(),
             scim_bearer_token: String::new(),
+            ldap_bind_lockout_max: 5,
+            ldap_bind_lockout_window_secs: 60,
+            ldap_bind_lockout_seconds: 300,
+            audit_retention_days: 90,
             ldap_tls_cert: None,
             ldap_tls_key: None,
             log_level: None,
+            log_json: false,
+            config_errors: Vec::new(),
         }
     }
 }
@@ -129,6 +174,17 @@ impl Config {
         if let Some(v) = get("RUST_LOG") {
             self.log_level = Some(v);
         }
+        // A4 : contrat figé — seule la valeur « 1 » active le JSON.
+        if let Some("1") = get("LOG_JSON").as_deref() {
+            self.log_json = true;
+        }
+        // A3 : variables numériques du durcissement. Un valeur mal formée
+        // ne replie PAS silencieusement sur le défaut : elle est
+        // enregistrée ici et rejetée par `validate` au démarrage.
+        set_num(&get, "LDAP_BIND_LOCKOUT_MAX", &mut self.ldap_bind_lockout_max, &mut self.config_errors);
+        set_num(&get, "LDAP_BIND_LOCKOUT_WINDOW_SECS", &mut self.ldap_bind_lockout_window_secs, &mut self.config_errors);
+        set_num(&get, "LDAP_BIND_LOCKOUT_SECONDS", &mut self.ldap_bind_lockout_seconds, &mut self.config_errors);
+        set_num(&get, "AUDIT_RETENTION_DAYS", &mut self.audit_retention_days, &mut self.config_errors);
     }
 
     /// Chargement complet : défauts, puis fichier `LDAP_SCIM_CONFIG`
@@ -150,6 +206,11 @@ impl Config {
     /// conservé depuis M3/M4), cohérence du couple TLS. Les messages
     /// sont rédigés pour l'opérateur.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        // A3 : une variable numérique mal formée (LDAP_BIND_LOCKOUT_MAX=cinq)
+        // est arrivée jusqu'ici : refus net, sans repli silencieux.
+        if !self.config_errors.is_empty() {
+            return Err(ConfigError(self.config_errors.join(" ; ")));
+        }
         if self.database_url.is_empty() {
             return Err(ConfigError(
                 "DATABASE_URL n'est pas défini : le Core exige une base \
@@ -157,11 +218,26 @@ impl Config {
                     .to_string(),
             ));
         }
-        if self.scim_bearer_token.is_empty() {
+        // A3 : SCIM_BEARER_TOKEN est une LISTE (rotation) — elle doit
+        // contenir au moins un token exploitable.
+        if self
+            .scim_bearer_token
+            .split(',')
+            .map(str::trim)
+            .all(|t| t.is_empty())
+        {
             return Err(ConfigError(
-                "SCIM_BEARER_TOKEN n'est pas défini : impossible de démarrer \
-                 la vue SCIM sans token Bearer (définissez-le dans \
-                 l'environnement, hors du dépôt)."
+                "SCIM_BEARER_TOKEN ne contient aucun token valide : impossible \
+                 de démarrer la vue SCIM (une liste de tokens séparés par des \
+                 virgules est attendue, ex. \"ancien-token,nouveau-token\")."
+                    .to_string(),
+            ));
+        }
+        if self.audit_retention_days < 1 {
+            return Err(ConfigError(
+                "AUDIT_RETENTION_DAYS doit valoir au moins 1 jour (défaut : \
+                 90) : la purge du journal d'audit ne peut pas être configurée \
+                 pour tout supprimer ou reculer dans le temps."
                     .to_string(),
             ));
         }
@@ -337,6 +413,39 @@ mod tests {
         assert!(!json.contains("factice@h"), "DSN absente : {json}");
     }
 
+    // ------------------------------------------------------- A4 : LOG_JSON
+
+    #[test]
+    fn log_json_desactive_par_defaut_active_par_1() {
+        assert!(!valid().log_json, "défaut : logs texte, inchangé");
+
+        // LOG_JSON=1 => true (le fichier peut aussi le fixer).
+        let mut config = valid();
+        let env: HashMap<&str, String> = [("LOG_JSON", "1".to_string())]
+            .into_iter()
+            .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        assert!(config.log_json, "LOG_JSON=1 => logs JSON");
+
+        // Une autre valeur ne modifie rien (contrat figé : « 1 » active).
+        let mut config = valid();
+        let env: HashMap<&str, String> = [("LOG_JSON", "0".to_string())]
+            .into_iter()
+            .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        assert!(!config.log_json, "LOG_JSON=0 => reste texte");
+
+        // Le fichier TOML aussi peut l'activer, l'env écrase.
+        let config = Config::from_toml_str(
+            "database_url = \"postgresql://factice@h/db\"\n\
+             scim_bearer_token = \"tok\"\n\
+             ldap_readonly_password = \"pw\"\n\
+             log_json = true\n",
+        )
+        .unwrap();
+        assert!(config.log_json, "log_json = true dans le fichier");
+    }
+
     #[test]
     fn from_toml_file_lit_un_fichier_reel() {
         let path = std::env::temp_dir().join(format!(
@@ -354,5 +463,84 @@ mod tests {
         config.validate().unwrap();
         assert_eq!(config.scim_bind, "0.0.0.0:8888");
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ------------------------------------------------- A3 : durcissement
+
+    #[test]
+    fn lockout_et_retention_ont_les_defauts_du_contrat() {
+        let config = Config::default();
+        assert_eq!(config.ldap_bind_lockout_max, 5, "LDAP_BIND_LOCKOUT_MAX");
+        assert_eq!(
+            config.ldap_bind_lockout_window_secs, 60,
+            "LDAP_BIND_LOCKOUT_WINDOW_SECS"
+        );
+        assert_eq!(config.ldap_bind_lockout_seconds, 300, "LDAP_BIND_LOCKOUT_SECONDS");
+        assert_eq!(config.audit_retention_days, 90, "AUDIT_RETENTION_DAYS");
+    }
+
+    #[test]
+    fn l_environnement_configure_lockout_et_retention() {
+        let mut config = valid();
+        let env: HashMap<&str, String> = [
+            ("LDAP_BIND_LOCKOUT_MAX", "3".to_string()),
+            ("LDAP_BIND_LOCKOUT_WINDOW_SECS", "120".to_string()),
+            ("LDAP_BIND_LOCKOUT_SECONDS", "600".to_string()),
+            ("AUDIT_RETENTION_DAYS", "30".to_string()),
+            ("SCIM_BEARER_TOKEN", "ancien,nouveau".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        assert_eq!(config.ldap_bind_lockout_max, 3);
+        assert_eq!(config.ldap_bind_lockout_window_secs, 120);
+        assert_eq!(config.ldap_bind_lockout_seconds, 600);
+        assert_eq!(config.audit_retention_days, 30);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn valeur_numerique_invalide_est_une_erreur_claire() {
+        let mut config = valid();
+        let env: HashMap<&str, String> =
+            [("LDAP_BIND_LOCKOUT_MAX", "beaucoup".to_string())]
+                .into_iter()
+                .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        let err = config.validate().unwrap_err();
+        assert!(err.0.contains("LDAP_BIND_LOCKOUT_MAX"), "message : {err}");
+
+        let mut config = valid();
+        let env: HashMap<&str, String> =
+            [("AUDIT_RETENTION_DAYS", "vingt".to_string())].into_iter().collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        let err = config.validate().unwrap_err();
+        assert!(err.0.contains("AUDIT_RETENTION_DAYS"), "message : {err}");
+    }
+
+    #[test]
+    fn token_scim_sans_aucun_element_valide_refuse_le_demarrage() {
+        // SCIM_BEARER_TOKEN est une LISTE : une valeur qui ne contient
+        // aucun token exploitable ne peut pas démarrer « à l'aveugle ».
+        for vide in ["   ", " , , "] {
+            let mut config = valid();
+            config.scim_bearer_token = vide.into();
+            let err = config.validate().unwrap_err();
+            assert!(err.0.contains("SCIM_BEARER_TOKEN"), "message : {err}");
+        }
+        // ... mais une liste de rotation valide démarre.
+        let mut config = valid();
+        config.scim_bearer_token = "ancien , nouveau".into();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn retention_nulle_ou_negative_refuse_le_demarrage() {
+        for jours in [0, -1] {
+            let mut config = valid();
+            config.audit_retention_days = jours;
+            let err = config.validate().unwrap_err();
+            assert!(err.0.contains("AUDIT_RETENTION_DAYS"), "message : {err}");
+        }
     }
 }

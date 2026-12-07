@@ -20,6 +20,7 @@ use ldap3_proto::proto::{
     LdapExtendedResponse, LdapFilter, LdapMsg, LdapOp, LdapResult, LdapResultCode,
     LdapSearchRequest, LdapSearchResultEntry, LdapSearchScope,
 };
+use ldap3_proto::control::LdapControl;
 use ldap3_proto::simple::DisconnectionNotice;
 use bytes::BytesMut;
 use ldap3_proto::LdapCodec;
@@ -54,6 +55,7 @@ struct StaticEntries {
     base: LdapEntry,
     people: LdapEntry,
     groups: LdapEntry,
+    subschema: LdapEntry,
 }
 
 /// État partagé : le seam du Core + la configuration. Les DN de la config
@@ -71,6 +73,10 @@ pub struct App {
     /// Root DSE, base, ou=people, ou=groups : immuables, servies par
     /// clone depuis la mémoire (M7).
     entries: StaticEntries,
+    /// A3 : compteur d'échecs par DN (fenêtre glissante, lockout). Partagé
+    /// par toutes les sessions ; protège le CPU (aucun argon2 pendant le
+    /// verrou) et borne le force brute par DN.
+    lockout: crate::bind_lockout::BindLockout,
 }
 
 impl App {
@@ -96,13 +102,20 @@ impl App {
             base: entry::base_entry(&base),
             people: entry::ou_entry("people", &base),
             groups: entry::ou_entry("groups", &base),
+            subschema: entry::subschema_entry(&base),
         };
+        let lockout = crate::bind_lockout::BindLockout::new(
+            config.bind_lockout_max,
+            config.bind_lockout_window_secs,
+            config.bind_lockout_seconds,
+        );
         Ok(App {
             directory,
             config,
             base,
             readonly,
             entries,
+            lockout,
         })
     }
 
@@ -132,11 +145,13 @@ pub async fn serve(
     directory: Arc<dyn Directory>,
     config: LdapConfig,
 ) -> std::io::Result<std::net::SocketAddr> {
-    let listener = TcpListener::bind(config.bind).await?;
-    let addr = listener.local_addr()?;
-    tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute");
-    let app = Arc::new(App::new(directory, config)?);
-    tokio::spawn(accept_loop(listener, app));
+    // A4 : délégation à serve_with_shutdown — un seul chemin de code.
+    // L'handle est VOLONTAIREMENT oublié (le sender vit tant que le
+    // processus vit) : comportement historique inchangé, serveur jamais
+    // arrêté de l'extérieur. Fuite minime et assumée (une par démarrage).
+    let server = serve_with_shutdown(directory, config).await?;
+    let addr = server.addr();
+    std::mem::forget(server);
     Ok(addr)
 }
 
@@ -153,20 +168,83 @@ pub async fn serve_tls(
     directory: Arc<dyn Directory>,
     config: LdapConfig,
 ) -> std::io::Result<std::net::SocketAddr> {
-    let Some(tls) = config.tls.as_ref() else {
-        return Err(std::io::Error::new(
+    // A4 : voir serve() — même délégation, handle volontairement oublié.
+    let server = serve_tls_with_shutdown(directory, config).await?;
+    let addr = server.addr();
+    std::mem::forget(server);
+    Ok(addr)
+}
+
+// ===========================================================================
+// ZONE A4 (exploitation prod) : arrêt gracieux des listeners.
+//
+// Zone délibérément séparée : elle n'ouvre AUCUNE fonction de handling
+// des requêtes (do_bind, do_search, do_compare, handle_client...). Elle
+// réutilise `accept_loop`/`accept_loop_tls` telles quelles — leur seul
+// changement (A4) est le paramètre d'arrêt, sans lequel un listener
+// tokio ne peut pas être refermé de l'extérieur (il appartient à sa
+// boucle). Le binaire principal tient le [`LdapServer`] et appelle
+// [`LdapServer::shutdown`] sur SIGTERM.
+// ===========================================================================
+
+/// Handle d'arrêt d'une vue LDAP (PLAIN ou LDAPS). Objet profond : une
+/// seule méthode, l'arrêt propre du listener.
+pub struct LdapServer {
+    addr: std::net::SocketAddr,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    done: tokio::task::JoinHandle<()>,
+}
+
+impl LdapServer {
+    /// Adresse réellement liée (port éphémère inclus).
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+
+    /// Arrêt propre : ferme le listener (aucune nouvelle connexion
+    /// acceptée, le port est relâché) et attend la fin de la boucle
+    /// d'acceptation. Les sessions déjà établies ne sont pas traquées
+    /// une à une : le processus rend la main juste après (contrat A4 —
+    /// le drain complet n'est exigé que côté SCIM).
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.done.await;
+    }
+}
+
+/// Comme [`serve`], mais renvoie un handle d'arrêt : le binaire
+/// principal appelle `shutdown()` sur SIGTERM pour refermer le port.
+pub async fn serve_with_shutdown(
+    directory: Arc<dyn Directory>,
+    config: LdapConfig,
+) -> std::io::Result<LdapServer> {
+    let listener = TcpListener::bind(config.bind).await?;
+    let addr = listener.local_addr()?;
+    tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute");
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let app = Arc::new(App::new(directory, config)?);
+    let done = tokio::spawn(accept_loop(listener, app, rx));
+    Ok(LdapServer { addr, shutdown, done })
+}
+
+/// Comme [`serve_tls`], avec handle d'arrêt (voir [`serve_with_shutdown`]).
+pub async fn serve_tls_with_shutdown(
+    directory: Arc<dyn Directory>,
+    config: LdapConfig,
+) -> std::io::Result<LdapServer> {
+    let acceptor = tls_acceptor(config.tls.as_ref().ok_or_else(|| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "serve_tls exige LdapConfig::tls (cert_path + key_path, PEM) : \
-             sans certificat, le serveur PLAIN se lance par serve()",
-        ));
-    };
-    let acceptor = tls_acceptor(tls)?;
+            "serve_tls_with_shutdown exige LdapConfig::tls (cert_path + key_path, PEM)",
+        )
+    })?)?;
     let listener = TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
     tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute (LDAPS)");
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
     let app = Arc::new(App::new(directory, config)?);
-    tokio::spawn(accept_loop_tls(listener, app, acceptor));
-    Ok(addr)
+    let done = tokio::spawn(accept_loop_tls(listener, app, acceptor, rx));
+    Ok(LdapServer { addr, shutdown, done })
 }
 
 /// Acceptor rustls depuis un couple cert+clé PEM : TLS serveur, sans
@@ -232,10 +310,36 @@ fn record_connection(app: &App) {
     }
 }
 
-async fn accept_loop(listener: TcpListener, app: Arc<App>) {
+/// A4 (exploitation) : attend l'ordre d'arrêt — le canal passe à `true`,
+/// ou son émetteur disparaît (processus qui se replie). N'appartient pas
+/// au handling des requêtes : c'est la seule clef de la boucle
+/// d'acceptation ci-dessous pour rendre le listener arrêtable.
+async fn shutdown_requested(mut shutdown: tokio::sync::watch::Receiver<bool>) -> bool {
     loop {
-        match listener.accept().await {
-            Ok((socket, _peer)) => {
+        if *shutdown.borrow_and_update() {
+            return true;
+        }
+        if shutdown.changed().await.is_err() {
+            return true;
+        }
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    app: Arc<App>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        // A4 : l'acceptation cède dès qu'un arrêt est demandé ; le
+        // listener est alors droppé => port refermé, aucune nouvelle
+        // connexion acceptée. Le handling des requêtes n'est pas touché.
+        let accepted = tokio::select! {
+            res = listener.accept() => Some(res),
+            _ = shutdown_requested(shutdown.clone()) => None,
+        };
+        match accepted {
+            Some(Ok((socket, _peer))) => {
                 // Pas de tampon Nagle sur les petites réponses LDAP
                 // (comme OpenDJ) : chaque réponse part dès qu'elle est
                 // prête, sans attendre l'ACK du segment précédent.
@@ -245,17 +349,31 @@ async fn accept_loop(listener: TcpListener, app: Arc<App>) {
                 let app = Arc::clone(&app);
                 tokio::spawn(handle_client(socket, app));
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(error = %err, "accept() LDAP");
+            }
+            None => {
+                tracing::info!("listener LDAP fermé : arrêt propre demandé");
+                break;
             }
         }
     }
 }
 
-async fn accept_loop_tls(listener: TcpListener, app: Arc<App>, acceptor: TlsAcceptor) {
+async fn accept_loop_tls(
+    listener: TcpListener,
+    app: Arc<App>,
+    acceptor: TlsAcceptor,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     loop {
-        match listener.accept().await {
-            Ok((socket, _peer)) => {
+        // A4 : voir accept_loop.
+        let accepted = tokio::select! {
+            res = listener.accept() => Some(res),
+            _ = shutdown_requested(shutdown.clone()) => None,
+        };
+        match accepted {
+            Some(Ok((socket, _peer))) => {
                 // Voir accept_loop : TCP_NODELAY dès le socket TCP,
                 // avant le handshake TLS.
                 let _ = socket.set_nodelay(true);
@@ -273,8 +391,12 @@ async fn accept_loop_tls(listener: TcpListener, app: Arc<App>, acceptor: TlsAcce
                     }
                 });
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(error = %err, "accept() LDAPS");
+            }
+            None => {
+                tracing::info!("listener LDAPS fermé : arrêt propre demandé");
+                break;
             }
         }
     }
@@ -366,6 +488,36 @@ where
 
 // ------------------------------------------------------------- primitives
 
+// ------------------------------------------------------- paged (RFC 2696)
+
+/// Magic des cookies de pagination : « LP » suivi de l'index de reprise
+/// (u64 big-endian). OPAQUE pour le client : toute autre séquence
+/// d'octets est refusée, jamais interprétée en silence (pas de page
+/// faussée sur un cookie forgé).
+const PAGED_COOKIE_MAGIC: [u8; 2] = *b"LP";
+
+fn encode_paged_cookie(offset: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PAGED_COOKIE_MAGIC.len() + 8);
+    out.extend_from_slice(&PAGED_COOKIE_MAGIC);
+    out.extend_from_slice(&(offset as u64).to_be_bytes());
+    out
+}
+
+/// Décode un cookie de pagination : vide = début (offset 0, RFC 2696),
+/// `None` = illisible (refus).
+fn decode_paged_cookie(cookie: &[u8]) -> Option<usize> {
+    if cookie.is_empty() {
+        return Some(0);
+    }
+    if cookie.len() != PAGED_COOKIE_MAGIC.len() + 8 {
+        return None;
+    }
+    let (magic, offset) = cookie.split_at(PAGED_COOKIE_MAGIC.len());
+    (magic == PAGED_COOKIE_MAGIC).then(|| {
+        u64::from_be_bytes(offset.try_into().expect("8 octets")) as usize
+    })
+}
+
 fn result(code: LdapResultCode, message: &str) -> LdapResult {
     LdapResult {
         code,
@@ -390,11 +542,11 @@ impl Session {
     /// Traite un message : renvoie les réponses à envoyer puis `true` si
     /// la session doit se fermer (UNBIND).
     async fn handle(&mut self, msg: LdapMsg) -> (Vec<LdapMsg>, bool) {
-        let LdapMsg { msgid, op, .. } = msg;
+        let LdapMsg { msgid, op, ctrl } = msg;
         match op {
             LdapOp::BindRequest(req) => (vec![self.do_bind(msgid, req).await], false),
             LdapOp::UnbindRequest => (vec![], true),
-            LdapOp::SearchRequest(req) => (self.do_search(msgid, req).await, false),
+            LdapOp::SearchRequest(req) => (self.do_search(msgid, req, ctrl).await, false),
             LdapOp::CompareRequest(req) => (vec![self.do_compare(msgid, req).await], false),
             // Vue en lecture seule : TOUTE écriture est refusée
             // (unwillingToPerform), bind ou pas.
@@ -508,14 +660,22 @@ impl Session {
         // Compte de service readonly : DN exact, mot de passe en temps constant.
         if self.app.readonly_match(&dn) {
             let dn = dn.expect("readonly_match garantit Some");
+            // A3 : DN verrouillé => même réponse qu'un échec ordinaire,
+            // sans même comparer (le lockout n'est jamais divulgué).
+            if self.app.lockout.is_locked(&dn) {
+                tracing::warn!(source = "ldap", dn = %dn, "bind readonly refusé : DN verrouillé (A3)");
+                return bind_response(msgid, LdapResultCode::InvalidCredentials, "");
+            }
             return if constant_time_eq(
                 self.app.config.readonly_password.as_bytes(),
                 pw.as_bytes(),
             ) {
+                self.app.lockout.record_success(&dn);
                 self.bound_dn = Some(dn.clone());
                 tracing::info!(source = "ldap", dn = %dn, "bind readonly réussi");
                 bind_response(msgid, LdapResultCode::Success, "")
             } else {
+                self.app.lockout.record_failure(&dn);
                 bind_response(msgid, LdapResultCode::InvalidCredentials, "")
             };
         }
@@ -527,16 +687,31 @@ impl Session {
         };
         match dn.classify(&self.app.base) {
             Target::User(user_name) => {
+                // A3 : DN verrouillé => refus IMMÉDIAT, indiscernable d'un
+                // échec ordinaire, et surtout SANS verify_bind : aucun
+                // argon2 exécuté, la base n'est même pas consultée. Le
+                // verrou protège le CPU ; le rejet n'écrit pas d'audit
+                // (aucune vérification de mot de passe n'a eu lieu).
+                if self.app.lockout.is_locked(&dn) {
+                    tracing::warn!(source = "ldap", dn = %dn, "bind refusé : DN verrouillé (A3)");
+                    return bind_response(msgid, LdapResultCode::InvalidCredentials, "");
+                }
                 match self.app.directory.verify_bind(&user_name, &pw).await {
                     // Le Core renvoie None pour : utilisateur inconnu, mot
                     // de passe erroné, compte inactif, compte sans mot de
                     // passe — indiscernables ici comme là-bas.
                     Ok(Some(_)) => {
+                        self.app.lockout.record_success(&dn);
                         tracing::info!(source = "ldap", dn = %dn, "bind utilisateur réussi");
                         self.bound_dn = Some(dn);
                         bind_response(msgid, LdapResultCode::Success, "")
                     }
-                    Ok(None) => bind_response(msgid, LdapResultCode::InvalidCredentials, ""),
+                    Ok(None) => {
+                        if self.app.lockout.record_failure(&dn) {
+                            tracing::warn!(source = "ldap", dn = %dn, "DN verrouillé par échecs répétés (A3)");
+                        }
+                        bind_response(msgid, LdapResultCode::InvalidCredentials, "")
+                    }
                     Err(err) => {
                         tracing::error!(error = %err, "verify_bind");
                         bind_response(msgid, internal(err).0, "erreur interne")
@@ -557,7 +732,103 @@ impl Session {
         }
     }
 
-    async fn do_search(&mut self, msgid: i32, req: LdapSearchRequest) -> Vec<LdapMsg> {
+    /// SearchResultDone PORTANT le contrôle paged (RFC 2696) : le client
+    /// y lit le cookie de la page suivante (vide = fin).
+    fn search_done_paged(
+        &self,
+        msgid: i32,
+        code: LdapResultCode,
+        message: &str,
+        cookie: Vec<u8>,
+    ) -> LdapMsg {
+        LdapMsg {
+            msgid,
+            op: LdapOp::SearchResultDone(result(code, message)),
+            // size = 0 : pas d'estimation de la taille totale (le
+            // protocole l'autorise, et nous n'en avons pas de bonne).
+            ctrl: vec![LdapControl::SimplePagedResults { size: 0, cookie }],
+        }
+    }
+
+    /// Recherche paginée (RFC 2696). La page REMPLACE `max_results` : le
+    /// client pagine légitimement au-delà de la limite serveur pour
+    /// énumérer toute la plage, page par page, dans l'ordre stable du
+    /// parcours (entrées statiques, puis utilisateurs et groupes dans
+    /// l'ordre du Core — ordre byte de l'index). Le cookie est SANS ÉTAT :
+    /// il encode l'index de reprise dans cet ordre ; une écriture entre
+    /// deux pages peut donc décaler la fin de l'énumération (choix
+    /// documenté — standard des cookies stateless, pas d'état serveur à
+    /// purger ni à faire expirer).
+    async fn do_search_paged(
+        &mut self,
+        msgid: i32,
+        req: LdapSearchRequest,
+        size: i64,
+        cookie: Vec<u8>,
+    ) -> Vec<LdapMsg> {
+        // size = 0 : sans cookie => paging sans page, comportement non
+        // paginé (contrat inchangé) ; avec cookie valide => abandon de
+        // l'énumération (RFC 2696 §2), page vide, cookie vide.
+        if size <= 0 {
+            if cookie.is_empty() {
+                return self.do_search_unpaged(msgid, req).await;
+            }
+            if decode_paged_cookie(&cookie).is_some() {
+                return vec![self.search_done_paged(msgid, LdapResultCode::Success, "", Vec::new())];
+            }
+            return vec![self.search_done(
+                msgid,
+                LdapResultCode::UnwillingToPerform,
+                "cookie de pagination invalide",
+            )];
+        }
+
+        let offset = match decode_paged_cookie(&cookie) {
+            Some(offset) => offset,
+            None => {
+                return vec![self.search_done(
+                    msgid,
+                    LdapResultCode::UnwillingToPerform,
+                    "cookie de pagination invalide",
+                )]
+            }
+        };
+        // Fenêtre [offset, offset + page] : on collecte jusqu'à la
+        // limite + 1 entrées — la surnuméraire prouve qu'il reste des
+        // résultats (même astuce que la troncature non paginée).
+        let page = size as usize;
+        let limit = offset.saturating_add(page);
+        let matched = match self.collect(&req, limit).await {
+            Ok(entries) => entries,
+            Err((code, message)) => return vec![self.search_done(msgid, code, message)],
+        };
+        let start = offset.min(matched.len());
+        let end = limit.min(matched.len());
+        let more = matched.len() > limit;
+        let mut msgs: Vec<LdapMsg> = matched[start..end]
+            .iter()
+            .map(|e| LdapMsg {
+                msgid,
+                op: LdapOp::SearchResultEntry(LdapSearchResultEntry {
+                    dn: e.dn.to_string(),
+                    attributes: e.select(&req.attrs, req.typesonly),
+                }),
+                ctrl: Vec::new(),
+            })
+            .collect();
+        // Cookie suivant : l'index de reprise consommé ; vide quand il
+        // ne reste rien (fin d'énumération côté client).
+        let next = if more { encode_paged_cookie(limit) } else { Vec::new() };
+        msgs.push(self.search_done_paged(msgid, LdapResultCode::Success, "", next));
+        msgs
+    }
+
+    async fn do_search(
+        &mut self,
+        msgid: i32,
+        req: LdapSearchRequest,
+        ctrl: Vec<LdapControl>,
+    ) -> Vec<LdapMsg> {
         if self.bound_dn.is_none() {
             return vec![self.search_done(
                 msgid,
@@ -579,6 +850,51 @@ impl Session {
                 "type de filtre non supporté (>=, <=, ~=, extensible)",
             )];
         }
+
+        // Contrôles (RFC 4511 §4.1.11) : Simple Paged Results (RFC 2696)
+        // est le seul supporté. Toute autre contrôle NON critique est
+        // ignorée (contrat figé : sans contrôle supporté, comportement
+        // inchangé) ; CRITIQUE et non supportée =>
+        // `unavailableCriticalExtension`. Le scan est O(contrôles),
+        // vide sur le chemin chaud sans contrôle.
+        let mut paged: Option<(i64, Vec<u8>)> = None;
+        for c in &ctrl {
+            match c {
+                LdapControl::SimplePagedResults { size, cookie } => {
+                    // Un seul contrôle de paging par message ; un second
+                    // est ignoré (comportement indéfini par la RFC 2696).
+                    if paged.is_none() {
+                        paged = Some((*size, cookie.clone()));
+                    }
+                }
+                LdapControl::Unknown { criticality: true, .. }
+                | LdapControl::SyncRequest { criticality: true, .. }
+                | LdapControl::ManageDsaIT { criticality: true }
+                | LdapControl::PasswordPolicyRequest { criticality: true }
+                | LdapControl::SearchOptions { criticality: true, .. }
+                | LdapControl::ShowDeleted { criticality: true }
+                | LdapControl::SdFlags { criticality: true, .. }
+                | LdapControl::ExtendedDn { criticality: true, .. } => {
+                    return vec![self.search_done(
+                        msgid,
+                        LdapResultCode::UnavailableCriticalExtension,
+                        "contrôle non supporté marqué critique",
+                    )];
+                }
+                // Non critique (ou codec sans criticalité) : ignoré.
+                _ => {}
+            }
+        }
+        if let Some((size, cookie)) = paged {
+            return self.do_search_paged(msgid, req, size, cookie).await;
+        }
+        self.do_search_unpaged(msgid, req).await
+    }
+
+    /// Recherche NON paginée (chemin historique, contrat figé) : limite
+    /// effective = min(max_results, sizeLimit client), troncaturée avec
+    /// `sizeLimitExceeded`.
+    async fn do_search_unpaged(&mut self, msgid: i32, req: LdapSearchRequest) -> Vec<LdapMsg> {
 
         // Limite effective : le plus petit de config.max_results et du
         // sizeLimit du client quand il est > 0 (RFC 4511 §4.5.1.3).
@@ -688,6 +1004,12 @@ impl Session {
                     push_static(&self.app.entries.groups, &mut out);
                     self.collect_groups(f, &prepared, limit, &mut out).await?;
                 }
+            },
+            // Entrée de schéma (RFC 4512 §4.2) : servie en scope base
+            // (et subtree : elle n'a pas d'enfant, scope one = rien).
+            Target::Subschema => match req.scope {
+                Base | Subtree | Children => push_static(&self.app.entries.subschema, &mut out),
+                OneLevel => {}
             },
             Target::User(user_name) => match req.scope {
                 // Un utilisateur n'a pas d'enfant : scope one = rien.
@@ -1050,6 +1372,7 @@ impl Session {
             Target::Base => Ok(Some(self.app.entries.base.clone())),
             Target::PeopleOu => Ok(Some(self.app.entries.people.clone())),
             Target::GroupsOu => Ok(Some(self.app.entries.groups.clone())),
+            Target::Subschema => Ok(Some(self.app.entries.subschema.clone())),
             Target::User(user_name) => {
                 let Some(user) = self.app.directory.get_user_by_user_name(user_name).await?
                 else {

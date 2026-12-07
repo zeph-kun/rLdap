@@ -1,0 +1,53 @@
+# ldap-scim.service — unité systemd du binaire unique (A4).
+#
+# Installation :
+#   sudo cp deploy/ldap-scim.service /etc/systemd/system/
+#   sudo EDITOR=vi systemctl edit ldap-scim   # ou créer l'EnvironmentFile
+#   # /etc/ldap-scim/env : secrets + configuration (chmod 600, root:root),
+#   #   DATABASE_URL=postgresql://ldap_scim:*****@db.internal:5432/ldap_scim
+#   #   SCIM_BEARER_TOKEN=*****
+#   #   LDAP_READONLY_PASSWORD=*****
+#   #   RUST_LOG=ldap_scim=info,tower_http=warn
+#   #   LOG_JSON=1
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ldap-scim
+#
+# Type=exec (et non notify) : le binaire n'intègre pas sd_notify ; exec
+# suffit — systemd considère l'unité partie dès que execve a réussi, la
+# sonde applicative est /healthz (et HEALTHCHECK côté Docker).
+[Unit]
+Description=ldap_scim : annuaire SCIM 2.0 + LDAP v3
+Documentation=file:///opt/ldap_scim/docs/PRA.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+# Secrets et configuration via fichier d'environnement (jamais du dépôt).
+EnvironmentFile=/etc/ldap-scim/env
+ExecStart=/opt/ldap_scim/bin/ldap_scim_server
+# Arrêt gracieux : SIGTERM -> drain SCIM (deadline 10 s) + fermeture des
+# listeners LDAP, sortie 0 ; délai de marge avant SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=2
+# Durcissement minimal exigé (A4) : le binaire ne fait aucun exec.
+NoNewPrivileges=true
+# Durcissement standard : ne lit que sa conf, n'écrit rien.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Compte dédié non privilégié.
+User=ldap-scim
+Group=ldap-scim
+AmbientCapabilities=
+CapabilityBoundingSet=
+# Fichier de configuration TOML éventuel (lecture seule) :
+# LDAP_SCIM_CONFIG est passé dans l'EnvironmentFile.
+
+[Install]
+WantedBy=multi-user.target

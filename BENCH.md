@@ -120,6 +120,14 @@ Aucune erreur côté ldap_scim sur les 4 modes (1,8 M opérations
 cumulées). Conclusion confirmée : **supérieur à OpenDJ sur tous les
 chemins de lecture**, dans le même rapport que le premier banc.
 
+Post-production-ready (pagination RFC 2696, sync multi-instances,
+lockout, watch NOTIFY actif) : égalité 98 000–125 000 op/s, sous-chaîne
+37 500–47 900, presence 5 300, bind 118 (argon2id), RSS 279 Mo —
+l'égalité/sous-chaîne restent dans le bruit de charge ambiant (load
+8–9 sur cette machine multifenêtre ; le bench A/B intercalé du
+changement pagination montre un delta nul), toujours ×3–4 devant
+OpenDJ.
+
 ## Limites
 
 - L'index RAM vit dans le processus : un redémarrage recharge tout

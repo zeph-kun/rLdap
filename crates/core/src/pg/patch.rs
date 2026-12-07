@@ -15,7 +15,7 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::PgDirectory;
-use super::write::{audit_write, hash_password, map_write_error, name_parts};
+use super::write::{audit_write, hash_password, map_write_error, name_parts, notify};
 
 /// Charge un état utilisateur depuis une ligne `users` (chargée sous verrou
 /// `FOR UPDATE` par `patch_user`). La sémantique des opérations vit dans
@@ -177,6 +177,8 @@ impl GroupState {
                 })),
             )
             .await?;
+            // A2 : l'annonce part avec l'écriture, dans la même transaction.
+            notify(&mut tx, "user", id, "upsert").await?;
         }
         tx.commit().await?;
         tracing::info!(
@@ -224,6 +226,8 @@ impl GroupState {
                 })),
             )
             .await?;
+            // A2 : l'annonce part avec l'écriture, dans la même transaction.
+            notify(&mut tx, "group", id, "upsert").await?;
         }
         tx.commit().await?;
         tracing::info!(

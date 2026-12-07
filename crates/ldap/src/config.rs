@@ -93,6 +93,15 @@ pub struct LdapConfig {
     pub max_filter_depth: usize,
     /// Compteurs incrémentés par la vue (M6) ; `None` = désactivé.
     pub metrics: Option<Arc<LdapMetrics>>,
+    /// A3 : échecs de bind tolérés (fenêtre glissante) avant lockout du
+    /// DN ; 0 = lockout désactivé (défaut 5, `LDAP_BIND_LOCKOUT_MAX`).
+    pub bind_lockout_max: u32,
+    /// A3 : fenêtre glissante des échecs, en secondes (défaut 60,
+    /// `LDAP_BIND_LOCKOUT_WINDOW_SECS`).
+    pub bind_lockout_window_secs: u64,
+    /// A3 : durée du lockout, en secondes (défaut 300,
+    /// `LDAP_BIND_LOCKOUT_SECONDS`).
+    pub bind_lockout_seconds: u64,
     /// LDAPS natif (M6, D5) ; `None` = serveur PLAIN (défaut).
     pub tls: Option<TlsConfig>,
 }
@@ -108,6 +117,9 @@ impl Default for LdapConfig {
             max_filter_depth: 10,
             metrics: None,
             tls: None,
+            bind_lockout_max: 5,
+            bind_lockout_window_secs: 60,
+            bind_lockout_seconds: 300,
         }
     }
 }

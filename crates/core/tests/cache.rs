@@ -21,7 +21,7 @@ use ldap_scim_core::cache::CachedDirectory;
 use ldap_scim_core::directory::{Directory, Page, PageReq, PgDirectory};
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
-use ldap_scim_core::model::{Email, GroupRef, MemberRef, PatchOp, User, UserInput};
+use ldap_scim_core::model::{Email, Group, GroupRef, MemberRef, PatchOp, User, UserInput};
 use ldap_scim_core::model::{GroupInput, Name};
 use serde_json::json;
 use sqlx::PgPool;
@@ -871,4 +871,77 @@ async fn steady_users(cache: &CachedDirectory) -> Vec<ldap_scim_core::model::Use
         );
     }
     out
+}
+
+// ------------------------------------------- 5. sw displayName : casse (RAM == PG)
+
+/// Le chemin rapide RAM `displayName sw "x"` doit avoir la MÊME sémantique
+/// que le SQL de référence (`lower(display_name) LIKE 'x%'`) : un préfixe
+/// en minuscules trouve des noms à casse mélangée. Régression piégée :
+/// l'index d'ordre est clé BRUTE (ordre octet), le préfixe lower() ne
+/// doit donc jamais le parcourir directement.
+#[tokio::test]
+async fn sw_displayname_insensible_a_la_casse_ram_et_pg_toujours_daccord() {
+    let _lock = locked().await;
+    let (pool, cache) = cache().await;
+    let pg = PgDirectory::new(pool.clone());
+
+    let tag = Uuid::new_v4().simple().to_string();
+    let prefix = format!("swcase{tag}");
+    let sw = ScimFilter::Sw(path("displayname"), ScimValue::Str(prefix.clone()));
+
+    // Casse mélangée sur le préfixe + un groupe hors plage.
+    let g1 = cache
+        .create_group(group_input(&format!("SwCase{tag}Alpha")))
+        .await
+        .unwrap();
+    let g2 = cache
+        .create_group(group_input(&format!("SWCASE{tag}Beta")))
+        .await
+        .unwrap();
+    let _other = cache
+        .create_group(group_input(&format!("Other{tag}Zulu")))
+        .await
+        .unwrap();
+
+    let ids_in = |page: &Page<Group>| -> Vec<Uuid> {
+        let mut v: Vec<Uuid> = page.items.iter().map(|g| g.id).collect();
+        v.sort();
+        v
+    };
+    let mut expected = vec![g1.id, g2.id];
+    expected.sort();
+
+    // Préfixe en MINUSCULES : les deux groupes, pas l'autre — et le RAM
+    // d'accord avec le PG (total_results compris).
+    let ram = cache.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
+    let sql = pg.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
+    assert_eq!(ids_in(&ram), expected, "RAM : préfixe minuscule trouve tout");
+    assert_eq!(ram.total_results, sql.total_results, "total RAM == total SQL");
+
+    // Préfixe en MAJUSCULES : même sémantique (lower des deux côtés).
+    let sw_upper = ScimFilter::Sw(
+        path("displayname"),
+        ScimValue::Str(prefix.to_uppercase()),
+    );
+    let ram = cache.list_groups_filtered(&sw_upper, PageReq::new(1, 1000)).await.unwrap();
+    assert_eq!(ids_in(&ram), expected, "RAM : préfixe majuscule trouve tout");
+
+    // Renommage de g1 : l'ancienne clé lower disparaît de la plage.
+    cache
+        .replace_group(g1.id, group_input(&format!("Renamed{tag}Alpha")))
+        .await
+        .unwrap();
+    let ram = cache.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
+    let sql = pg.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
+    assert_eq!(ids_in(&ram), vec![g2.id], "RAM : g1 renommé sort de la plage");
+    assert_eq!(ram.total_results, sql.total_results, "total RAM == total SQL après renommage");
+
+    // Suppression de g2 : plage vide.
+    cache.delete_group(g2.id).await.unwrap();
+    let ram = cache.list_groups_filtered(&sw, PageReq::new(1, 1000)).await.unwrap();
+    assert!(ram.items.is_empty() && ram.total_results == 0, "RAM : plage vide après delete");
+
+    cache.delete_group(g1.id).await.unwrap();
+    cache.delete_group(_other.id).await.unwrap();
 }

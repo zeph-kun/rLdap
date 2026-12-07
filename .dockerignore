@@ -1,0 +1,8 @@
+# Contexte de build Docker : le minimum requis pour compiler et rien d'autre.
+.git
+target
+backups
+docs
+*.md
+.env*
+docker-compose.yml

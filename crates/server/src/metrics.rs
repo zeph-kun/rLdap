@@ -113,18 +113,45 @@ async fn metrics_handler(State(metrics): State<Arc<Metrics>>) -> Response {
         .into_response()
 }
 
+// ------------------------------------------------------- A4 : santé ------
+
+/// Corps de `GET /healthz` : le contrat des probes docker/k8s est
+/// figé (A4) — 200 + ces trois champs, rien d'autre.
+#[derive(serde::Serialize)]
+struct Health {
+    status: &'static str,
+    uptime_secs: u64,
+    version: &'static str,
+}
+
+/// `GET /healthz` : SANS authentification (probe de démarrage/liveness :
+/// elle doit réussir avant tout secret échangé, et sans les divulguer —
+/// seul l'état du processus apparaît).
+async fn healthz(State(metrics): State<Arc<Metrics>>) -> axum::Json<Health> {
+    axum::Json(Health {
+        status: "ok",
+        uptime_secs: metrics.uptime_seconds(),
+        version: env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// Endpoints d'infrastructure : servis SANS Bearer et exclus du compteur
+/// applicatif `http_requests_total` (une probe toutes les 5 s ne doit pas
+/// polluer les métriques de la vue SCIM).
+const INFRA_ENDPOINTS: [&str; 2] = ["/metrics", "/healthz"];
+
 /// Middleware compteur : toute requête traitée par la vue SCIM incrémente
-/// `http_requests_total`. `/metrics` est exclu (endpoint
-/// d'infrastructure, il ne doit pas se compter lui-même à chaque scrape).
+/// `http_requests_total`. Les endpoints d'infrastructure
+/// ([`INFRA_ENDPOINTS`]) sont exclus.
 async fn count_http_requests(
     State(metrics): State<Arc<Metrics>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let is_metrics = req.uri().path() == "/metrics";
+    let is_infra = INFRA_ENDPOINTS.contains(&req.uri().path());
     let method = req.method().as_str().to_string();
     let response = next.run(req).await;
-    if !is_metrics {
+    if !is_infra {
         metrics.record_http(&method, response.status().as_u16());
     }
     response
@@ -142,10 +169,11 @@ pub fn http_app<D: Directory + 'static>(
     metrics: Arc<Metrics>,
 ) -> Router {
     let scim = ldap_scim_scim::router(dir, bearer_token);
-    let metrics_routes = Router::new()
+    let infra_routes = Router::new()
         .route("/metrics", get(metrics_handler))
+        .route("/healthz", get(healthz))
         .with_state(Arc::clone(&metrics));
-    scim.merge(metrics_routes)
+    scim.merge(infra_routes)
         .layer(axum::middleware::from_fn_with_state(
             metrics,
             count_http_requests,
@@ -305,5 +333,79 @@ mod tests {
         ));
         assert!(body.contains("ldap_binds_total{result=\"success\"} 1"));
         assert!(body.contains("ldap_connections_total 1"));
+    }
+
+    // ------------------------------------------------------------- /healthz
+
+    /// Décodage JSON du corps de /healthz.
+    async fn healthz_json(res: Response) -> serde_json::Value {
+        let text = body(res).await;
+        serde_json::from_str(&text).expect("corps JSON")
+    }
+
+    #[tokio::test]
+    async fn healthz_repond_200_sans_bearer_au_format_des_probes() {
+        let metrics = Arc::new(Metrics::new(Arc::new(LdapMetrics::new())));
+        let res = app(Arc::clone(&metrics))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Probe docker/k8s : pas de Bearer, réponse immédiate.
+        assert_eq!(res.status(), 200, "/healthz est SANS authentification");
+        let health = healthz_json(res).await;
+        assert_eq!(health["status"], "ok");
+        assert!(
+            health["uptime_secs"].is_u64(),
+            "uptime_secs est un entier : {health}"
+        );
+        assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn healthz_nest_pas_comptee_dans_http_requests_total() {
+        let metrics = Arc::new(Metrics::new(Arc::new(LdapMetrics::new())));
+        // Deux probes, puis une vraie requête SCIM (401 : sans token).
+        for _ in 0..2 {
+            app(Arc::clone(&metrics))
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/healthz")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let res = app(Arc::clone(&metrics))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/scim/v2/Users")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401);
+        let res = app(Arc::clone(&metrics))
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body(res).await;
+        // Seule la requête SCIM est comptée : les probes ne polluent pas
+        // le compteur applicatif.
+        assert!(body.contains(
+            "http_requests_total{view=\"scim\",method=\"GET\",status_code=\"401\"} 1"
+        ));
+        assert!(!body.contains("status_code=\"200\""), "aucune requête 200 SCIM n'a eu lieu : {body}");
     }
 }

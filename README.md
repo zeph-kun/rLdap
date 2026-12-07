@@ -108,6 +108,77 @@ scim_bearer_token = "…"          # secret : fichier hors du dépôt
 | `LDAP_BASE_DN` | racine de l'annuaire | `dc=example,dc=org` |
 | `LDAP_READONLY_DN` | DN du compte de service | `cn=readonly,dc=example,dc=org` |
 | `RUST_LOG` | filtre de logs `tracing` | `info` |
+| `LOG_JSON` | `1` => logs JSON pour les collecteurs (Loki/ELK) | désactivé |
+
+## Exploitation (production)
+
+### Santé : `GET /healthz`
+
+Probe liveness/readiness **sans authentification** (contrat figé), côté
+SCIM : 200 + `{"status":"ok","uptime_secs":N,"version":"..."}`. Prêt
+pour les probes Docker/Kubernetes et `systemd` :
+
+```bash
+curl -s http://localhost:8888/healthz
+# {"status":"ok","uptime_secs":42,"version":"0.1.0"}
+```
+
+### Arrêt gracieux
+
+`SIGTERM` (docker stop, systemctl stop, k8s) ou Ctrl-C : le drain SCIM
+laisse partir les requêtes en vol, les listeners LDAP/LDAPS referment
+leurs ports, le processus sort **code 0** — avec une deadline de 10 s :
+un client muet ne retient pas l'arrêt (au-delà, arrêt forcé, code 0
+quand même).
+
+```bash
+kill -TERM <pid>   # ou systemctl stop ldap-scim
+# logs : "SIGTERM reçu" -> "arrêt gracieux : drain des vues" -> "arrêt propre (code 0)"
+```
+
+### Logs
+
+`LOG_JSON=1` => une ligne JSON par événement (`tracing_subscriber`
+fmt json) ; par défaut le format texte lisible reste inchangé. Le filtre
+reste `RUST_LOG` (ex. `RUST_LOG=ldap_scim=info,tower_http=warn`).
+
+### Image Docker
+
+```bash
+docker build -t ldap_scim:latest .
+docker run -d --name ldap_scim \
+  -e DATABASE_URL=postgresql://ldap_scim:*****@db:5432/ldap_scim \
+  -e SCIM_BEARER_TOKEN=***** -e LDAP_READONLY_PASSWORD=***** \
+  -p 8888:8888 -p 1389:1389 -p 1636:1636 \
+  ldap_scim:latest
+```
+
+Multi-stage (builder `rust:1.85-slim`, runtime `debian:bookworm-slim`),
+compte non-root dédié, `HEALTHCHECK` sur `/healthz`, migrations
+embarquées dans le binaire, ports 8888 (SCIM) / 1389 (LDAP) / 1636
+(LDAPS). `SIGTERM` (docker stop) déclenche l'arrêt gracieux ci-dessus.
+
+### systemd
+
+`deploy/ldap-scim.service` : `EnvironmentFile` pour les secrets,
+`Restart=on-failure`, `NoNewPrivileges=true`, durcissement standard,
+arrêt gracieux par SIGTERM (`TimeoutStopSec=20` > drain 10 s).
+
+```bash
+sudo cp deploy/ldap-scim.service /etc/systemd/system/
+sudo $EDITOR /etc/ldap-scim/env        # secrets, chmod 600
+sudo systemctl daemon-reload && sudo systemctl enable --now ldap-scim
+```
+
+### Sauvegardes et PRA
+
+```bash
+BACKUP_DIR=/var/backups/ldap_scim ./scripts/backup.sh   # pg_dump custom, zstd, rétention 14
+```
+
+Procédure de restauration **pas à pas, testée réellement** (base
+jetable) : voir [docs/PRA.md](docs/PRA.md). RPO = fréquence du cron ;
+l'index RAM se reconstruit seul au démarrage.
 
 ## Exemples SCIM (vue HTTP)
 

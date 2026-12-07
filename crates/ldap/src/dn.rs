@@ -181,6 +181,12 @@ impl Dn {
         base.child("ou", "groups").child("cn", display_name)
     }
 
+    /// DN de l'entrée de schéma : `cn=Subschema,<base>` (RFC 4512 §4.2).
+    /// La valeur est celle publiée dans `subschemaSubentry` du root DSE.
+    pub fn subschema(base: &Dn) -> Self {
+        base.child("cn", "Subschema")
+    }
+
     /// Ce DN se termine-t-il exactement par les composants de `suffix` ?
     /// Attributs insensibles à la casse, valeurs exactes (règle M4).
     pub fn ends_with(&self, suffix: &Dn) -> bool {
@@ -217,6 +223,11 @@ impl Dn {
             0 => Target::Base,
             1 if self.rdns[0].attr == "ou" && self.rdns[0].value == "people" => Target::PeopleOu,
             1 if self.rdns[0].attr == "ou" && self.rdns[0].value == "groups" => Target::GroupsOu,
+            // Entrée de schéma (RFC 4512 §4.2) : la valeur exacte
+            // publiée dans `subschemaSubentry` du root DSE.
+            1 if self.rdns[0].attr == "cn" && self.rdns[0].value == "Subschema" => {
+                Target::Subschema
+            }
             2 if self.rdns[0].attr == "uid"
                 && self.rdns[1].attr == "ou"
                 && self.rdns[1].value == "people" =>
@@ -264,6 +275,8 @@ pub enum Target {
     User(String),
     /// `cn=<displayName>,ou=groups,<base>`.
     Group(String),
+    /// `cn=Subschema,<base>` : les définitions de schéma (RFC 4512).
+    Subschema,
     /// Aucune des ci-dessus.
     Unknown,
 }

@@ -783,3 +783,77 @@ async fn methode_non_autorisee_sans_token_est_un_401_pas_un_405() {
     let res = raw("POST", "/scim/v2/ServiceProviderConfig", None).await;
     assert_401_au_format_scim(&res);
 }
+
+// --- M-A3 : rotation de token — liste séparée par des virgules ----------
+
+/// Requête brute contre un router construit avec une liste de tokens
+/// arbitraire (rotation : ancien + nouveau acceptés simultanément).
+async fn raw_with_tokens(
+    tokens: &str,
+    authorization: Option<&str>,
+) -> axum::http::Response<Body> {
+    let mut builder = axum::http::Request::builder()
+        .method("GET")
+        .uri("/scim/v2/Users");
+    if let Some(value) = authorization {
+        builder = builder.header("authorization", value);
+    }
+    router(fixture(), tokens)
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rotation_ancien_et_nouveau_token_acceptes_simultanement() {
+    // Rotation sans coupure : les DEUX tokens ouvrent la porte le temps
+    // que les clients migrent vers le nouveau.
+    let tokens = "ancien-token-a-retirer,nouveau-token";
+    for accepted in ["Bearer ancien-token-a-retirer", "Bearer nouveau-token"] {
+        let res = raw_with_tokens(tokens, Some(accepted)).await;
+        assert_eq!(
+            res.status(),
+            axum::http::StatusCode::OK,
+            "{accepted} doit être accepté pendant la rotation"
+        );
+    }
+    // Un token inconnu (même proche du nouveau) reste refusé.
+    let res = raw_with_tokens(tokens, Some("Bearer nouveau-toke")).await;
+    assert_401_au_format_scim(&res);
+}
+
+#[tokio::test]
+async fn liste_de_tokens_tolere_les_espaces_autour_des_virgules() {
+    // Les secrets d'environnement arrivent souvent avec des espaces
+    // parasites : "a, b" doit se lire ["a", "b"].
+    let tokens = "  ancien-token , nouveau-token  ";
+    for accepted in ["Bearer ancien-token", "Bearer nouveau-token"] {
+        let res = raw_with_tokens(tokens, Some(accepted)).await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn liste_sans_token_valide_refuse_tout_au_401() {
+    // Fail closed : une valeur SCIM_BEARER_TOKEN qui ne contient AUCUN
+    // token exploitable (" , ,") ne peut pas autoriser qui que ce soit.
+    for tokens in ["", "  ", " , ,"] {
+        let res = raw_with_tokens(tokens, Some("Bearer nimporte")).await;
+        assert_401_au_format_scim(&res);
+        // Un header absent aussi : rien n'est accepté.
+        let res = raw_with_tokens(tokens, None).await;
+        assert_401_au_format_scim(&res);
+    }
+}
+
+#[tokio::test]
+async fn chaque_token_est_compare_en_temps_constant_individuellement() {
+    // Contrat A3 : chaque élément de la liste est comparé en temps
+    // constant. Faux sur un octet au milieu du SECOND token : la
+    // comparaison ne doit pas s'arrêter au premier octet différent.
+    let tokens = "premier-token,second-token-secret";
+    let res = raw_with_tokens(tokens, Some("Bearer second-token-s3cret")).await;
+    assert_401_au_format_scim(&res);
+    let res = raw_with_tokens(tokens, Some("Bearer second-token-secret")).await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+}

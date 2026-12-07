@@ -204,12 +204,91 @@ Consignés à la fin du projet, après revue :
 - LDAPS écoute par défaut sur 1636 en dev (D5 vise 636) : 636 est un port privilégié ; configurable via `LDAP_TLS_BIND`.
 - La limite de taille des messages LDAP (M4) est celle du codec `ldap3_proto` (32 Kio BER), non configurable.
 - `compare` LDAP (RFC 4511 §4.10) est implémenté bien qu'hors du texte de M4 (lecture pure).
+- Un groupe vide omet `member` (D3) : un `groupOfNames` strict l'exigerait (écart RFC assumé).
+- Les lectures sont servies par un index en RAM (`CachedDirectory`, voir BENCH.md) maintenu en write-through : la cohérence suppose que toutes les écritures passent par ce processus unique — vrai dans l'architecture (LDAP en lecture seule, SCIM seule voie d'écriture). **Levé en production-ready (voir « Multi-instance » ci-dessous).**
+
+## Production-ready (2026-12-07) : décisions et écarts consignés
+
+Quatre chantiers intégrés (A1 pagination LDAP, A2 sync multi-instances,
+A3 durcissement, A4 exploitation), 358 tests verts.
+
+### Multi-instance (levée de l'invariant « processus unique »)
+
+Plusieurs instances derrière un load-balancer, synchronisées en temps réel
+via PostgreSQL : chaque écriture commitée émet `pg_notify` sur le canal
+`ldap_scim_cache` (payload `{"kind","id","op"}`) **dans la même
+transaction** ; chaque instance écoute (`CachedDirectory::watch`) et met
+à jour son index de manière ciblée (relecture par id — un événement est
+un pointeur d'invalidation, pas un transport de valeur).
+
+- **Ordre non garanti** entre sessions (NOTIFY inter-sessions) :
+  convergent par construction — rejouer/doubler/perdre l'ordre converge
+  toujours vers l'état courant de la ligne (testé).
+- **Branchement sans trou** : `watch()` fait LISTEN puis snapshot ; une
+  instance démarrant en retard est resynchronisée par son eager load.
+- **Latence mesurée** : ~1–6 ms (médiane 1,35 ms).
+- **Fenêtre d'incohérence** (~1–6 ms par écriture distante) : modèle
+  lecture-échelonnée ; pour du read-your-writes strict, sticky routing
+  au load-balancer (non implémenté, décision d'architecture à prendre).
+- Un échec de relecture (3 essais) laisse l'entrée périmée jusqu'au
+  prochain événement la concernant ; loggé en warning.
+
+### Pagination LDAP (RFC 2696) et schéma
+
+- `Simple Paged Results` (1.2.840.113556.1.4.319) annoncé dans le root
+  DSE, `cn=Subschema` publié (`subschemaSubentry`).
+- Cookie **sans état** (offset de reprise encodé) : rien à purger ni
+  expirer, cohérent multi-process ; en contrepartie une écriture entre
+  deux pages peut décaler l'ensemble énuméré (comportement standard des
+  cookies stateless), et un cookie n'est pas lié à sa recherche (la RFC
+  ne l'exige pas).
+- En paginé, la taille de page remplace `max_results` (le client
+  énumère au-delà) ; `sizeLimit` ignoré en paginé (RFC 2696 recommande
+  de ne pas envoyer les deux).
+- `cn=Subschema` n'entre pas dans les scans subtree du suffixe (comme
+  le root DSE) : accessible par son DN.
+- Criticalité : le codec `ldap3_proto` ne l'expose pas pour certains
+  contrôles typés — traités non critiques ; un contrôle inconnu
+  critique renvoie `unavailableCriticalExtension`.
+
+### Durcissement
+
+- **Lockout du bind** (`LDAP_BIND_LOCKOUT_*`) : état en RAM, par DN
+  exact, par instance — en multi-instance le budget d'échecs est
+  multiplié par le nombre d'instances (écart assumé ; option état
+  partagé PG plus tard). Réponse identique à un échec ordinaire (le
+  lockout n'est pas divulgué) mais latence différente (µs vs ~50 ms
+  argon2) : choix assumé, la protection CPU prime. Les rejets verrouillés
+  d'utilisateurs ne passent pas par `verify_bind` donc ne produisent
+  aucune ligne d'audit (logs + `ldap_binds_total{result=failure}`) ;
+  le compte readonly reste audité. Table plafonnée (65 536 DN), fail-open
+  au-delà (borne la RAM contre les bombardements de DN distincts).
+- **Tokens SCIM** : `SCIM_BEARER_TOKEN` accepte une liste (rotation sans
+  coupure, fail-closed si vide) ; la comparaison en temps constant par
+  élément révèle l'*indice* du token qui matche — tous publics
+  (configuration), écart nul en pratique.
+- **Rétention d'audit** (`AUDIT_RETENTION_DAYS`, 90) : purge par
+  processus en lots bornés, idempotente (multi-instance = purges
+  doublées sans effet).
+
+### Exploitation
+
+- `/healthz` sans authentification (probe d'infrastructure, comme
+  `/metrics`) ; jamais de secret ni d'accès base dans la réponse.
+- **Drain asymétrique** à l'arrêt (SIGTERM) : SCIM drainé (deadline
+  10 s), listeners LDAP refermés sans traquer les sessions établies —
+  les clients LDAP réessaient ; comportement des annuaires en arrêt.
+- systemd `Type=exec` (pas de sd_notify) ; sonde applicative `/healthz`.
+- Image builder Docker `rust:1.99` : le `Cargo.lock` verrouillé ne
+  compile plus sur le plancher `rust-version = 1.85` (let-chains,
+  `ar_archive_writer`) — le plancher workspace reste 1.85, l'image de
+  build suit le toolchain qui compile le lock.
+- Sauvegardes `pg_dump -Fc` : les dumps contiennent les hashs argon2 —
+  répertoires de sauvegarde aussi sensibles que la base (cf. docs/PRA.md).
 
 ## Critères [humain] vérifiés
 
 - **M4** — vérifié le 2026-10-13 avec les outils OpenLDAP 2.7.2 (paquet Arch `openldap`) contre le serveur réel : `ldapwhoami` en bind utilisateur (créé par SCIM) et bind readonly ; `ldapsearch` en scopes base (root DSE), one (`ou=people`), sub, filtres égalité / sous-chaîne / composé `(&(objectClass=groupOfNames)(member=…))`, attributs opérationnels (`entryUUID`, `pwdAccountLockedTime`) ; `ldapadd` refusé (53 `unwillingToPerform`) ; bind à mot de passe vide refusé (53).
-- Un groupe vide omet `member` (D3) : un `groupOfNames` strict l'exigerait (écart RFC assumé).
-- Les lectures sont servies par un index en RAM (`CachedDirectory`, voir BENCH.md) maintenu en write-through : la cohérence suppose que toutes les écritures passent par ce processus unique — vrai dans l'architecture (LDAP en lecture seule, SCIM seule voie d'écriture).
 
 ## Décisions
 
