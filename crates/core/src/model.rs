@@ -16,6 +16,7 @@ pub const ENTERPRISE_USER_SCHEMA: &str =
     "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Name {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatted: Option<String>,
@@ -26,6 +27,7 @@ pub struct Name {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Email {
     pub value: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,6 +38,7 @@ pub struct Email {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ManagerRef {
     pub value: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +47,7 @@ pub struct ManagerRef {
 
 /// Extension `EnterpriseUser` (RFC 7643 §4.3).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct EnterpriseUser {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub employee_number: Option<String>,
@@ -55,6 +59,7 @@ pub struct EnterpriseUser {
 
 /// Référence à un groupe depuis un utilisateur (`User.groups`, lecture seule).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupRef {
     pub value: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +71,7 @@ pub struct GroupRef {
 
 /// Référence à un membre depuis un groupe (`Group.members`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct MemberRef {
     pub value: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,17 +82,17 @@ pub struct MemberRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Meta {
-    #[serde(rename = "resourceType")]
     pub resource_type: String,
     pub created: DateTime<Utc>,
-    #[serde(rename = "lastModified")]
     pub last_modified: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct User {
     pub id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,17 +109,19 @@ pub struct User {
     /// Lecture seule : dérivée de `Group.members`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<GroupRef>,
+    /// Sérialisée sous la clé URN de l'extension (RFC 7643 §6).
+    #[serde(rename = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enterprise: Option<EnterpriseUser>,
     pub meta: Meta,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Group {
     pub id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
-    #[serde(rename = "displayName")]
     pub display_name: String,
     /// L'appartenance se modifie ici (et uniquement ici).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
