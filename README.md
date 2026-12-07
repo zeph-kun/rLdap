@@ -279,6 +279,22 @@ Groupe : `cn=<displayName>,ou=groups,` — classes `groupOfNames`,
 | `Group.members[].value` | `member` (DN) |
 | (aucun) | `uidNumber`, `gidNumber`, `homeDirectory` : attribués par le Core, persistés, stables |
 
+## Performance
+
+L'annuaire sert ses lectures depuis un **index en RAM**
+(`CachedDirectory` : B-tree `uid`/`cn`, HashMap par id, index inverse
+d'appartenance), chargé au démarrage et maintenu à chaque écriture
+(write-through) — PostgreSQL reste la source de vérité. Mesuré contre
+OpenDJ (Java) sur 10 000 utilisateurs, même machine (détails et
+reproduction dans [BENCH.md](BENCH.md)) :
+
+| Opération | ldap_scim | OpenDJ 5.2 |
+|---|---|---|
+| Recherche `(uid=X)` | ~87 000-127 000 op/s | 27 500-39 800 op/s |
+| Sous-chaîne `(uid=X*)` | ~33 200 op/s | ~410 op/s |
+| Presence `(objectClass=…)` | ~4 650 op/s | refusée (non indexée) |
+| Mémoire | 261 Mo | 649 Mo |
+
 ## Tests
 
 ```bash

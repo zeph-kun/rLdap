@@ -209,6 +209,7 @@ Consignés à la fin du projet, après revue :
 
 - **M4** — vérifié le 2026-10-13 avec les outils OpenLDAP 2.7.2 (paquet Arch `openldap`) contre le serveur réel : `ldapwhoami` en bind utilisateur (créé par SCIM) et bind readonly ; `ldapsearch` en scopes base (root DSE), one (`ou=people`), sub, filtres égalité / sous-chaîne / composé `(&(objectClass=groupOfNames)(member=…))`, attributs opérationnels (`entryUUID`, `pwdAccountLockedTime`) ; `ldapadd` refusé (53 `unwillingToPerform`) ; bind à mot de passe vide refusé (53).
 - Un groupe vide omet `member` (D3) : un `groupOfNames` strict l'exigerait (écart RFC assumé).
+- Les lectures sont servies par un index en RAM (`CachedDirectory`, voir BENCH.md) maintenu en write-through : la cohérence suppose que toutes les écritures passent par ce processus unique — vrai dans l'architecture (LDAP en lecture seule, SCIM seule voie d'écriture).
 
 ## Décisions
 
