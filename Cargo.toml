@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/scim",
+    "crates/ldap",
+    "crates/server",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+ldap_scim_core = { path = "crates/core" }
+ldap_scim_scim = { path = "crates/scim" }
+ldap_scim_ldap = { path = "crates/ldap" }
+tokio = { version = "1", features = ["full"] }
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+async-trait = "0.1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower = "0.5"
+http-body-util = "0.1"
+pest = "2"
+pest_derive = "2"
+argon2 = "0.5"
+ldap3_proto = "0.7"
+ldap3 = "0.11"
+rand = "0.9"

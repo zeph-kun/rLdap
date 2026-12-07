@@ -1,0 +1,23 @@
+[package]
+name = "ldap_scim_server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ldap_scim_server"
+path = "src/main.rs"
+
+[dependencies]
+ldap_scim_core = { workspace = true }
+ldap_scim_scim = { workspace = true }
+ldap_scim_ldap = { workspace = true }
+tokio = { workspace = true }
+sqlx = { workspace = true }
+axum = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
