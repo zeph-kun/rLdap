@@ -96,6 +96,30 @@ Pour OpenDJ : `openidentityplatform/opendj` (port 2389), `import-ldif`
 de 10 000 entrées équivalentes, mêmes commandes avec
 `--host ldap://127.0.0.1:2389 --pw robench123` et `--warmup 4` (JIT).
 
+## Revalidation (2026-12-07, head-to-head frais)
+
+Rejoué de zéro : OpenDJ re-installé depuis l'image officielle
+(`openidentityplatform/opendj`, config par défaut, `import-ldif` de
+10 004 entrées équivalentes), 10 000 `benchuser` re-peuplés côté
+ldap_scim, même client, même machine, 12 workers, 10 s de mesure
+(warmup 2 s ldap_scim / 4 s OpenDJ pour le JIT).
+
+| Mesure | **ldap_scim** | **OpenDJ 5.2 (frais)** | Ratio |
+|---|---|---|---|
+| Égalité `(uid=X)` | **130 687 op/s** | 29 411 op/s | **×4,4** |
+| Sous-chaîne `(uid=X*)` | **47 899 op/s** | 434 op/s | **×110** |
+| Presence `(objectClass=inetOrgPerson)` | **4 979 op/s** | refusée (rc 50 : non indexée) | servi vs refusé |
+| Bind | 116 op/s (argon2id) | 1 488 op/s (comparaison texte en clair*) | voir note |
+| Mémoire résidente sous charge | **266 Mo** | 792 Mo | **×3 plus léger** |
+
+\* import LDIF `userPassword` en clair : bind OpenDJ par simple
+comparaison, son chemin le plus favorable — et pourtant l'écart reste
+expliqué par le KDF (argon2id ~19 MiB/vérif), pas par le langage.
+
+Aucune erreur côté ldap_scim sur les 4 modes (1,8 M opérations
+cumulées). Conclusion confirmée : **supérieur à OpenDJ sur tous les
+chemins de lecture**, dans le même rapport que le premier banc.
+
 ## Limites
 
 - L'index RAM vit dans le processus : un redémarrage recharge tout
