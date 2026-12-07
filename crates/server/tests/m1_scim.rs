@@ -57,9 +57,10 @@ async fn service_provider_config_a_la_forme_exige() {
         json["schemas"][0],
         "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"
     );
-    // N'annonce que des capacités non implémentées en M1.
-    assert_eq!(json["patch"]["supported"], false);
-    assert_eq!(json["filter"]["supported"], false);
+    // N'annonce QUE les capacités implémentées (invariant SPEC.md) :
+    // bulk n'est pas implémenté ; patch et filter le sont depuis M2.
+    assert_eq!(json["patch"]["supported"], true);
+    assert_eq!(json["filter"]["supported"], true);
     assert_eq!(json["bulk"]["supported"], false);
 }
 

@@ -10,10 +10,10 @@ use crate::error::DirectoryError;
 use crate::filter::{AttrPath, ScimFilter, ScimValue};
 use crate::model::{
     Email, EnterpriseUser, Group, GroupInput, GroupRef, ManagerRef, MemberRef, Meta, Name,
-    PatchOp, User, UserInput,
+    PatchOp, PosixAccount, User, UserInput,
 };
 use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHasher, SaltString};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
@@ -1622,5 +1622,117 @@ impl Directory for PgDirectory {
         }
         tracing::info!(resource = "Group", id = %id, operation = "delete", "groupe supprimé");
         Ok(())
+    }
+
+    // --- M4 : vue LDAP ---------------------------------------------------
+
+    async fn get_user_by_user_name(
+        &self,
+        user_name: &str,
+    ) -> Result<Option<User>, DirectoryError> {
+        // `userName` unique insensible à la casse (invariant) : lower() = lower($1).
+        let row = sqlx::query(&format!(
+            "SELECT {USER_COLUMNS} FROM users u \
+             LEFT JOIN users m ON m.id = u.manager_id \
+             WHERE lower(u.user_name) = lower($1)"
+        ))
+        .bind(user_name)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: Uuid = row.get("id");
+
+        // User.groups : lecture seule, dérivée de Group.members (invariant).
+        let groups = sqlx::query(
+            "SELECT g.id, g.display_name \
+             FROM memberships m JOIN groups g ON g.id = m.group_id \
+             WHERE m.user_id = $1 ORDER BY g.display_name",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let groups: Vec<GroupRef> = groups
+            .iter()
+            .map(|r| GroupRef {
+                value: r.get("id"),
+                display: Some(r.get("display_name")),
+                ref_: None,
+            })
+            .collect();
+
+        Ok(Some(user_from_row(&row, groups)))
+    }
+
+    async fn get_posix_account(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<PosixAccount>, DirectoryError> {
+        let row = sqlx::query(
+            "SELECT uid_number, gid_number, home_directory FROM users WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        // Attributs POSIX attribués par le Core à la création : si la ligne
+        // n'en a pas (seed manuel sans numéros), il n'y a rien à exposer.
+        let uid_number: Option<i32> = row.get("uid_number");
+        let gid_number: Option<i32> = row.get("gid_number");
+        Ok(match (uid_number, gid_number) {
+            (Some(uid), Some(gid)) => Some(PosixAccount {
+                uid_number: i64::from(uid),
+                gid_number: i64::from(gid),
+                home_directory: row.get("home_directory"),
+            }),
+            _ => None,
+        })
+    }
+
+    async fn verify_bind(
+        &self,
+        user_name: &str,
+        password: &str,
+    ) -> Result<Option<User>, DirectoryError> {
+        // Mot de passe vide : refus sans consultation de la base.
+        if password.is_empty() {
+            return Ok(None);
+        }
+        // Une seule requête : utilisateur (insensible à la casse) + état +
+        // hash. Toutes les issues suivantes renvoient le même `None` sans
+        // distinction : utilisateur inconnu, compte inactif, hash absent,
+        // hash illisible ou mot de passe erroné — rien n'est divulgué.
+        let row = sqlx::query(
+            "SELECT id, active, password_hash FROM users \
+             WHERE lower(user_name) = lower($1)",
+        )
+        .bind(user_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: Uuid = row.get("id");
+        if !row.get::<bool, _>("active") {
+            return Ok(None);
+        }
+        let hash: Option<String> = row.get("password_hash");
+        let Some(hash) = hash else {
+            return Ok(None);
+        };
+        let Ok(parsed) = PasswordHash::new(&hash) else {
+            return Ok(None);
+        };
+        if Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        Ok(self.get_user(id).await?)
     }
 }

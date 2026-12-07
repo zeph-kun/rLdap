@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use ldap_scim_core::Directory;
 
 use crate::defs;
 use crate::error::{scim_json, ScimError};
+use crate::payload;
 
 /// État partagé par les handlers : uniquement le seam. `Clone` bon marché
 /// (un `Arc`), exigé par l'extraction `State` d'axum.
@@ -34,10 +35,10 @@ pub fn router<D: Directory + 'static>(dir: D) -> Router {
         .route("/scim/v2/ServiceProviderConfig", get(service_provider_config))
         .route("/scim/v2/ResourceTypes", get(resource_types))
         .route("/scim/v2/Schemas", get(schemas))
-        .route("/scim/v2/Users", get(list_users))
-        .route("/scim/v2/Users/{id}", get(get_user))
-        .route("/scim/v2/Groups", get(list_groups))
-        .route("/scim/v2/Groups/{id}", get(get_group))
+        .route("/scim/v2/Users", get(list_users).post(create_user))
+        .route("/scim/v2/Users/{id}", get(get_user).put(replace_user).delete(delete_user).patch(patch_user))
+        .route("/scim/v2/Groups", get(list_groups).post(create_group))
+        .route("/scim/v2/Groups/{id}", get(get_group).put(replace_group).delete(delete_group).patch(patch_group))
         // Erreurs d'axum elles-mêmes au format SCIM : route inconnue (404)
         // et méthode non autorisée (405). Sans cela, axum renvoie un corps
         // vide hors format.
@@ -74,36 +75,78 @@ async fn schemas() -> Response {
     )
 }
 
-// --- Pagination (RFC 7644 §3.4.2.3) -------------------------------------
+// --- Pagination + filtrage (RFC 7644 §3.4.2) ------------------------------
+
+/// Décodage percent minimal (`%XX` uniquement ; `+` reste un plus
+/// littéral : les filtres SCIM sont envoyés `%20` par les IdP, et un `+`
+/// dans une valeur de filtre est un caractère, pas un espace).
+fn percent_decode(raw: &str) -> Result<String, ScimError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            match hex {
+                Some(b) => {
+                    out.push(b);
+                    i += 3;
+                }
+                None => {
+                    return Err(ScimError::invalid_filter(format!(
+                        "malformed percent-encoding in query: {raw:?}"
+                    )))
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ScimError::invalid_filter("query is not valid UTF-8"))
+}
+
+/// Paramètres de la query string, clés en minuscules (les noms sont
+/// insensibles à la casse, RFC 7644 §3.4.2.2) et valeurs décodées.
+fn query_params(query: Option<&str>) -> Result<Vec<(String, String)>, ScimError> {
+    let mut params = Vec::new();
+    for pair in query.unwrap_or("").split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        params.push((percent_decode(key)?.to_ascii_lowercase(), percent_decode(value)?));
+    }
+    Ok(params)
+}
 
 /// Paramètres de pagination normalisés : `startIndex` base 1, `count`
-/// plafonné au `maxResults` annoncé. Les noms de paramètres sont
-/// insensibles à la casse.
+/// plafonné au `maxResults` annoncé.
 struct Pagination {
     start_index: i64,
     count: i64,
 }
 
-fn parse_pagination(query: Option<&str>) -> Result<Pagination, ScimError> {
-    let (mut start, mut count) = (None, None);
-    for pair in query.unwrap_or("").split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match key.to_ascii_lowercase().as_str() {
-            "startindex" => start = Some(value),
-            "count" => count = Some(value),
-            _ => {}
-        }
-    }
+fn parse_pagination(params: &[(String, String)]) -> Result<Pagination, ScimError> {
+    let get = |key: &str| {
+        params
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .next_back()
+    };
     // Décision M1 : un startIndex non entier est une erreur de filtre ;
     // un startIndex < 1 est clampé à 1 (la RFC ne fixe rien).
-    let start_index = match start {
+    let start_index = match get("startindex") {
         None => 1,
         Some(v) => v.parse().map_err(|_| {
             ScimError::invalid_filter(format!("startIndex is not an integer: {v:?}"))
         })?,
     }
     .max(1);
-    let count = match count {
+    let count = match get("count") {
         None => defs::DEFAULT_COUNT,
         Some(v) => v
             .parse::<i64>()
@@ -113,6 +156,24 @@ fn parse_pagination(query: Option<&str>) -> Result<Pagination, ScimError> {
             .clamp(0, defs::MAX_RESULTS),
     };
     Ok(Pagination { start_index, count })
+}
+
+/// Paramètre `filter` : parsé par le parser du Core (grammaire pest) ;
+/// invalide → 400 `invalidFilter` (RFC 7644 §3.4.2.2 / §3.12).
+fn parse_scim_filter(
+    params: &[(String, String)],
+) -> Result<Option<ldap_scim_core::ScimFilter>, ScimError> {
+    match params
+        .iter()
+        .filter(|(k, _)| k == "filter")
+        .map(|(_, v)| v.as_str())
+        .next_back()
+    {
+        None => Ok(None),
+        Some(raw) => ldap_scim_core::filter::parse_filter(raw)
+            .map(Some)
+            .map_err(|e| ScimError::invalid_filter(format!("invalid filter: {e}"))),
+    }
 }
 
 /// `meta.location` : reconstruit depuis le header Host de la requête
@@ -159,11 +220,21 @@ async fn list_users<D: Directory>(
     RawQuery(query): RawQuery,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ScimError> {
-    let page = parse_pagination(query.as_deref())?;
-    let result = state
-        .dir
-        .list_users(ldap_scim_core::PageReq::new(page.start_index, page.count))
-        .await?;
+    let params = query_params(query.as_deref())?;
+    let page = parse_pagination(&params)?;
+    let filter = parse_scim_filter(&params)?;
+    // Erreur PENDANT l'évaluation (attribut inconnu) → invalidFilter.
+    let result = match &filter {
+        Some(f) => state
+            .dir
+            .list_users_filtered(f, ldap_scim_core::PageReq::new(page.start_index, page.count))
+            .await
+            .map_err(crate::error::filter_error)?,
+        None => state
+            .dir
+            .list_users(ldap_scim_core::PageReq::new(page.start_index, page.count))
+            .await?,
+    };
     let items = result
         .items
         .into_iter()
@@ -214,11 +285,20 @@ async fn list_groups<D: Directory>(
     RawQuery(query): RawQuery,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ScimError> {
-    let page = parse_pagination(query.as_deref())?;
-    let result = state
-        .dir
-        .list_groups(ldap_scim_core::PageReq::new(page.start_index, page.count))
-        .await?;
+    let params = query_params(query.as_deref())?;
+    let page = parse_pagination(&params)?;
+    let filter = parse_scim_filter(&params)?;
+    let result = match &filter {
+        Some(f) => state
+            .dir
+            .list_groups_filtered(f, ldap_scim_core::PageReq::new(page.start_index, page.count))
+            .await
+            .map_err(crate::error::filter_error)?,
+        None => state
+            .dir
+            .list_groups(ldap_scim_core::PageReq::new(page.start_index, page.count))
+            .await?,
+    };
     let items = result
         .items
         .into_iter()
@@ -250,6 +330,156 @@ async fn get_group<D: Directory>(
         }
         None => Err(ScimError::not_found(format!("Group {id} not found."))),
     }
+}
+
+// --- Écritures (RFC 7644 §3.3, §3.5.1, §3.5.2, §3.6) ---------------------
+
+/// Corps brut → JSON à clés normalisées (RFC 7643 §2.1 : noms
+/// d'attributs insensibles à la casse).
+fn normalized_body(bytes: &axum::body::Bytes) -> Result<serde_json::Value, ScimError> {
+    let mut json = payload::parse_json(bytes)?;
+    payload::normalize_keys(&mut json);
+    Ok(json)
+}
+
+/// Id de chemin : un id qui n'est pas un UUID est une valeur invalide,
+/// pas un 404 (le client a mal formé sa requête).
+fn path_id(raw: String, kind: &str) -> Result<uuid::Uuid, ScimError> {
+    uuid::Uuid::parse_str(&raw)
+        .map_err(|_| ScimError::invalid_value(format!("Invalid {kind} id: {raw}")))
+}
+
+/// Réponse 201 : la ressource créée + header `Location` (RFC 7644 §3.3,
+/// URL absolue quand le header Host est connu).
+fn created(headers: &axum::http::HeaderMap, location: String, body: impl serde::Serialize) -> Result<Response, ScimError> {
+    let mut res = scim_json(StatusCode::CREATED, body);
+    let value = axum::http::HeaderValue::from_str(&location)
+        .map_err(|_| ScimError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid location"))?;
+    res.headers_mut().insert(axum::http::header::LOCATION, value);
+    let _ = headers;
+    Ok(res)
+}
+
+async fn create_user<D: Directory>(
+    State(state): State<ScimState<D>>,
+    headers: axum::http::HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Response, ScimError> {
+    let input = payload::UserPayload::from_normalized(&normalized_body(&bytes)?)?
+        .into_input()?;
+    let user = state.dir.create_user(input).await?;
+    let loc = user_location(&headers, &user.id);
+    let mut user = user;
+    user.meta.location = Some(loc.clone());
+    tracing::info!(resource = "User", id = %user.id, source = "scim", "POST /Users");
+    created(&headers, loc, UserEnvelope::new(user))
+}
+
+async fn create_group<D: Directory>(
+    State(state): State<ScimState<D>>,
+    headers: axum::http::HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Response, ScimError> {
+    let input = payload::GroupPayload::from_normalized(&normalized_body(&bytes)?)?
+        .into_input()?;
+    let group = state.dir.create_group(input).await?;
+    let loc = group_location(&headers, &group.id);
+    let mut group = group;
+    group.meta.location = Some(loc.clone());
+    tracing::info!(resource = "Group", id = %group.id, source = "scim", "POST /Groups");
+    created(&headers, loc, GroupEnvelope { schemas: vec![defs::URN_GROUP], group })
+}
+
+async fn replace_user<D: Directory>(
+    State(state): State<ScimState<D>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Response, ScimError> {
+    let id = path_id(id, "User")?;
+    let input = payload::UserPayload::from_normalized(&normalized_body(&bytes)?)?
+        .into_input()?;
+    let mut user = state.dir.replace_user(id, input).await?;
+    tracing::info!(resource = "User", id = %user.id, source = "scim", "PUT /Users");
+    user.meta.location = Some(user_location(&headers, &user.id));
+    Ok(scim_json(StatusCode::OK, UserEnvelope::new(user)))
+}
+
+async fn replace_group<D: Directory>(
+    State(state): State<ScimState<D>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Response, ScimError> {
+    let id = path_id(id, "Group")?;
+    let input = payload::GroupPayload::from_normalized(&normalized_body(&bytes)?)?
+        .into_input()?;
+    let mut group = state.dir.replace_group(id, input).await?;
+    tracing::info!(resource = "Group", id = %group.id, source = "scim", "PUT /Groups");
+    group.meta.location = Some(group_location(&headers, &group.id));
+    Ok(scim_json(
+        StatusCode::OK,
+        GroupEnvelope { schemas: vec![defs::URN_GROUP], group },
+    ))
+}
+
+// --- PATCH (RFC 7644 §3.5.2) : 200 avec la ressource mise à jour --------
+
+async fn patch_user<D: Directory>(
+    State(state): State<ScimState<D>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Response, ScimError> {
+    let id = path_id(id, "User")?;
+    let ops = payload::PatchRequest::from_normalized(&normalized_body(&bytes)?)?
+        .into_patch_ops()?;
+    // Le Core applique les opérations de façon atomique ; une erreur en
+    // cours (DirectoryError::Invalid) → 400 sans rien appliquer.
+    let mut user = state.dir.patch_user(id, ops).await?;
+    tracing::info!(resource = "User", id = %user.id, source = "scim", "PATCH /Users");
+    user.meta.location = Some(user_location(&headers, &user.id));
+    Ok(scim_json(StatusCode::OK, UserEnvelope::new(user)))
+}
+
+async fn patch_group<D: Directory>(
+    State(state): State<ScimState<D>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Response, ScimError> {
+    let id = path_id(id, "Group")?;
+    let ops = payload::PatchRequest::from_normalized(&normalized_body(&bytes)?)?
+        .into_patch_ops()?;
+    let mut group = state.dir.patch_group(id, ops).await?;
+    tracing::info!(resource = "Group", id = %group.id, source = "scim", "PATCH /Groups");
+    group.meta.location = Some(group_location(&headers, &group.id));
+    Ok(scim_json(
+        StatusCode::OK,
+        GroupEnvelope { schemas: vec![defs::URN_GROUP], group },
+    ))
+}
+
+// --- DELETE (RFC 7644 §3.6) : 204, corps vide ----------------------------
+
+async fn delete_user<D: Directory>(
+    State(state): State<ScimState<D>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Response, ScimError> {
+    let id = path_id(id, "User")?;
+    state.dir.delete_user(id).await?;
+    tracing::info!(resource = "User", id = %id, source = "scim", "DELETE /Users");
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+}
+
+async fn delete_group<D: Directory>(
+    State(state): State<ScimState<D>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Response, ScimError> {
+    let id = path_id(id, "Group")?;
+    state.dir.delete_group(id).await?;
+    tracing::info!(resource = "Group", id = %id, source = "scim", "DELETE /Groups");
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
 // --- Fallbacks du routeur (404 / 405 au format SCIM) --------------------

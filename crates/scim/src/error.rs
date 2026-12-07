@@ -105,3 +105,20 @@ impl From<DirectoryError> for ScimError {
         }
     }
 }
+
+impl ScimError {
+    /// `path` de PATCH invalide ou mal formé (RFC 7644 §3.12 : invalidPath).
+    pub(crate) fn invalid_path(detail: impl Into<String>) -> Self {
+        Self::with_scim_type(StatusCode::BAD_REQUEST, "invalidPath", detail)
+    }
+}
+
+/// Erreur survenue PENDANT l'évaluation d'un filtre (attribut inconnu,
+/// valeur mal typée) : RFC 7644 §3.12 — le scimType est `invalidFilter`,
+/// pas `invalidValue`, car la requête fautive est le filtre lui-même.
+pub(crate) fn filter_error(err: DirectoryError) -> ScimError {
+    match err {
+        DirectoryError::Invalid(detail) => ScimError::invalid_filter(detail),
+        other => other.into(),
+    }
+}

@@ -6,7 +6,7 @@
 
 use crate::error::DirectoryError;
 use crate::filter::ScimFilter;
-use crate::model::{Group, GroupInput, PatchOp, User, UserInput};
+use crate::model::{Group, GroupInput, PatchOp, PosixAccount, User, UserInput};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -126,5 +126,40 @@ pub trait Directory: Send + Sync {
 
     async fn delete_group(&self, _id: Uuid) -> Result<(), DirectoryError> {
         Err(DirectoryError::Invalid("suppression non implémentée".into()))
+    }
+
+    // --- M4 : vue LDAP (bind + attributs POSIX) ---------------------------
+    // Implémentations par défaut refusantes, comme pour M2 : seuls les
+    // adapters qui le supportent les remplacent.
+
+    /// Utilisateur par `userName` (UNIQUE insensible à la casse, invariant).
+    async fn get_user_by_user_name(
+        &self,
+        _user_name: &str,
+    ) -> Result<Option<User>, DirectoryError> {
+        Err(DirectoryError::Invalid("non implémenté".into()))
+    }
+
+    /// Attributs `posixAccount` (RFC 2307) d'un utilisateur : attribués par
+    /// le Core à la création, persistés, stables. `None` si l'utilisateur
+    /// n'existe pas ou n'a pas d'attributs POSIX.
+    async fn get_posix_account(
+        &self,
+        _id: Uuid,
+    ) -> Result<Option<PosixAccount>, DirectoryError> {
+        Err(DirectoryError::Invalid("non implémenté".into()))
+    }
+
+    /// Vérification d'un simple bind. `None` si l'utilisateur est inconnu,
+    /// si le mot de passe est erroné ou vide, si le compte est inactif ou
+    /// sans mot de passe. `Some(user)` si le hachage argon2 vérifie et que
+    /// le compte est actif. Aucune erreur ne distingue « utilisateur
+    /// inconnu » de « mot de passe erroné » : rien n'est divulgué.
+    async fn verify_bind(
+        &self,
+        _user_name: &str,
+        _password: &str,
+    ) -> Result<Option<User>, DirectoryError> {
+        Err(DirectoryError::Invalid("non implémenté".into()))
     }
 }

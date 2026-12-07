@@ -132,6 +132,20 @@ pub struct Group {
 }
 
 // ---------------------------------------------------------------------------
+// M4 : vue LDAP. Les attributs POSIX sont attribués par le Core à la
+// création et persistés (invariant : stables dans le temps).
+// ---------------------------------------------------------------------------
+
+/// Attributs `posixAccount` (RFC 2307) d'un utilisateur, attribués par le
+/// Core et persistés : `uidNumber`, `gidNumber`, `homeDirectory`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PosixAccount {
+    pub uid_number: i64,
+    pub gid_number: i64,
+    pub home_directory: String,
+}
+
+// ---------------------------------------------------------------------------
 // Entrées d'écriture (M2). Le mot de passe ne quitte jamais le Core en
 // clair : il y arrive, y est haché (argon2id) et n'en ressort pas.
 // ---------------------------------------------------------------------------

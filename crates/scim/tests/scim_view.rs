@@ -166,10 +166,11 @@ async fn service_provider_config_nannonce_que_les_capacites_implementees() {
         spc["schemas"],
         serde_json::json!(["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"])
     );
-    // M1 : lecture seule — aucune capacité d'écriture/requête n'est annoncée.
-    assert_eq!(spc["patch"]["supported"], serde_json::json!(false));
+    // M2 : PATCH et le filtrage sont implémentés et annoncés. Le reste
+    // (bulk, tri, changePassword, ETag) ne l'est pas.
+    assert_eq!(spc["patch"]["supported"], serde_json::json!(true));
     assert_eq!(spc["bulk"]["supported"], serde_json::json!(false));
-    assert_eq!(spc["filter"]["supported"], serde_json::json!(false));
+    assert_eq!(spc["filter"]["supported"], serde_json::json!(true));
     assert!(spc["filter"]["maxResults"].as_u64().unwrap() >= 100);
     assert_eq!(spc["changePassword"]["supported"], serde_json::json!(false));
     assert_eq!(spc["sort"]["supported"], serde_json::json!(false));
@@ -632,13 +633,13 @@ async fn route_inconnue_est_un_404_au_format_scim() {
 
 #[tokio::test]
 async fn methode_non_autorisee_est_un_405_au_format_scim() {
-    // M1 : lecture seule. Un POST sur une route connue doit répondre 405
-    // (et non 404) au format SCIM.
+    // M2 : POST /scim/v2/Users est devenu une route valide. Le 405 se
+    // vérifie toujours sur un endpoint resté en lecture seule (SPC).
     let res = router(fixture())
         .oneshot(
             axum::http::Request::builder()
                 .method("POST")
-                .uri("/scim/v2/Users")
+                .uri("/scim/v2/ServiceProviderConfig")
                 .body(Body::empty())
                 .unwrap(),
         )

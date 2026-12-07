@@ -5,6 +5,7 @@ pub mod defs;
 pub mod error;
 pub mod in_memory;
 pub mod messages;
+pub mod payload;
 pub mod router;
 
 pub use router::router;

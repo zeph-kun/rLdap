@@ -2,8 +2,8 @@
 //! des types de ressources et des schémas (RFC 7644 §4, RFC 7643 §6-7).
 //!
 //! Principe (SPEC.md) : `/ServiceProviderConfig` n'annonce QUE les
-//! capacités déjà implémentées. M1 = lecture seule sans filtre, tri, bulk,
-//! patch ni authentification.
+//! capacités déjà implémentées. M2 = CRUD, PATCH et filtrage ; restent
+//! hors périmètre : tri, bulk, changePassword, ETag, authentification (M3).
 
 use serde::Serialize;
 
@@ -75,9 +75,9 @@ pub(crate) struct AuthenticationScheme {
 pub(crate) fn service_provider_config() -> ServiceProviderConfig {
     ServiceProviderConfig {
         schemas: [SCHEMA_SPC],
-        patch: SimpleCapability { supported: false },
+        patch: SimpleCapability { supported: true },
         bulk: BulkCapability { supported: false, max_operations: 0, max_payload_size: 0 },
-        filter: FilterCapability { supported: false, max_results: MAX_RESULTS },
+        filter: FilterCapability { supported: true, max_results: MAX_RESULTS },
         change_password: SimpleCapability { supported: false },
         sort: SimpleCapability { supported: false },
         etag: SimpleCapability { supported: false },
