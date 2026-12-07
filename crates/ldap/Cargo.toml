@@ -11,6 +11,10 @@ ldap3_proto = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
+# Codec BER et streams de la boucle serveur (ldap3_proto expose LdapCodec,
+# mais pas les utilitaires de framing : dépendances locales à la vue LDAP).
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
 
 [dev-dependencies]
 ldap3 = { workspace = true }

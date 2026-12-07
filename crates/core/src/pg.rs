@@ -1693,6 +1693,15 @@ impl Directory for PgDirectory {
         })
     }
 
+    async fn get_group_gid_number(&self, id: Uuid) -> Result<Option<i64>, DirectoryError> {
+        let row: Option<(Option<i32>,)> =
+            sqlx::query_as("SELECT gid_number FROM groups WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.and_then(|(gid,)| gid.map(i64::from)))
+    }
+
     async fn verify_bind(
         &self,
         user_name: &str,

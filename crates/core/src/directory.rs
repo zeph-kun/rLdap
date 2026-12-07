@@ -150,6 +150,14 @@ pub trait Directory: Send + Sync {
         Err(DirectoryError::Invalid("non implémenté".into()))
     }
 
+    /// Attributs `posixGroup` (RFC 2307) d'un groupe : `gidNumber` attribué
+    /// par le Core à la création, persisté, stable. `None` si le groupe
+    /// n'existe pas ou n'a pas de `gidNumber`. (Ajout M4 : le modèle `Group`
+    /// ne porte pas les attributs POSIX, la vue LDAP doit les demander.)
+    async fn get_group_gid_number(&self, _id: Uuid) -> Result<Option<i64>, DirectoryError> {
+        Err(DirectoryError::Invalid("non implémenté".into()))
+    }
+
     /// Vérification d'un simple bind. `None` si l'utilisateur est inconnu,
     /// si le mot de passe est erroné ou vide, si le compte est inactif ou
     /// sans mot de passe. `Some(user)` si le hachage argon2 vérifie et que

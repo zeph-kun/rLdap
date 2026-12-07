@@ -1,0 +1,274 @@
+//! Construction des entrées LDAP depuis le modèle du Core (mapping
+//! SPEC.md « SCIM ↔ LDAP »), et sélection des attributs demandés.
+//!
+//! Aucun secret ne sort jamais : ni `userPassword`, ni un hash, ni rien
+//! qui ne figure dans le mapping (invariant sécurité SPEC.md).
+
+use crate::config::LdapConfig;
+use crate::dn;
+use ldap3_proto::proto::LdapPartialAttribute;
+use ldap_scim_core::directory::Directory;
+use ldap_scim_core::error::DirectoryError;
+use ldap_scim_core::model::{Group, User};
+
+/// Attribut d'une entrée, avec son statut opérationnel (RFC 4511 §4.5.1 :
+/// `*` = attributs utilisateur, `+` = opérationnels).
+pub struct LdapAttr {
+    pub name: &'static str,
+    pub vals: Vec<Vec<u8>>,
+    pub operational: bool,
+}
+
+/// Entrée LDAP complète, prête à être filtrée puis projetée.
+pub struct LdapEntry {
+    pub dn: String,
+    pub attrs: Vec<LdapAttr>,
+}
+
+impl LdapEntry {
+    /// Attribut par nom (insensible à la casse), s'il a des valeurs.
+    pub fn get(&self, name: &str) -> Option<&LdapAttr> {
+        self.attrs
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name) && !a.vals.is_empty())
+    }
+
+    /// Valeurs textuelles d'un attribut (UTF-8 au mieux, tel quel sinon).
+    pub fn strings_of(&self, name: &str) -> Vec<String> {
+        self.get(name)
+            .map(|a| a.vals.iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Projette l'entrée selon la liste d'attributs demandée :
+    /// - vide ou `*` : tous les attributs utilisateur ;
+    /// - `+` : tous les opérationnels ;
+    /// - `1.1` : aucun attribut (RFC 4511 §4.5.1.8) ;
+    /// - noms explicites : exactement ceux-là (opérationnels compris) ;
+    /// - `typesOnly` : noms sans valeurs (RFC 4511 §4.5.1.3).
+    pub fn select(&self, requested: &[String], types_only: bool) -> Vec<LdapPartialAttribute> {
+        let req: Vec<String> = requested
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        if req.iter().any(|r| r == "1.1") {
+            return vec![];
+        }
+        let star = req.is_empty() || req.iter().any(|r| r == "*");
+        let plus = req.iter().any(|r| r == "+");
+        self.attrs
+            .iter()
+            .filter(|a| {
+                (star && !a.operational)
+                    || (plus && a.operational)
+                    || req.iter().any(|r| *r == a.name.to_ascii_lowercase())
+            })
+            .map(|a| LdapPartialAttribute {
+                atype: a.name.to_string(),
+                vals: if types_only { vec![] } else { a.vals.clone() },
+            })
+            .collect()
+    }
+}
+
+// ------------------------------------------------------------- helpers
+
+fn bytes(vals: impl IntoIterator<Item = impl Into<String>>) -> Vec<Vec<u8>> {
+    vals.into_iter().map(|v| v.into().into_bytes()).collect()
+}
+
+fn user_attr(name: &'static str, vals: impl IntoIterator<Item = impl Into<String>>) -> LdapAttr {
+    LdapAttr { name, vals: bytes(vals), operational: false }
+}
+
+fn op_attr(name: &'static str, vals: impl IntoIterator<Item = impl Into<String>>) -> LdapAttr {
+    LdapAttr { name, vals: bytes(vals), operational: true }
+}
+
+/// Marqueur `pwdAccountLockedTime` d'un compte désactivé (SPEC.md : mapping
+/// de `active: false`, attribut opérationnel, valeur sentinelle du draft
+/// ppolicy « début de l'ère chrétienne »).
+pub const LOCKED_TIME: &str = "000001010000Z";
+
+// ------------------------------------------------------- entrées structure
+
+/// Root DSE (RFC 4511 §5.1), uniquement en scope base.
+pub fn root_dse(base_dn: &str) -> LdapEntry {
+    LdapEntry {
+        dn: String::new(),
+        attrs: vec![
+            user_attr("objectClass", ["top"]),
+            op_attr("namingContexts", [base_dn]),
+            op_attr("supportedLDAPVersion", ["3"]),
+        ],
+    }
+}
+
+/// Entrée de la base `dc=example,dc=org` (objet `domain`, RFC 4519).
+pub fn base_entry(base_dn: &str) -> LdapEntry {
+    let dc = parse_dn(base_dn)
+        .and_then(|rdns| {
+            rdns
+                .iter()
+                .find(|r| r.attr == "dc")
+                .map(|r| r.value.clone())
+        })
+        .unwrap_or_default();
+    LdapEntry {
+        dn: base_dn.to_string(),
+        attrs: vec![
+            user_attr("objectClass", ["top", "domain"]),
+            user_attr("dc", [dc]),
+        ],
+    }
+}
+
+fn parse_dn(base_dn: &str) -> Option<Vec<crate::dn::Rdn>> {
+    crate::dn::parse_dn(base_dn)
+}
+
+/// Entrée `ou=people,<base>` ou `ou=groups,<base>`.
+pub fn ou_entry(ou: &str, base_dn: &str) -> LdapEntry {
+    LdapEntry {
+        dn: format!("ou={ou},{base_dn}"),
+        attrs: vec![
+            user_attr("objectClass", ["top", "organizationalUnit"]),
+            user_attr("ou", [ou]),
+        ],
+    }
+}
+
+// ------------------------------------------------------ entrées annuaire
+
+/// Entrée d'un utilisateur : `inetOrgPerson` + `posixAccount` (mapping
+/// SPEC.md). Le `manager` est résolu en DN ; `memberOf` en DN de groupes ;
+/// `uidNumber`/`gidNumber`/`homeDirectory` viennent du Core (stables).
+pub async fn user_entry(
+    dir: &dyn Directory,
+    cfg: &LdapConfig,
+    user: &User,
+) -> Result<LdapEntry, DirectoryError> {
+    let posix = dir.get_posix_account(user.id).await?;
+    let mut attrs = vec![
+        user_attr("objectClass", ["inetOrgPerson", "posixAccount"]),
+        user_attr("uid", [user.user_name.clone()]),
+    ];
+
+    // cn = name.formatted, sinon displayName, sinon userName.
+    let cn = user
+        .name
+        .as_ref()
+        .and_then(|n| n.formatted.clone())
+        .or_else(|| user.display_name.clone())
+        .unwrap_or_else(|| user.user_name.clone());
+    // sn = name.familyName, sinon userName.
+    let sn = user
+        .name
+        .as_ref()
+        .and_then(|n| n.family_name.clone())
+        .unwrap_or_else(|| user.user_name.clone());
+    attrs.push(user_attr("cn", [cn]));
+    attrs.push(user_attr("sn", [sn]));
+    if let Some(given) = user.name.as_ref().and_then(|n| n.given_name.clone()) {
+        attrs.push(user_attr("givenName", [given]));
+    }
+    if let Some(display) = &user.display_name {
+        attrs.push(user_attr("displayName", [display.clone()]));
+    }
+    if !user.emails.is_empty() {
+        attrs.push(user_attr(
+            "mail",
+            user.emails.iter().map(|e| e.value.clone()),
+        ));
+    }
+
+    if let Some(enterprise) = &user.enterprise {
+        if let Some(number) = &enterprise.employee_number {
+            attrs.push(user_attr("employeeNumber", [number.clone()]));
+        }
+        if let Some(department) = &enterprise.department {
+            attrs.push(user_attr("departmentNumber", [department.clone()]));
+        }
+        if let Some(manager) = &enterprise.manager {
+            // manager = DN de l'utilisateur référencé (résolu via le Core).
+            if let Some(mgr) = dir.get_user(manager.value).await? {
+                attrs.push(user_attr("manager", [dn::user_dn(&mgr.user_name, &cfg.base_dn)]));
+            }
+        }
+    }
+
+    // memberOf : DN des groupes (affiliation dérivée, lecture seule).
+    let member_of: Vec<String> = user
+        .groups
+        .iter()
+        .filter_map(|g| g.display.as_ref())
+        .map(|display| dn::group_dn(display, &cfg.base_dn))
+        .collect();
+    if !member_of.is_empty() {
+        attrs.push(user_attr("memberOf", member_of));
+    }
+
+    // Attributs POSIX persistés (attribués par le Core, stables).
+    if let Some(posix) = &posix {
+        attrs.push(user_attr("uidNumber", [posix.uid_number.to_string()]));
+        attrs.push(user_attr("gidNumber", [posix.gid_number.to_string()]));
+        attrs.push(user_attr("homeDirectory", [posix.home_directory.clone()]));
+    }
+
+    // Opérationnels : entryUUID = id (identité stable, D4) ; verrou si
+    // le compte est désactivé.
+    attrs.push(op_attr("entryUUID", [user.id.to_string()]));
+    if !user.active {
+        attrs.push(op_attr("pwdAccountLockedTime", [LOCKED_TIME]));
+    }
+
+    Ok(LdapEntry {
+        dn: dn::user_dn(&user.user_name, &cfg.base_dn),
+        attrs,
+    })
+}
+
+/// Entrée d'un groupe : `groupOfNames` + `posixGroup` auxiliaire (D3,
+/// rfc2307bis). Un groupe vide OMET `member` (D3) : un `groupOfNames`
+/// strict l'exigerait, l'omission est l'écart assumé.
+pub async fn group_entry(
+    dir: &dyn Directory,
+    cfg: &LdapConfig,
+    group: &Group,
+) -> Result<LdapEntry, DirectoryError> {
+    let gid = dir.get_group_gid_number(group.id).await?;
+    let mut attrs = vec![
+        user_attr("objectClass", ["groupOfNames", "posixGroup"]),
+        user_attr("cn", [group.display_name.clone()]),
+    ];
+    if let Some(gid) = gid {
+        attrs.push(user_attr("gidNumber", [gid.to_string()]));
+    }
+
+    // member = DN complets des membres (Group.members[].display porte le
+    // userName attribué par le Core ; résolution par id en secours).
+    let mut members: Vec<String> = Vec::new();
+    for member in &group.members {
+        let name = match &member.display {
+            Some(name) => name.clone(),
+            None => dir
+                .get_user(member.value)
+                .await?
+                .map(|u| u.user_name)
+                .unwrap_or_default(),
+        };
+        if !name.is_empty() {
+            members.push(dn::user_dn(&name, &cfg.base_dn));
+        }
+    }
+    if !members.is_empty() {
+        attrs.push(user_attr("member", members));
+    }
+
+    attrs.push(op_attr("entryUUID", [group.id.to_string()]));
+
+    Ok(LdapEntry {
+        dn: dn::group_dn(&group.display_name, &cfg.base_dn),
+        attrs,
+    })
+}
