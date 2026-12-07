@@ -8,9 +8,11 @@
 pub mod directory;
 pub mod error;
 pub mod model;
+pub mod pg;
 
 pub use directory::{Directory, Page, PageReq};
 pub use error::DirectoryError;
 pub use model::{
     Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User,
 };
+pub use pg::PgDirectory;

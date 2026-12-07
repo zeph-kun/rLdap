@@ -20,4 +20,8 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tower = { workspace = true, features = ["util"] }
+http-body-util = { workspace = true }
+uuid = { workspace = true }
+sqlx = { workspace = true }
+chrono = { workspace = true }

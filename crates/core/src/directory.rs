@@ -9,6 +9,8 @@ use crate::model::{Group, User};
 use async_trait::async_trait;
 use uuid::Uuid;
 
+pub use crate::pg::PgDirectory;
+
 /// Demande de page. `start_index` est base 1 (RFC 7644 §3.4.2) ; `count`
 /// vaut 0 pour « aucune ressource renvoyée » mais `total_results` reste
 /// calculé.

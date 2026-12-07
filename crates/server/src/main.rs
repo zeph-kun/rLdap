@@ -21,8 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::migrate!("../../migrations").run(&pool).await?;
     tracing::info!("migrations applied");
 
-    // M1 : le router SCIM est branché sur le Core PostgreSQL ici.
-    let app = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
+    let app = ldap_scim_scim::router(ldap_scim_core::directory::PgDirectory::new(pool));
     let listener = tokio::net::TcpListener::bind(&scim_bind).await?;
     tracing::info!("SCIM view listening on {scim_bind}");
     axum::serve(listener, app).await?;
