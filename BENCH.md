@@ -128,6 +128,58 @@ l'égalité/sous-chaîne restent dans le bruit de charge ambiant (load
 changement pagination montre un delta nul), toujours ×3–4 devant
 OpenDJ.
 
+## Topologie répliquée (2026-12-07) : 2 nœuds vs 2 nœuds
+
+Test de charge **avec réplication**, face-à-face complet : deux
+instances ldap_scim (cache + sync `ldap_scim_cache`) derrière la même
+base PostgreSQL, contre deux OpenDJ 5.2 en réplication multi-master
+native (`OPENDJ_REPLICATION_TYPE=simple`, import + `dsreplication
+initialize-all`), même machine, 10 000 utilisateurs répliqués des
+deux côtés, même client, 12 workers.
+
+| Mesure (2 nœuds, 10k users) | **ldap_scim** | **OpenDJ 5.2** | Ratio |
+|---|---|---|---|
+| Lecture égalité sur le nœud 2 | **87 815 op/s** | 21 125 op/s | **×4,2** |
+| Lecture sous-chaîne sur le nœud 2 | **33 416 op/s** | 458 op/s | **×73** |
+| Lecture **pendant** 200 écritures (mixte) | **95 452 op/s** | 26 869 op/s | **×3,6** |
+| Création d'utilisateur (avec KDF) | 38,9/s *(argon2id)* | 198/s *(SSHA)* | KDF |
+| Mise à jour d'attribut (sans KDF) | 274/s | 341/s | ~égal* |
+| Propagation nœud 1 → nœud 2 | **7–9 ms au premier poll** (≈1,4 ms interne, cf. tests A2) | 8–12 ms | temps réel les deux |
+| Cohérence finale inter-nœuds | 200/200, 20/20 | 200/200 | égalité |
+| Multi-master | oui (les 2 nœuds écrivent, PostgreSQL fait foi) | oui natif | |
+
+\* banc d'écriture borné par le client CLI (curl/ldapmodify en
+boucle, P=8) : les deux serveurs tiennent davantage ; la mesure
+valide le même ordre de grandeur, pas un plafond.
+
+Lectures notables :
+
+- **La réplication ne coûte rien en lecture** : ×4,2/×73 en faveur de
+  ldap_scim sur un répliqua, mêmes ratios qu'en mono-nœud — notre
+  « réplication » (index RAM + invalidation NOTIFY) ne fait aucune
+  lecture distante, là où un répliqua OpenDJ reste un backend JE
+  avec son propre chemin d'indexation.
+- **Temps réel des deux côtés** : nos écritures sont visibles sur
+  l'autre nœud au premier poll (7 ms = la granularité du poll ;
+  la latence interne mesurée par les tests A2 est de ~1,4 ms),
+  OpenDJ réplique en ~10 ms. Sur ce plan, parité.
+- **Création** : l'écart (38,9 vs 198/s) est entièrement le KDF —
+  argon2id (~19 MiB, exigé par SPEC.md) contre SSHA par défaut
+  d'OpenDJ ; sur la mise à jour d'attribut (sans KDF), les deux sont
+  au même niveau, bornés par le client.
+- **Charge mixte** : 95 452 op/s en lecture pendant que les écritures
+  affluent sur l'autre nœud — les index RAM absorbent les
+  invalidations sans toucher au chemin de lecture.
+
+Reproduire : 2 × `ldap_scim_server` (ports différents, même
+`DATABASE_URL` — le sync est automatique) ; côté OpenDJ :
+`docker run -e OPENDJ_REPLICATION_TYPE=simple -e REPLICATION_PEERS=… 
+-e MYHOSTNAME=<nom-du-conteneur>` sur un réseau docker commun
+(MYHOSTNAME explicite obligatoire : sinon le join ne se reconnait
+pas dans les peers), puis `import-ldif` + `dsreplication
+initialize-all` (un import n'émet pas de changelog : il faut
+initialiser les réplicas explicitement).
+
 ## Limites
 
 - L'index RAM vit dans le processus : un redémarrage recharge tout
