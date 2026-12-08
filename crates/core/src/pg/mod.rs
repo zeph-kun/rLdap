@@ -7,7 +7,8 @@
 //!
 //! Découpage : `rows` (mapping de lignes), `write` (CRUD + audit
 //! d'écriture), `patch` (orchestration PATCH), `bind` (vérification des
-//! mots de passe LDAP), `audit` (audit des binds). Les
+//! mots de passe LDAP), `audit` (audit des binds), `sync` (snapshot et
+//! changements depuis un filigrane, pour le resync du cache). Les
 //! sémantiques métier (PATCH, filtres) vivent dans `core::patch` et
 //! `core::filter` ; ce répertoire ne contient que la persistance.
 //! L'implémentation du trait [`Directory`] ci-dessous est une table de
@@ -18,7 +19,12 @@ mod audit;
 mod bind;
 mod patch;
 mod rows;
+pub mod sync;
 mod write;
+
+pub use sync::{
+    Changes, ChangesSince, GroupRecord, ResourceKind, Snapshot, Tombstone, UserRecord, Watermark,
+};
 
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
