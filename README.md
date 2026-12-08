@@ -116,6 +116,9 @@ scim_bearer_token = "…"          # secret : fichier hors du dépôt
 | `LDAP_TLS_HANDSHAKE_TIMEOUT_SECS` | durée maximale du handshake LDAPS | `10` |
 | `LDAP_WRITE_TIMEOUT_SECS` | déconnexion d'un client qui ne lit plus | `30` |
 | `LDAP_MAX_SEARCH_SECS` | durée maximale d'une recherche | `60` |
+| `AUDIT_RETENTION_DAYS` | âge maximal des lignes d'`audit_log` | `90` |
+| `PASSWORD_ARGON2_M_KIB` / `_T` / `_P` | coût argon2id ; un changement re-hache chaque compte à son prochain bind réussi | `19456` / `2` / `1` |
+| `PASSWORD_KDF_MAX_PARALLEL` | calculs de mot de passe simultanés ; plus haut = plus de binds/s, moins de recherches pendant une rafale ([BENCH.md](BENCH.md)) ; `0` = auto | cœurs / 2 |
 | `RUST_LOG` | filtre de logs `tracing` | `info` |
 | `LOG_JSON` | `1` => logs JSON pour les collecteurs (Loki/ELK) | désactivé |
 
@@ -138,7 +141,8 @@ curl -s http://localhost:8888/healthz
 laisse partir les requêtes en vol, les listeners LDAP/LDAPS referment
 leurs ports, le processus sort **code 0** — avec une deadline de 10 s :
 un client muet ne retient pas l'arrêt (au-delà, arrêt forcé, code 0
-quand même).
+quand même). L'audit des binds encore en file est ensuite écrit (5 s au
+plus ; les lignes abandonnées sont comptées dans un log `ERROR`).
 
 ```bash
 kill -TERM <pid>   # ou systemctl stop ldap-scim
@@ -315,6 +319,22 @@ de bind LDAP (réussie ou échouée, utilisateur ou compte readonly) est
 de passe, ni hash — seulement qui (`actor`), quoi (`action`,
 `resource_type`, `resource_id`), quand (`occurred_at`) et depuis quelle
 source (`scim` / `ldap`).
+
+Les lignes de bind sont écrites par lots, en tâche de fond : elles
+apparaissent en base environ 50 ms après le bind. Si le journal n'est
+pas inscriptible, elles attendent en mémoire et sont rejouées ; file
+pleine (65 536 lignes), les binds attendent. Un arrêt brutal (`SIGKILL`,
+panne de courant) perd ce qui était encore en file.
+
+`audit_log` est partitionnée par mois : la rétention supprime les mois
+périmés d'un bloc.
+
+### Mots de passe importés
+
+Les mots de passe sont stockés en argon2id. Un hash importé d'OpenLDAP,
+OpenDJ ou IBM SDS (`{SSHA*}`, `{SHA*}`, PBKDF2, bcrypt, sha-crypt,
+argon2) est vérifié tel quel, puis re-haché en argon2id au premier bind
+réussi.
 
 ```sql
 SELECT occurred_at, source, actor, action, resource_type, resource_id

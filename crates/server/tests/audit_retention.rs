@@ -232,3 +232,58 @@ async fn tache_de_retention_purge_au_demarrage_puis_tourne_en_runtime() {
     .unwrap();
     assert_eq!(frais, 2, "les lignes récentes ne sont jamais purgées");
 }
+
+/// `(partition, lignes)` des lignes d'un acteur.
+async fn partitions_of(pool: &PgPool, actor: &str) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT tableoid::regclass::text, count(*) FROM audit_log WHERE actor = $1 GROUP BY 1",
+    )
+    .bind(actor)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn une_partition_entierement_perimee_est_supprimee_d_un_bloc() {
+    let _guard = exclusive().await;
+    clean_audit().await;
+    let dir = dir().await;
+    let pool = pool().await;
+
+    let old = chrono::Utc::now() - chrono::Duration::days(400);
+    let partition = format!("audit_log_p{}", old.format("%Y%m"));
+    sqlx::query(&format!("DROP TABLE IF EXISTS {partition}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Le mois n'a pas encore de partition : la ligne va dans le défaut,
+    // puis la création de la partition l'y déplace.
+    insert_old(&pool, 400, 1).await;
+    assert_eq!(
+        partitions_of(&pool, "ancien").await,
+        vec![("audit_log_default".to_string(), 1)]
+    );
+    assert_eq!(
+        dir.ensure_audit_partitions_between(old, old).await.unwrap(),
+        1
+    );
+    insert_old(&pool, 400, 499).await;
+    assert_eq!(
+        partitions_of(&pool, "ancien").await,
+        vec![(partition.clone(), 500)]
+    );
+
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(90);
+    assert_eq!(dir.purge_audit_older_than(cutoff).await.unwrap(), 500);
+    let gone: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NULL")
+        .bind(&partition)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(gone, "{partition} doit être supprimée, pas seulement vidée");
+
+    // Les mois courant et à venir existent toujours.
+    assert_eq!(dir.ensure_audit_partitions().await.unwrap(), 0);
+}

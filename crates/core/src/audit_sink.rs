@@ -4,9 +4,10 @@
 //! d'audit de bind part dans un canal borné ; une tâche de fond les écrit
 //! par lots (`INSERT … SELECT FROM unnest(…)`), toutes les
 //! [`AuditSinkConfig::flush_interval`] (50 ms) ou dès
-//! [`AuditSinkConfig::batch_max`] lignes (1 000). Une panne PostgreSQL ne
-//! fait donc plus échouer les binds, et 1 000 binds/s coûtent 20 requêtes/s
-//! au lieu de 1 000. Les audits d'ÉCRITURE ne passent pas par ici : ils
+//! [`AuditSinkConfig::batch_max`] lignes (1 000). Un journal momentanément
+//! non inscriptible ne fait donc plus échouer les binds (la lecture du
+//! compte, elle, exige toujours PostgreSQL), et 1 000 binds/s coûtent 20
+//! requêtes/s au lieu de 1 000. Les audits d'ÉCRITURE ne passent pas par ici : ils
 //! restent dans la transaction de l'écriture (atomicité, `pg::write`).
 //!
 //! # Jamais de perte silencieuse
@@ -223,26 +224,23 @@ impl AuditSink {
     pub async fn record(&self, record: AuditRecord) -> Result<(), DirectoryError> {
         self.ensure_started();
         let counters = &self.inner.counters;
-        counters.enqueued.fetch_add(1, Ordering::Relaxed);
-        match self.inner.tx.send(Msg::Record(record)).await {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::SendError(msg)) => {
-                // Écrivain arrêté : écriture directe, synchrone.
-                let Msg::Record(record) = msg else {
-                    unreachable!("le message renvoyé est celui envoyé")
-                };
-                let result = insert_batch(&self.inner.pool, std::slice::from_ref(&record)).await;
-                match result {
-                    Ok(()) => {
-                        counters.written.fetch_add(1, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Err(err) => {
-                        counters.enqueued.fetch_sub(1, Ordering::Relaxed);
-                        counters.failures.fetch_add(1, Ordering::Relaxed);
-                        Err(err.into())
-                    }
-                }
+        // La place est réservée AVANT de compter : un appelant abandonné
+        // pendant la contre-pression ne fausse pas `pending`.
+        if let Ok(permit) = self.inner.tx.reserve().await {
+            counters.enqueued.fetch_add(1, Ordering::Relaxed);
+            permit.send(Msg::Record(record));
+            return Ok(());
+        }
+        // Écrivain arrêté : écriture directe, synchrone.
+        match insert_batch(&self.inner.pool, std::slice::from_ref(&record)).await {
+            Ok(()) => {
+                counters.enqueued.fetch_add(1, Ordering::Relaxed);
+                counters.written.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(err) => {
+                counters.failures.fetch_add(1, Ordering::Relaxed);
+                Err(err.into())
             }
         }
     }

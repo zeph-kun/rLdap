@@ -180,6 +180,22 @@ pas dans les peers), puis `import-ldif` + `dsreplication
 initialize-all` (un import n'émet pas de changelog : il faut
 initialiser les réplicas explicitement).
 
+## Binds hors du runtime (2026-12-08)
+
+12 threads, argon2id m = 19 MiB t = 2, client et serveur sur la même
+machine (gouverneur `powersave`), A/B intercalé. Un bind seul coûte ~18 ms
+de CPU, ~73 ms à 10 en parallèle : la mémoire sature avant les cœurs.
+
+| `PASSWORD_KDF_MAX_PARALLEL` | Binds seuls (64 clients) | Rafale : binds | Rafale : recherches (4 clients) |
+|---|---|---|---|
+| avant (argon2 sur les workers) | 122/s | 109/s | 16 000/s |
+| 2 | 85/s | 53/s | 39 000/s |
+| 4 | 98/s | 71/s | 33 500/s |
+| **6 (défaut)** | 110/s | 87/s | 26 000/s |
+| 10 | 126/s | 115/s | 10 800/s |
+
+Recherches seules : 60 000/s avant comme après.
+
 ## Limites
 
 - L'index RAM vit dans le processus : un redémarrage recharge tout

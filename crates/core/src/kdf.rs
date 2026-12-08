@@ -8,7 +8,7 @@
 //! immobilise un worker tokio et une rafale de binds gèle toutes les
 //! recherches (mesuré dans docs/REVUE-PRODUCTION.md). Chaque calcul part
 //! donc sur le pool bloquant (`spawn_blocking`), borné par un sémaphore à
-//! `max_parallel` calculs simultanés (défaut `max(1, cœurs - 2)`) : les
+//! `max_parallel` calculs simultanés (défaut `max(1, cœurs / 2)`) : les
 //! demandes en surnombre attendent de manière asynchrone, sans occuper de
 //! thread. Le permis voyage AVEC le calcul : une requête annulée ne libère
 //! pas sa place avant la fin effective du calcul (la borne tient toujours).
@@ -60,7 +60,7 @@ pub struct KdfParams {
     pub t: u32,
     /// Degré de parallélisme interne d'un calcul (défaut 1).
     pub p: u32,
-    /// Calculs simultanés au plus (défaut `max(1, cœurs - 2)`).
+    /// Calculs simultanés au plus (défaut `max(1, cœurs / 2)`).
     pub max_parallel: usize,
 }
 
@@ -75,11 +75,13 @@ impl Default for KdfParams {
     }
 }
 
-/// `max(1, cœurs - 2)` : deux cœurs restent aux workers du runtime (les
-/// recherches) même quand le pool KDF est saturé.
+/// `max(1, cœurs / 2)` : argon2id sature la mémoire avant les cœurs, et
+/// chaque calcul de plus se paie sur les recherches. Mesuré sur 12 threads,
+/// rafale de binds : à 6 calculs, 87 binds/s et 26 000 recherches/s ; à
+/// 10, 115 binds/s et 11 000 recherches/s (BENCH.md).
 pub fn default_max_parallel() -> usize {
     std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(2))
+        .map(|n| n.get() / 2)
         .unwrap_or(1)
         .max(1)
 }
