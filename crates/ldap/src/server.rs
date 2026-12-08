@@ -436,10 +436,10 @@ impl ConnectionSlot {
     /// puis l'incrément ne font pas de course entre eux (les autres
     /// tâches ne font que décrémenter).
     fn acquire(app: &Arc<App>) -> Option<Self> {
-        if let Some(max) = app.limits.max_connections {
-            if app.active.load(Ordering::Relaxed) >= max {
-                return None;
-            }
+        if let Some(max) = app.limits.max_connections
+            && app.active.load(Ordering::Relaxed) >= max
+        {
+            return None;
         }
         app.active.fetch_add(1, Ordering::Relaxed);
         if let Some(m) = app.metrics() {
@@ -861,11 +861,10 @@ where
                     }
                     next = done_rx.try_recv().ok();
                 }
-                if let Some(out) = out {
-                    if !out.is_empty() && !write_batch(requests.get_mut(), &out, limits.write).await {
+                if let Some(out) = out
+                    && !out.is_empty() && !write_batch(requests.get_mut(), &out, limits.write).await {
                         return;
                     }
-                }
                 if inflight.is_empty() {
                     last_activity = Instant::now();
                 }
@@ -1140,10 +1139,8 @@ impl Session {
             &resp.op,
             LdapOp::BindResponse(r) if r.res.code == LdapResultCode::Success
         );
-        if is_simple {
-            if let Some(m) = self.app.metrics() {
-                m.record_bind(success);
-            }
+        if is_simple && let Some(m) = self.app.metrics() {
+            m.record_bind(success);
         }
         if is_readonly && !was_locked {
             // M6 : tentative de bind readonly journalisée avec
@@ -1717,16 +1714,15 @@ impl Session {
                     return Ok(());
                 }
                 "entryuuid" => {
-                    if let Ok(id) = Uuid::parse_str(value) {
-                        if let Some(user) =
+                    if let Ok(id) = Uuid::parse_str(value)
+                        && let Some(user) =
                             self.app.directory.get_user(id).await.map_err(internal)?
-                        {
-                            let e = entry::user_entry(&*self.app.directory, &self.app.base, &user)
-                                .await
-                                .map_err(internal)?;
-                            if filter::matches(f, &e) {
-                                out.push(e);
-                            }
+                    {
+                        let e = entry::user_entry(&*self.app.directory, &self.app.base, &user)
+                            .await
+                            .map_err(internal)?;
+                        if filter::matches(f, &e) {
+                            out.push(e);
                         }
                     }
                     return Ok(());
@@ -1846,17 +1842,15 @@ impl Session {
                     return Ok(());
                 }
                 "entryuuid" => {
-                    if let Ok(id) = Uuid::parse_str(value) {
-                        if let Some(group) =
+                    if let Ok(id) = Uuid::parse_str(value)
+                        && let Some(group) =
                             self.app.directory.get_group(id).await.map_err(internal)?
-                        {
-                            let e =
-                                entry::group_entry(&*self.app.directory, &self.app.base, &group)
-                                    .await
-                                    .map_err(internal)?;
-                            if filter::matches(f, &e) {
-                                out.push(e);
-                            }
+                    {
+                        let e = entry::group_entry(&*self.app.directory, &self.app.base, &group)
+                            .await
+                            .map_err(internal)?;
+                        if filter::matches(f, &e) {
+                            out.push(e);
                         }
                     }
                     return Ok(());

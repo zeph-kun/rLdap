@@ -561,30 +561,32 @@ impl Directory for CachedDirectory {
     ) -> Result<Page<User>, DirectoryError> {
         // Chemin rapide RAM : userName sw "x" → parcours de plage du B-tree
         // (équivalent de l'index préfixe d'un annuaire natif).
-        if let ScimFilter::Sw(path, ScimValue::Str(prefix)) = filter {
-            if path.attr == "username" && path.sub_attr.is_none() && path.value_filter.is_none() {
-                let state = self.inner.state.read().await;
-                let lower = prefix.to_lowercase();
-                let total = state
-                    .uid_index
-                    .range(lower.clone()..)
-                    .take_while(|(k, _)| k.starts_with(&lower))
-                    .count() as i64;
-                let (skip, take) = page_slice(page);
-                let items = state
-                    .uid_index
-                    .range(lower.clone()..)
-                    .filter(|(k, _)| k.starts_with(&lower))
-                    .map(|(_, id)| *id)
-                    .skip(skip)
-                    .take(take)
-                    .filter_map(|id| state.user_with_groups(id))
-                    .collect();
-                return Ok(Page {
-                    total_results: total,
-                    items,
-                });
-            }
+        if let ScimFilter::Sw(path, ScimValue::Str(prefix)) = filter
+            && path.attr == "username"
+            && path.sub_attr.is_none()
+            && path.value_filter.is_none()
+        {
+            let state = self.inner.state.read().await;
+            let lower = prefix.to_lowercase();
+            let total = state
+                .uid_index
+                .range(lower.clone()..)
+                .take_while(|(k, _)| k.starts_with(&lower))
+                .count() as i64;
+            let (skip, take) = page_slice(page);
+            let items = state
+                .uid_index
+                .range(lower.clone()..)
+                .filter(|(k, _)| k.starts_with(&lower))
+                .map(|(_, id)| *id)
+                .skip(skip)
+                .take(take)
+                .filter_map(|id| state.user_with_groups(id))
+                .collect();
+            return Ok(Page {
+                total_results: total,
+                items,
+            });
         }
         self.inner.pg.list_users_filtered(filter, page).await
     }
@@ -598,31 +600,32 @@ impl Directory for CachedDirectory {
         // group_lower_index (clés lower : sémantique identique au SQL
         // `lower(display_name) LIKE 'x%'` — l'index d'ordre, aux clés
         // brutes, ne serait PAS filtrable par un préfixe lower()).
-        if let ScimFilter::Sw(path, ScimValue::Str(prefix)) = filter {
-            if path.attr == "displayname" && path.sub_attr.is_none() && path.value_filter.is_none()
-            {
-                let state = self.inner.state.read().await;
-                let lower = prefix.to_lowercase();
-                let total = state
-                    .group_lower_index
-                    .range(lower.clone()..)
-                    .take_while(|(k, _)| k.starts_with(&lower))
-                    .count() as i64;
-                let (skip, take) = page_slice(page);
-                let items = state
-                    .group_lower_index
-                    .range(lower.clone()..)
-                    .filter(|(k, _)| k.starts_with(&lower))
-                    .map(|(_, id)| *id)
-                    .skip(skip)
-                    .take(take)
-                    .filter_map(|id| state.groups.get(&id).map(|cg| cg.group.clone()))
-                    .collect();
-                return Ok(Page {
-                    total_results: total,
-                    items,
-                });
-            }
+        if let ScimFilter::Sw(path, ScimValue::Str(prefix)) = filter
+            && path.attr == "displayname"
+            && path.sub_attr.is_none()
+            && path.value_filter.is_none()
+        {
+            let state = self.inner.state.read().await;
+            let lower = prefix.to_lowercase();
+            let total = state
+                .group_lower_index
+                .range(lower.clone()..)
+                .take_while(|(k, _)| k.starts_with(&lower))
+                .count() as i64;
+            let (skip, take) = page_slice(page);
+            let items = state
+                .group_lower_index
+                .range(lower.clone()..)
+                .filter(|(k, _)| k.starts_with(&lower))
+                .map(|(_, id)| *id)
+                .skip(skip)
+                .take(take)
+                .filter_map(|id| state.groups.get(&id).map(|cg| cg.group.clone()))
+                .collect();
+            return Ok(Page {
+                total_results: total,
+                items,
+            });
         }
         self.inner.pg.list_groups_filtered(filter, page).await
     }
@@ -921,10 +924,10 @@ impl CachedDirectory {
                         // récente est déjà dans l'index (écriture locale
                         // commitée entre la relecture et le verrou), elle
                         // gagne — on n'écrase pas avec une lecture périmée.
-                        if let Some(cached) = state.users.get(&user.id) {
-                            if cached.user.meta.last_modified >= user.meta.last_modified {
-                                return Ok(());
-                            }
+                        if let Some(cached) = state.users.get(&user.id)
+                            && cached.user.meta.last_modified >= user.meta.last_modified
+                        {
+                            return Ok(());
                         }
                         state.upsert_user(user, posix);
                     }
@@ -948,10 +951,10 @@ impl CachedDirectory {
                 let mut state = self.inner.state.write().await;
                 match group {
                     Some(group) => {
-                        if let Some(cached) = state.groups.get(&group.id) {
-                            if cached.group.meta.last_modified >= group.meta.last_modified {
-                                return Ok(());
-                            }
+                        if let Some(cached) = state.groups.get(&group.id)
+                            && cached.group.meta.last_modified >= group.meta.last_modified
+                        {
+                            return Ok(());
                         }
                         let old = state.snapshot_group(event.id);
                         state.swap_group(old, group, gid);

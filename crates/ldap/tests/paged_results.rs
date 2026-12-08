@@ -26,6 +26,13 @@ const TEST_URL: &str = concat!(
     env!("LDAP_SCIM_TEST_PG"),
     "/ldap_scim_a1"
 );
+/// Base du seul scan générique : il exige un annuaire qu'aucun autre test
+/// ne modifie pendant l'énumération (pagination par offset).
+const SCAN_URL: &str = concat!(
+    "postgresql://ldap_scim:ldap_scim@",
+    env!("LDAP_SCIM_TEST_PG"),
+    "/ldap_scim_scan"
+);
 const BASE: &str = "dc=example,dc=org";
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const SUBSCHEMA: &str = "cn=Subschema,dc=example,dc=org";
@@ -64,6 +71,25 @@ async fn pool() -> PgPool {
     PgPool::connect(TEST_URL)
         .await
         .expect("connexion à ldap_scim_a1")
+}
+
+async fn scan_pool() -> PgPool {
+    setup().await;
+    let admin = PgPool::connect(DEV_URL)
+        .await
+        .expect("connexion à ldap_scim");
+    let _ = sqlx::query("CREATE DATABASE ldap_scim_scan")
+        .execute(&admin)
+        .await;
+    admin.close().await;
+    let pool = PgPool::connect(SCAN_URL)
+        .await
+        .expect("connexion à ldap_scim_scan");
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .expect("migrations sur ldap_scim_scan");
+    pool
 }
 
 fn unique(prefix: &str) -> String {
@@ -287,12 +313,12 @@ async fn paged_results_parcourt_toute_la_plage_au_dela_de_max_results() {
 }
 
 /// Même parcours avec un filtre GÉNÉRIQUE (presence objectClass) sur
-/// l'annuaire partagé : l'énumération va au bout (cookie vide final),
+/// tout l'annuaire : l'énumération va au bout (cookie vide final),
 /// ne répète AUCUNE entrée, et les 3 utilisateurs créés par ce test y
 /// figurent tous — au-delà de max_results.
 #[tokio::test]
 async fn paged_results_scan_generique_voit_tout_sans_doublon() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = Arc::new(PgDirectory::new(scan_pool().await));
     let tag = unique("scan");
     let names: Vec<String> = (0..3).map(|i| format!("{tag}{i}")).collect();
     let mut ids = Vec::new();
@@ -329,10 +355,7 @@ async fn paged_results_scan_generique_voit_tout_sans_doublon() {
         if cookie.is_empty() {
             break;
         }
-        assert!(
-            pages < 500,
-            "énumération bornée (base partagée) : {pages} pages"
-        );
+        assert!(pages < 500, "énumération bornée : {pages} pages");
     }
     for n in &names {
         assert!(

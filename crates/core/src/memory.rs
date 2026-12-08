@@ -303,10 +303,10 @@ fn check_display_name(
 
 /// Équivalent mémoire de la clé étrangère `manager_id`.
 fn check_manager(users: &[UserRecord], manager: Option<Uuid>) -> Result<(), DirectoryError> {
-    if let Some(id) = manager {
-        if !users.iter().any(|u| u.id == id) {
-            return Err(invalid("référence manager inexistante"));
-        }
+    if let Some(id) = manager
+        && !users.iter().any(|u| u.id == id)
+    {
+        return Err(invalid("référence manager inexistante"));
     }
     Ok(())
 }
