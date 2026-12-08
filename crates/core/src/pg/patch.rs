@@ -55,14 +55,15 @@ fn user_state_from_row(row: &PgRow) -> UserState {
 /// `password_hash`. Le module `patch` ne hache pas : le hash argon2id est
 /// calculé ici, à la persistance (invariant : le clair ne transite que
 /// vers `hash_password`, jamais en base).
-fn password_hash_of(
+async fn password_hash_of(
+    dir: &PgDirectory,
     change: &PasswordChange,
     current: Option<String>,
 ) -> Result<Option<String>, DirectoryError> {
     Ok(match change {
         PasswordChange::Unchanged => current,
         PasswordChange::Removed => None,
-        PasswordChange::Set(plain) => Some(hash_password(plain)?),
+        PasswordChange::Set(plain) => Some(hash_password(dir, plain).await?),
     })
 }
 
@@ -165,7 +166,7 @@ pub(super) async fn patch_user(
     // modifié en mémoire, persisté en une requête (atomicité).
     patch::apply_user_ops(&mut state, &ops)?;
     if !ops.is_empty() {
-        let password_hash = password_hash_of(&state.password, current_hash)?;
+        let password_hash = password_hash_of(dir, &state.password, current_hash).await?;
         state.write(&mut tx, id, &password_hash).await?;
         // M6 : audit dans la même transaction que l'écriture ; un
         // PATCH en échec (erreur d'opération ou d'écriture) ne laisse

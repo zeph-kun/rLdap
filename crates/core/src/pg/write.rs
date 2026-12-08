@@ -9,9 +9,6 @@ use crate::directory::Directory;
 use crate::error::DirectoryError;
 use crate::model::{EnterpriseUser, Group, GroupInput, Name, User, UserInput};
 use crate::patch;
-use argon2::Argon2;
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHasher, SaltString};
 use serde_json::Value;
 use sqlx::PgConnection;
 use sqlx::types::Json;
@@ -26,15 +23,18 @@ use super::PgDirectory;
 /// sort immédiatement.
 const POSIX_ID_ATTEMPTS: usize = 16;
 
-/// Hache un mot de passe en argon2id avec un sel aléatoire (16 octets). Le
-/// clair n'est persisté nulle part : seule la chaîne PHC (`$argon2id$...`)
-/// l'est, et elle ne ressort jamais du Core.
-pub(super) fn hash_password(plain: &str) -> Result<String, DirectoryError> {
-    // Sel aléatoire fourni par le rand_core d'argon2 (16 octets par défaut).
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
-        .hash_password(plain.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
+/// Hache un mot de passe en argon2id avec un sel aléatoire (16 octets), par
+/// le KDF de l'adapter (A2) : le calcul s'exécute sur le pool bloquant
+/// borné, jamais sur un worker du runtime. Le clair n'est persisté nulle
+/// part : seule la chaîne PHC (`$argon2id$...`) l'est, et elle ne ressort
+/// jamais du Core.
+pub(super) async fn hash_password(
+    dir: &PgDirectory,
+    plain: &str,
+) -> Result<String, DirectoryError> {
+    dir.kdf
+        .hash(plain)
+        .await
         .map_err(|_| DirectoryError::Invalid("hachage du mot de passe impossible".into()))
 }
 
@@ -145,7 +145,7 @@ pub(super) async fn create_user(
     let id = Uuid::new_v4();
     let active = input.active.unwrap_or(true);
     let password_hash = match &input.password {
-        Some(plain) => Some(hash_password(plain)?),
+        Some(plain) => Some(hash_password(dir, plain).await?),
         None => None,
     };
     let (formatted, family, given) = name_parts(&input.name);
@@ -239,7 +239,7 @@ pub(super) async fn replace_user(
     };
     let active = input.active.unwrap_or(current_active);
     let password_hash = match &input.password {
-        Some(plain) => Some(hash_password(plain)?),
+        Some(plain) => Some(hash_password(dir, plain).await?),
         None => current_hash,
     };
     let (formatted, family, given) = name_parts(&input.name);

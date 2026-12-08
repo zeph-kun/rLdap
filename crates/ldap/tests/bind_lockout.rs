@@ -95,10 +95,24 @@ fn config(max: u32, window_secs: u64, lockout_secs: u64) -> LdapConfig {
 
 /// Démarre le serveur LDAP sur port éphémère avec la config lockout donnée.
 async fn start_server(cfg: LdapConfig) -> SocketAddr {
-    let dir = PgDirectory::new(pool().await);
-    serve(std::sync::Arc::new(dir), cfg)
+    let dir = std::sync::Arc::new(PgDirectory::new(pool().await));
+    *SERVER_DIR.lock().unwrap() = Some(std::sync::Arc::clone(&dir));
+    serve(dir, cfg)
         .await
         .expect("serveur LDAP démarré sur port éphémère")
+}
+
+/// A2 : l'audit des binds part par l'écrivain asynchrone du `PgDirectory`
+/// du serveur. Les comptages le vident d'abord ; les tests s'exécutent en
+/// série, le dernier serveur démarré est donc celui du test courant.
+static SERVER_DIR: std::sync::Mutex<Option<std::sync::Arc<PgDirectory>>> =
+    std::sync::Mutex::new(None);
+
+async fn flush_server_audit() {
+    let dir = SERVER_DIR.lock().unwrap().clone();
+    if let Some(dir) = dir {
+        dir.flush_audit().await;
+    }
 }
 
 /// Utilisateur de test avec mot de passe (hash réel argon2 côté Core).
@@ -125,6 +139,7 @@ async fn bind(addr: SocketAddr, dn: &str, pw: &str) -> ldap3::LdapResult {
 /// utilisateur est le userName, calculé depuis le DN par la vue ; le mot
 /// de passe n'y transite jamais).
 async fn audit_rows(actor: &str) -> i64 {
+    flush_server_audit().await;
     let pool = pool().await;
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE actor = $1")
         .bind(actor)
@@ -153,6 +168,7 @@ async fn clean_audit() {
 
 /// Nombre de lignes d'audit dont le `detail` jsonb vaut "locked".
 async fn locked_rows() -> i64 {
+    flush_server_audit().await;
     let pool = pool().await;
     let (n,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM audit_log WHERE detail #>> '{}' = 'locked'")
@@ -165,6 +181,7 @@ async fn locked_rows() -> i64 {
 /// Ligne 'locked' pour un actor (DN) donné, rendue en texte pour vérifier
 /// qu'aucun secret n'y transite.
 async fn locked_row_text(actor: &str) -> String {
+    flush_server_audit().await;
     let pool = pool().await;
     sqlx::query_scalar::<_, String>(
         "SELECT source || '|' || actor || '|' || action || '|' || coalesce(resource_type,'~')          || '|' || coalesce(resource_id::text,'~') || '|' || coalesce(detail::text,'~')          FROM audit_log WHERE actor = $1 AND detail #>> '{}' = 'locked'",

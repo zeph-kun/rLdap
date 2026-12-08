@@ -7,7 +7,8 @@
 //!
 //! Découpage : `rows` (mapping de lignes), `write` (CRUD + audit
 //! d'écriture), `patch` (orchestration PATCH), `bind` (vérification des
-//! mots de passe LDAP), `audit` (audit des binds). Les sémantiques métier
+//! mots de passe LDAP via `crate::kdf`), `audit` (audit des binds, écrit
+//! par `crate::audit_sink`, et rétention partitionnée). Les sémantiques métier
 //! (PATCH, filtres) vivent dans `core::patch` et `core::filter` ; ce
 //! répertoire ne contient que la persistance. L'implémentation du trait
 //! [`Directory`] ci-dessous est une table de délégation fine : les
@@ -20,9 +21,11 @@ mod patch;
 mod rows;
 mod write;
 
+use crate::audit_sink::{AuditSink, AuditSinkConfig};
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
 use crate::filter::ScimFilter;
+use crate::kdf::Kdf;
 use crate::model::{Group, GroupRef, MemberRef, PosixAccount, User};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
@@ -55,11 +58,39 @@ fn bind_all<'q>(
 
 pub struct PgDirectory {
     pool: PgPool,
+    /// A2 : hachage et vérification des mots de passe, hors des workers
+    /// du runtime (pool bloquant borné).
+    kdf: Kdf,
+    /// A2 (R1) : audit des binds, écrit par lots en tâche de fond.
+    audit: AuditSink,
 }
 
 impl PgDirectory {
+    /// Adapter avec les défauts : KDF argon2id (m = 19 MiB, t = 2, p = 1)
+    /// et écrivain d'audit sur le même pool.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        let audit = AuditSink::new(pool.clone(), AuditSinkConfig::default());
+        Self::with_parts(pool, Kdf::default(), audit)
+    }
+
+    /// Adapter avec un KDF et un écrivain d'audit fournis : le binaire
+    /// garde un clone de l'écrivain pour le vider à l'arrêt, les tests y
+    /// injectent un KDF instrumenté ou des délais courts.
+    pub fn with_parts(pool: PgPool, kdf: Kdf, audit: AuditSink) -> Self {
+        Self { pool, kdf, audit }
+    }
+
+    pub fn kdf(&self) -> &Kdf {
+        &self.kdf
+    }
+
+    pub fn audit_sink(&self) -> &AuditSink {
+        &self.audit
+    }
+
+    /// Attend que tous les audits de bind acceptés jusqu'ici soient écrits.
+    pub async fn flush_audit(&self) {
+        self.audit.flush().await;
     }
 
     /// `User.groups` des utilisateurs d'une page, en une requête groupée.

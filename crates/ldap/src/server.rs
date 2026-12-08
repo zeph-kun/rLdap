@@ -1419,7 +1419,11 @@ impl Session {
         let entry = match self.entry_for_target(&target).await {
             Ok(Some(e)) => e,
             Ok(None) => {
-                return self.compare_done(msgid, LdapResultCode::NoSuchObject, "entrée inexistante");
+                return self.compare_done(
+                    msgid,
+                    LdapResultCode::NoSuchObject,
+                    "entrée inexistante",
+                );
             }
             Err(_) => return self.compare_done(msgid, LdapResultCode::Other, "erreur interne"),
         };

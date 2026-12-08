@@ -1,10 +1,15 @@
-//! Rétention du journal d'audit (A3).
+//! Rétention du journal d'audit (A3, partitionnée en A2).
 //!
-//! `AUDIT_RETENTION_DAYS` (défaut 90) : une tâche fondue purge les lignes
-//! d'audit plus vieilles que la rétention, AU DÉMARRAGE (premier tick
-//! immédiat) puis toutes les 24 h. La purge s'exécute en lots bornés
-//! ([`PgDirectory::purge_audit_older_than`]) : elle ne bloque jamais un
-//! bind dont l'audit s'insère pendant ce temps.
+//! `AUDIT_RETENTION_DAYS` (défaut 90) : une tâche fondue entretient
+//! `audit_log` AU DÉMARRAGE (premier tick immédiat) puis toutes les 24 h :
+//!
+//! 1. crée à l'avance les partitions mensuelles du mois courant et des
+//!    deux suivants ([`PgDirectory::ensure_audit_partitions`]) ;
+//! 2. purge les lignes plus vieilles que la rétention
+//!    ([`PgDirectory::purge_audit_older_than`]) : `DROP` des partitions
+//!    entièrement périmées, `DELETE` en lots bornés pour la partition à
+//!    cheval — elle ne bloque jamais un bind dont l'audit s'insère pendant
+//!    ce temps.
 //!
 //! Écart à consigner dans SPEC.md : la purge est PAR PROCESSUS — en
 //! multi-instance, chaque instance purge indépendamment ; l'opération est
@@ -30,6 +35,15 @@ pub fn spawn_audit_purge(dir: PgDirectory, retention_days: i64) -> tokio::task::
         let mut tick = tokio::time::interval(PURGE_INTERVAL);
         loop {
             tick.tick().await;
+            match dir.ensure_audit_partitions().await {
+                Ok(0) => tracing::debug!("audit : partitions à jour"),
+                Ok(n) => tracing::info!(created = n, "audit : partitions mensuelles créées"),
+                // Sans partition, les lignes tombent dans la partition par
+                // défaut : rien n'est perdu, la purge redevient un DELETE.
+                Err(err) => {
+                    tracing::error!(error = %err, "audit : création des partitions impossible")
+                }
+            }
             let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days);
             match dir.purge_audit_older_than(cutoff).await {
                 Ok(0) => tracing::debug!("audit : aucune ligne à purger"),

@@ -145,7 +145,7 @@ async fn bind_readonly_reussit_sur_ldaps_puis_recherche() {
         }),
         ..config()
     };
-    let addr = serve_tls(dir, cfg)
+    let addr = serve_tls(dir.clone(), cfg)
         .await
         .expect("serveur LDAPS démarré sur port éphémère");
 
@@ -165,7 +165,9 @@ async fn bind_readonly_reussit_sur_ldaps_puis_recherche() {
         .expect("recherche réussie");
     assert!(!entries.is_empty(), "l'entrée racine est renvoyée");
 
-    // Le bind readonly est audité par le Core (M6), resource_id NULL.
+    // Le bind readonly est audité par le Core (M6), resource_id NULL —
+    // par l'écrivain asynchrone (A2) : flush, puis lecture.
+    dir.flush_audit().await;
     let (n,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM audit_log WHERE actor = $1 AND action = 'bind_success'",
     )

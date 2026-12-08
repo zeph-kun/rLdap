@@ -15,6 +15,7 @@
 //! (ou du fichier, hors du dépôt) ; absence de token SCIM ou de mot de
 //! passe readonly => erreur de démarrage claire.
 
+use ldap_scim_core::kdf::{Kdf, KdfParams};
 use serde::{Deserialize, Serialize};
 
 /// Erreur de configuration : message destiné à l'opérateur au démarrage.
@@ -87,6 +88,17 @@ pub struct Config {
     pub ldap_bind_lockout_seconds: u64,
     /// Rétention du journal d'audit, en jours (A3, purge quotidienne).
     pub audit_retention_days: i64,
+    /// KDF des mots de passe (A2) : mémoire argon2id en Kio (défaut
+    /// 19 456). Changer un paramètre re-hache chaque compte à son
+    /// prochain bind réussi.
+    pub password_argon2_m_kib: u32,
+    /// KDF : nombre de passes argon2id (défaut 2).
+    pub password_argon2_t: u32,
+    /// KDF : parallélisme interne d'un calcul argon2id (défaut 1).
+    pub password_argon2_p: u32,
+    /// KDF : calculs simultanés au plus sur le pool bloquant ; 0 = auto
+    /// (`max(1, cœurs - 2)`).
+    pub password_kdf_max_parallel: usize,
     /// Certificat PEM du LDAPS : `Some` avec `ldap_tls_key` => LDAPS actif.
     pub ldap_tls_cert: Option<String>,
     /// Clé privée PEM du LDAPS.
@@ -119,6 +131,10 @@ impl Default for Config {
             ldap_bind_lockout_window_secs: 60,
             ldap_bind_lockout_seconds: 300,
             audit_retention_days: 90,
+            password_argon2_m_kib: KdfParams::default().m_kib,
+            password_argon2_t: KdfParams::default().t,
+            password_argon2_p: KdfParams::default().p,
+            password_kdf_max_parallel: 0,
             ldap_tls_cert: None,
             ldap_tls_key: None,
             log_level: None,
@@ -204,6 +220,45 @@ impl Config {
             &mut self.audit_retention_days,
             &mut self.config_errors,
         );
+        // A2 : paramètres du KDF des mots de passe.
+        set_num(
+            &get,
+            "PASSWORD_ARGON2_M_KIB",
+            &mut self.password_argon2_m_kib,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "PASSWORD_ARGON2_T",
+            &mut self.password_argon2_t,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "PASSWORD_ARGON2_P",
+            &mut self.password_argon2_p,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "PASSWORD_KDF_MAX_PARALLEL",
+            &mut self.password_kdf_max_parallel,
+            &mut self.config_errors,
+        );
+    }
+
+    /// Paramètres du KDF (A2) ; `password_kdf_max_parallel = 0` => défaut
+    /// `max(1, cœurs - 2)`.
+    pub fn kdf_params(&self) -> KdfParams {
+        KdfParams {
+            m_kib: self.password_argon2_m_kib,
+            t: self.password_argon2_t,
+            p: self.password_argon2_p,
+            max_parallel: match self.password_kdf_max_parallel {
+                0 => ldap_scim_core::kdf::default_max_parallel(),
+                n => n,
+            },
+        }
     }
 
     /// Chargement complet : défauts, puis fichier `LDAP_SCIM_CONFIG`
@@ -257,6 +312,13 @@ impl Config {
                  pour tout supprimer ou reculer dans le temps."
                     .to_string(),
             ));
+        }
+        // A2 : des paramètres argon2 invalides (m < 8 × p, t = 0…) sont
+        // refusés au démarrage plutôt qu'au premier bind.
+        if let Err(err) = Kdf::new(self.kdf_params()) {
+            return Err(ConfigError(format!(
+                "PASSWORD_ARGON2_M_KIB / _T / _P : {err} (défauts : 19456, 2, 1)"
+            )));
         }
         if self.ldap_readonly_password.is_empty() {
             return Err(ConfigError(
@@ -537,6 +599,42 @@ mod tests {
         config.apply_env_overrides(|k| env.get(k).cloned());
         let err = config.validate().unwrap_err();
         assert!(err.0.contains("AUDIT_RETENTION_DAYS"), "message : {err}");
+    }
+
+    #[test]
+    fn l_environnement_configure_le_kdf_et_refuse_des_parametres_invalides() {
+        // Défauts : argon2id m = 19 MiB, t = 2, p = 1, parallélisme auto.
+        let config = valid();
+        let params = config.kdf_params();
+        assert_eq!((params.m_kib, params.t, params.p), (19_456, 2, 1));
+        assert_eq!(
+            params.max_parallel,
+            ldap_scim_core::kdf::default_max_parallel()
+        );
+
+        let mut config = valid();
+        let env: HashMap<&str, String> = [
+            ("PASSWORD_ARGON2_M_KIB", "65536".to_string()),
+            ("PASSWORD_ARGON2_T", "3".to_string()),
+            ("PASSWORD_ARGON2_P", "2".to_string()),
+            ("PASSWORD_KDF_MAX_PARALLEL", "4".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        config.validate().unwrap();
+        let params = config.kdf_params();
+        assert_eq!(
+            (params.m_kib, params.t, params.p, params.max_parallel),
+            (65_536, 3, 2, 4)
+        );
+
+        // m < 8 × p : argon2 refuse, le démarrage aussi (message clair).
+        let mut config = valid();
+        config.password_argon2_m_kib = 8;
+        config.password_argon2_p = 4;
+        let err = config.validate().unwrap_err();
+        assert!(err.0.contains("PASSWORD_ARGON2"), "message : {err}");
     }
 
     #[test]

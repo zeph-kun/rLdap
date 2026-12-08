@@ -108,6 +108,8 @@ async fn purge_supprime_les_vieilles_lignes_et_garde_les_recentes() {
     dir.audit_service_bind("recent@example", true)
         .await
         .unwrap();
+    // A2 : l'audit des binds est asynchrone ; flush = tout est écrit.
+    dir.flush_audit().await;
     let avant = count_audit(&pool).await;
     assert!(avant >= 2, "les deux lignes sont en place : {avant}");
 
@@ -154,6 +156,8 @@ async fn purge_massive_en_lots_bornes_ne_bloque_pas_les_insertions_concurrentes(
                     .await
                     .unwrap();
             }
+            // A2 : écrivain asynchrone — tout est écrit au retour du flush.
+            dir.flush_audit().await;
         })
     };
     let purged = purge.await.unwrap().unwrap();
@@ -190,6 +194,7 @@ async fn tache_de_retention_purge_au_demarrage_puis_tourne_en_runtime() {
     // de la rétention est purgée AU DÉMARRAGE, sans attendre 24 h.
     insert_old(&pool, 120, 1).await;
     dir.audit_service_bind("frais@example", true).await.unwrap();
+    dir.flush_audit().await;
 
     let _task = ldap_scim_server::audit_retention::spawn_audit_purge(dir, 90);
 
@@ -213,10 +218,12 @@ async fn tache_de_retention_purge_au_demarrage_puis_tourne_en_runtime() {
 
     // Le runtime continue de purger : une nouvelle ligne récente insérée
     // APRÈS le démarrage ne disparaît pas non plus (la tâche vit encore).
-    PgDirectory::new(pool.clone())
+    let runtime = PgDirectory::new(pool.clone());
+    runtime
         .audit_service_bind("runtime@example", true)
         .await
         .unwrap();
+    runtime.flush_audit().await;
     let (frais,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM audit_log WHERE actor IN ('frais@example', 'runtime@example')",
     )

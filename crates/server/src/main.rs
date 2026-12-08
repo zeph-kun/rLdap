@@ -12,7 +12,9 @@
 //! l'environnement (ou le fichier TOML `LDAP_SCIM_CONFIG`), jamais du
 //! dépôt.
 
+use ldap_scim_core::audit_sink::{AuditSink, AuditSinkConfig};
 use ldap_scim_core::directory::PgDirectory;
+use ldap_scim_core::kdf::Kdf;
 use ldap_scim_ldap::{
     LdapConfig, LdapMetrics, TlsConfig, serve_tls_with_shutdown, serve_with_shutdown,
 };
@@ -29,6 +31,10 @@ use tracing_subscriber::EnvFilter;
 /// les requêtes en vol se terminent, mais un client qui ne rend pas sa
 /// connexion ne retient pas le processus en otage.
 const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Deadline de la vidange de l'audit des binds (A2), après le drain des
+/// vues : 10 s + 5 s restent sous le `TimeoutStopSec=20` de systemd.
+const AUDIT_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -77,8 +83,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // la source de vérité, chaque écriture y passe (write-through). Le clone
     // PARTAGE l'état : une écriture SCIM est visible immédiatement côté LDAP.
     // Cohérent par construction tant que tout passe par ce processus.
-    let directory =
-        ldap_scim_core::cache::CachedDirectory::load(PgDirectory::new(pool.clone())).await?;
+    //
+    // A2 : KDF des mots de passe sur pool bloquant borné (paramètres
+    // PASSWORD_ARGON2_* validés par Config::validate) ; audit des binds par
+    // l'écrivain asynchrone, dont on garde un handle pour le vider à
+    // l'arrêt.
+    let kdf = Kdf::new(config.kdf_params())?;
+    tracing::info!(params = ?kdf.params(), "KDF des mots de passe : argon2id");
+    let audit = AuditSink::new(pool.clone(), AuditSinkConfig::default());
+    let directory = ldap_scim_core::cache::CachedDirectory::load(PgDirectory::with_parts(
+        pool.clone(),
+        kdf,
+        audit.clone(),
+    ))
+    .await?;
     tracing::info!("directory cache loaded");
 
     // A2 (sync multi-instances) : écoute ldap_scim_cache — une écriture
@@ -178,6 +196,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => {
             tracing::warn!("deadline de drain dépassée : arrêt forcé des connexions restantes")
         }
+    }
+    // A2 : l'audit des binds en file est écrit AVANT de fermer le pool.
+    // Une base injoignable ne retient pas l'arrêt au-delà de la deadline,
+    // mais les lignes abandonnées sont comptées et journalisées : jamais
+    // de perte silencieuse.
+    match tokio::time::timeout(AUDIT_DRAIN_DEADLINE, audit.shutdown()).await {
+        Ok(()) => tracing::info!(stats = ?audit.stats(), "audit : file vidée"),
+        Err(_) => tracing::error!(
+            lost = audit.stats().pending(),
+            "audit : PostgreSQL injoignable, lignes d'audit non écrites à l'arrêt"
+        ),
     }
     pool.close().await;
     tracing::info!("arrêt propre (code 0)");

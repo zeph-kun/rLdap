@@ -122,8 +122,11 @@ async fn audit_of(pool: &PgPool, resource_id: Uuid) -> Vec<AuditRow> {
 }
 
 /// Toutes les entrées d'audit dont l'actor contient `needle` (aucune
-/// n'est écrite sans actor).
-async fn audit_by_actor(pool: &PgPool, needle: &str) -> Vec<AuditRow> {
+/// n'est écrite sans actor). A2 : l'audit des binds part par l'écrivain
+/// asynchrone ; `flush_audit` attend que tout ce qui a été accepté soit
+/// écrit avant de lire.
+async fn audit_by_actor(dir: &PgDirectory, pool: &PgPool, needle: &str) -> Vec<AuditRow> {
+    dir.flush_audit().await;
     let pattern = format!("%{needle}%");
     sqlx::query_as::<_, AuditRow>(
         "SELECT source, actor, action, resource_type, resource_id, detail \
@@ -247,7 +250,7 @@ async fn bind_reussi_produit_une_entree_bind_success() {
     let user = dir.verify_bind(&name, "s3cret-bind!").await.unwrap();
     assert!(user.is_some(), "le bind doit réussir");
 
-    let rows = audit_by_actor(&pool, &name).await;
+    let rows = audit_by_actor(&dir, &pool, &name).await;
     let binds: Vec<&AuditRow> = rows.iter().filter(|r| r.action.contains("bind")).collect();
     assert_eq!(binds.len(), 1, "un bind => une entrée de bind");
     assert_eq!(binds[0].source, "ldap");
@@ -276,7 +279,7 @@ async fn bind_echoue_produit_une_entree_bind_failure() {
     // Mauvais mot de passe : utilisateur connu => resource_id renseigné.
     let user = dir.verify_bind(&name, "mauvais").await.unwrap();
     assert!(user.is_none());
-    let rows = audit_by_actor(&pool, &name).await;
+    let rows = audit_by_actor(&dir, &pool, &name).await;
     let binds: Vec<&AuditRow> = rows.iter().filter(|r| r.action.contains("bind")).collect();
     assert_eq!(binds.len(), 1);
     assert_eq!(binds[0].source, "ldap");
@@ -288,7 +291,7 @@ async fn bind_echoue_produit_une_entree_bind_failure() {
     let ghost = unique("ghost");
     let user = dir.verify_bind(&ghost, "peu importe").await.unwrap();
     assert!(user.is_none());
-    let rows = audit_by_actor(&pool, &ghost).await;
+    let rows = audit_by_actor(&dir, &pool, &ghost).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].action, "bind_failure");
     assert_eq!(rows[0].resource_id, None);
@@ -296,7 +299,7 @@ async fn bind_echoue_produit_une_entree_bind_failure() {
     // Mot de passe vide : refusé, audité comme échec.
     let user = dir.verify_bind(&name, "").await.unwrap();
     assert!(user.is_none());
-    let rows = audit_by_actor(&pool, &name).await;
+    let rows = audit_by_actor(&dir, &pool, &name).await;
     let binds: Vec<&AuditRow> = rows.iter().filter(|r| r.action.contains("bind")).collect();
     assert_eq!(binds.len(), 2, "le bind à mot de passe vide est audité");
     assert_eq!(binds[1].action, "bind_failure");
@@ -314,7 +317,7 @@ async fn bind_readonly_est_audite_avec_ressource_null() {
     dir.audit_service_bind(&ro_dn, true).await.unwrap();
     dir.audit_service_bind(&ro_dn, false).await.unwrap();
 
-    let rows = audit_by_actor(&pool, &ro_dn).await;
+    let rows = audit_by_actor(&dir, &pool, &ro_dn).await;
     assert_eq!(rows.len(), 2, "succès et échec du bind readonly audités");
     assert_eq!(rows[0].action, "bind_success");
     assert_eq!(rows[1].action, "bind_failure");
@@ -397,7 +400,7 @@ async fn aucun_mot_de_passe_ni_hash_dans_l_audit() {
     assert!(hash.starts_with("$argon2"));
 
     // …mais ni le clair ni le hash n'apparaissent dans l'audit.
-    let rows = audit_by_actor(&pool, &name).await;
+    let rows = audit_by_actor(&dir, &pool, &name).await;
     assert!(!rows.is_empty());
     for r in &rows {
         let detail = r.detail.as_ref().map(|d| d.to_string()).unwrap_or_default();
