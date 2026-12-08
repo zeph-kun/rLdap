@@ -82,7 +82,6 @@ pub async fn run() -> CmdResult {
 
     // Hook métriques (M6) partagé : la vue LDAP incrémente, /metrics lit.
     let ldap_metrics = Arc::new(LdapMetrics::new());
-    let metrics = Arc::new(Metrics::new(Arc::clone(&ldap_metrics)));
 
     // Index en RAM (comme OpenDJ) : les lectures des deux vues sont servies
     // depuis les index B-tree/HashMap du CachedDirectory ; PostgreSQL reste
@@ -97,6 +96,8 @@ pub async fn run() -> CmdResult {
     let kdf = Kdf::new(config.kdf_params())?;
     tracing::info!(params = ?kdf.params(), "KDF des mots de passe : argon2id");
     let audit = AuditSink::new(pool.clone(), AuditSinkConfig::default());
+    let metrics =
+        Arc::new(Metrics::new(Arc::clone(&ldap_metrics)).with_core(kdf.clone(), audit.clone()));
     let directory = ldap_scim_core::cache::CachedDirectory::load(PgDirectory::with_parts(
         pool.clone(),
         kdf,

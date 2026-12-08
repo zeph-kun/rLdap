@@ -49,3 +49,11 @@ argon2 = "0.5"
 ldap3_proto = "0.7"
 ldap3 = "0.11"
 rand = "0.9"
+
+# Binaire de production, mesuré en A/B (README.md, « Performance du
+# binaire »). `panic = "unwind"` est le défaut, écrit pour qu'on le garde :
+# la panique d'une tâche ne doit pas arrêter le serveur.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

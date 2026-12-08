@@ -231,7 +231,7 @@ plus ; les lignes abandonnées sont comptées dans un log `ERROR`).
 
 ```bash
 kill -TERM <pid>   # ou systemctl stop ldap-scim
-# logs : "SIGTERM reçu" -> "arrêt gracieux : drain des vues" -> "arrêt propre (code 0)"
+# logs : "arrêt gracieux demandé" -> "arrêt gracieux : drain des vues" -> "arrêt propre (code 0)"
 ```
 
 ### Logs
@@ -301,6 +301,8 @@ expose :
 | `http_request_duration_seconds{route,method,status_class}` | histogramme de latence SCIM, par **gabarit** de route (`/scim/v2/Users/{id}`, jamais le chemin brut ; `unmatched` hors routes), méthode bornée (`OTHER` pour une méthode exotique), classe `2xx`…`5xx` |
 | `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_open_fds`, `process_max_fds`, `process_cpu_seconds_total`, `process_threads`, `process_start_time_seconds` | processus, lus dans `/proc/self` (Linux ; ailleurs, rien) |
 | `tokio_runtime_workers`, `tokio_runtime_alive_tasks`, `tokio_runtime_global_queue_depth`, `tokio_runtime_busy_seconds_total` | runtime tokio (API stable) : une file globale qui grossit signale un runtime saturé |
+| `password_kdf_operations_total{op="hash"\|"verify"}` | calculs argon2id exécutés (vérifications factices comprises) |
+| `audit_records_enqueued_total`, `audit_records_written_total`, `audit_records_rejected_total`, `audit_write_failures_total`, `audit_records_pending` | écrivain asynchrone de l'audit des binds : un `audit_records_pending` qui monte signale PostgreSQL en retard |
 
 Les sondes (`/healthz`, `/readyz`, `/metrics`) ne sont pas comptées.
 
@@ -533,6 +535,27 @@ reproduction dans [BENCH.md](BENCH.md)) :
 | Sous-chaîne `(uid=X*)` | ~33 200 op/s | ~410 op/s |
 | Presence `(objectClass=…)` | ~4 650 op/s | refusée (non indexée) |
 | Mémoire | 261 Mo | 649 Mo |
+
+### Performance du binaire
+
+Le binaire utilise l'allocateur **mimalloc** (feature `mimalloc`, active par
+défaut) et le profil release `lto = "fat"`, `codegen-units = 1`. Mesures du
+2026-12-08 : 10 000 utilisateurs, `ldap_bench` à 12 workers sur la même
+machine (portable 12 threads), 5 tours intercalés, médianes.
+
+| Variante | `(uid=X)` op/s | Presence op/s | RSS après presence | Binaire |
+|---|---|---|---|---|
+| système, release par défaut | 111 500 | 5 000 | 54 Mio | 14,4 Mo |
+| mimalloc seul | 114 700 | 6 480 | 109 Mio | 14,6 Mo |
+| LTO fat seul | 119 300 | 5 420 | 53 Mio | 9,4 Mo |
+| **mimalloc + LTO fat** (retenu) | **120 400** | **7 030** | 108 Mio | 9,7 Mo |
+
+Bind (argon2id, 3 tours, LTO fat dans les deux cas) : débit équivalent
+(108 à 129 bind/s), mémoire de pointe de 177 à 197 Mio avec mimalloc contre
+311 à 330 Mio avec l'allocateur système. mimalloc garde donc plus de mémoire
+après les gros parcours, mais la pointe du processus, atteinte pendant les
+binds, est plus basse. Pour revenir à l'allocateur système :
+`cargo build --release -p ldap_scim_server --no-default-features`.
 
 ## Tests
 

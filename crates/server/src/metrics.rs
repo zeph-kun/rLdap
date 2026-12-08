@@ -15,7 +15,11 @@
 //!   histogramme de latence par gabarit de route
 //!   ([`crate::http_metrics`]) ;
 //! - métriques du processus (`/proc/self`, Linux) et du runtime tokio
-//!   ([`crate::process_metrics`]).
+//!   ([`crate::process_metrics`]) ;
+//! - KDF des mots de passe (`password_kdf_operations_total{op}`) et
+//!   écrivain d'audit des binds (`audit_records_*`,
+//!   `audit_write_failures_total`), une fois branchés par
+//!   [`Metrics::with_core`].
 //!
 //! Choix M6 documenté : `/metrics` n'est PAS protégé par le Bearer —
 //! c'est un endpoint d'infrastructure, hors `/scim/v2`, destiné au
@@ -32,6 +36,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ldap_scim_core::Directory;
+use ldap_scim_core::audit_sink::AuditSink;
+use ldap_scim_core::kdf::Kdf;
 use ldap_scim_ldap::LdapMetrics;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +60,8 @@ pub struct Metrics {
     total: AtomicU64,
     /// Latence par gabarit de route (histogramme).
     http_latency: HttpLatency,
+    /// KDF et écrivain d'audit du Core, lus au rendu.
+    core: Option<(Kdf, AuditSink)>,
 }
 
 impl Metrics {
@@ -64,7 +72,15 @@ impl Metrics {
             http: Mutex::new(BTreeMap::new()),
             total: AtomicU64::new(0),
             http_latency: HttpLatency::new(),
+            core: None,
         }
+    }
+
+    /// Branche les compteurs du Core (le binaire passe les handles qu'il
+    /// donne aussi à son annuaire : les clones partagent les compteurs).
+    pub fn with_core(mut self, kdf: Kdf, audit: AuditSink) -> Self {
+        self.core = Some((kdf, audit));
+        self
     }
 
     /// Enregistre la latence d'une requête de la vue SCIM (`route` : le
@@ -130,8 +146,64 @@ impl Metrics {
             "process_uptime_seconds {}\n",
             self.uptime_seconds()
         ));
+        if let Some((kdf, audit)) = &self.core {
+            render_core(&mut out, kdf, audit);
+        }
         crate::process_metrics::render(&mut out);
         out
+    }
+}
+
+/// Familles du Core : calculs argon2 et file d'audit des binds. Un
+/// `audit_records_pending` qui monte signale PostgreSQL en retard.
+fn render_core(out: &mut String, kdf: &Kdf, audit: &AuditSink) {
+    let kdf = kdf.stats();
+    out.push_str("# HELP password_kdf_operations_total Calculs argon2id exécutés.\n");
+    out.push_str("# TYPE password_kdf_operations_total counter\n");
+    out.push_str(&format!(
+        "password_kdf_operations_total{{op=\"hash\"}} {}\n",
+        kdf.hashes
+    ));
+    out.push_str(&format!(
+        "password_kdf_operations_total{{op=\"verify\"}} {}\n",
+        kdf.verifications
+    ));
+    let audit = audit.stats();
+    for (name, kind, help, value) in [
+        (
+            "audit_records_enqueued_total",
+            "counter",
+            "Lignes d'audit acceptées par l'écrivain asynchrone.",
+            audit.enqueued,
+        ),
+        (
+            "audit_records_written_total",
+            "counter",
+            "Lignes d'audit écrites dans PostgreSQL.",
+            audit.written,
+        ),
+        (
+            "audit_records_rejected_total",
+            "counter",
+            "Lignes d'audit refusées définitivement par PostgreSQL.",
+            audit.rejected,
+        ),
+        (
+            "audit_write_failures_total",
+            "counter",
+            "Essais d'écriture d'audit échoués (réessais compris).",
+            audit.failures,
+        ),
+        (
+            "audit_records_pending",
+            "gauge",
+            "Lignes d'audit acceptées mais pas encore écrites.",
+            audit.pending(),
+        ),
+    ] {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
     }
 }
 
@@ -395,6 +467,27 @@ mod tests {
     async fn body(res: Response) -> String {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// Les compteurs du Core suivent les handles partagés ; sans
+    /// branchement, leurs familles sont absentes.
+    #[tokio::test]
+    async fn metrics_expose_le_kdf_et_l_audit_du_core() {
+        let bare = Metrics::new(Arc::new(LdapMetrics::new()));
+        assert!(!bare.render().contains("password_kdf_"));
+
+        let kdf = Kdf::new(Default::default()).unwrap();
+        // Pool paresseux : aucune connexion, rien n'est écrit.
+        let pool = sqlx::PgPool::connect_lazy("postgres://x:x@127.0.0.1:1/x").unwrap();
+        let audit = AuditSink::new(pool, Default::default());
+        let metrics = Metrics::new(Arc::new(LdapMetrics::new())).with_core(kdf.clone(), audit);
+        kdf.hash("un mot de passe").await.unwrap();
+
+        let body = metrics.render();
+        assert!(body.contains("password_kdf_operations_total{op=\"hash\"} 1\n"));
+        assert!(body.contains("password_kdf_operations_total{op=\"verify\"} 0\n"));
+        assert!(body.contains("# TYPE audit_records_pending gauge\naudit_records_pending 0\n"));
+        assert!(body.contains("audit_write_failures_total 0\n"));
     }
 
     #[tokio::test]
