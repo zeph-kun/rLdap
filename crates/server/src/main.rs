@@ -117,6 +117,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bind_lockout_window_secs: config.ldap_bind_lockout_window_secs,
         bind_lockout_seconds: config.ldap_bind_lockout_seconds,
         metrics: Some(Arc::clone(&ldap_metrics)),
+        // P1/P2 : palier global du verrouillage, plafonds de session.
+        bind_lockout_max_global: config.ldap_bind_lockout_max_global,
+        max_connections: config.ldap_max_connections,
+        idle_timeout_secs: config.ldap_idle_timeout_secs,
+        tls_handshake_timeout_secs: config.ldap_tls_handshake_timeout_secs,
+        write_timeout_secs: config.ldap_write_timeout_secs,
+        max_inflight: config.ldap_max_inflight,
+        max_search_secs: config.ldap_max_search_secs,
         ..LdapConfig::default()
     };
     let ldap = serve_with_shutdown(Arc::new(directory.clone()), ldap_config.clone()).await?;
