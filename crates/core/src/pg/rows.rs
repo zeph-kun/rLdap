@@ -4,7 +4,7 @@
 //! (`groups_for_users`, `members_for_groups`) vivent dans `mod.rs`.
 
 use crate::model::{
-    Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, User,
+    Email, EnterpriseUser, Group, GroupRef, ManagerRef, MemberRef, Meta, Name, PosixAccount, User,
 };
 use sqlx::Row;
 use sqlx::postgres::PgRow;
@@ -24,16 +24,21 @@ pub(super) fn group_from_row(row: &PgRow, members: Vec<MemberRef>) -> Group {
             created: row.get("created_at"),
             last_modified: row.get("updated_at"),
             location: None,
+            version: row.get("version"),
         },
     }
 }
+
+/// Colonnes d'un groupe (sans les membres, chargés à part).
+pub(super) const GROUP_COLUMNS: &str =
+    "g.id, g.external_id, g.display_name, g.created_at, g.updated_at, g.version";
 
 /// Colonnes d'un utilisateur, manager inclus (LEFT JOIN : `manager_name`
 /// est NULL quand `manager_id` l'est ou vise une ligne absente).
 pub(super) const USER_COLUMNS: &str = "u.id, u.external_id, u.user_name, u.formatted_name, \
      u.family_name, u.given_name, u.display_name, u.emails, u.active, \
      u.employee_number, u.department, u.manager_id, \
-     m.user_name AS manager_name, u.created_at, u.updated_at";
+     m.user_name AS manager_name, u.created_at, u.updated_at, u.version";
 
 /// Construit un [`User`] depuis une ligne de `users` (jointure manager
 /// incluse). `groups` est passé par l'appelant : lecture seule, dérivée de
@@ -84,6 +89,23 @@ pub(super) fn user_from_row(row: &PgRow, groups: Vec<GroupRef>) -> User {
             created: row.get("created_at"),
             last_modified: row.get("updated_at"),
             location: None,
+            version: row.get("version"),
         },
+    }
+}
+
+/// Attributs `posixAccount` d'une ligne `users` (colonnes `uid_number`,
+/// `gid_number`, `home_directory`). Attribués par le Core à la création :
+/// une ligne sans numéros (seed manuel) n'a rien à exposer.
+pub(super) fn posix_from_row(row: &PgRow) -> Option<PosixAccount> {
+    let uid_number: Option<i32> = row.get("uid_number");
+    let gid_number: Option<i32> = row.get("gid_number");
+    match (uid_number, gid_number) {
+        (Some(uid), Some(gid)) => Some(PosixAccount {
+            uid_number: i64::from(uid),
+            gid_number: i64::from(gid),
+            home_directory: row.get("home_directory"),
+        }),
+        _ => None,
     }
 }

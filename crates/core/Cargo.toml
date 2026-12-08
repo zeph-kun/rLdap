@@ -18,3 +18,4 @@ argon2 = { workspace = true }
 rand = { workspace = true }
 pest = { workspace = true }
 pest_derive = { workspace = true }
+futures-util = "0.3"

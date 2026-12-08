@@ -51,6 +51,8 @@ struct UserRecord {
     manager_id: Option<Uuid>,
     created: DateTime<Utc>,
     last_modified: DateTime<Utc>,
+    /// `meta.version` : 1 à la création, +1 à chaque écriture.
+    version: i64,
 }
 
 /// Enregistrement `groups` : l'appartenance vit ici (elle ne se modifie
@@ -66,6 +68,8 @@ struct GroupRecord {
     members: Vec<MemberRef>,
     created: DateTime<Utc>,
     last_modified: DateTime<Utc>,
+    /// `meta.version` : 1 à la création, +1 à chaque écriture.
+    version: i64,
 }
 
 /// Annuaire volatil, sûr pour un usage concurrent (`RwLock`). Ordre de
@@ -104,6 +108,7 @@ impl InMemoryDirectory {
                 .and_then(|e| e.manager.as_ref().map(|m| m.value)),
             created: user.meta.created,
             last_modified: user.meta.last_modified,
+            version: user.meta.version,
         };
         self.users
             .write()
@@ -120,6 +125,7 @@ impl InMemoryDirectory {
             members: group.members,
             created: group.meta.created,
             last_modified: group.meta.last_modified,
+            version: group.meta.version,
         };
         self.groups
             .write()
@@ -147,6 +153,7 @@ fn user_meta(rec: &UserRecord) -> Meta {
         created: rec.created,
         last_modified: rec.last_modified,
         location: None,
+        version: rec.version,
     }
 }
 
@@ -156,6 +163,7 @@ fn group_meta(rec: &GroupRecord) -> Meta {
         created: rec.created,
         last_modified: rec.last_modified,
         location: None,
+        version: rec.version,
     }
 }
 
@@ -462,6 +470,7 @@ impl Directory for InMemoryDirectory {
             manager_id,
             created: now,
             last_modified: now,
+            version: 1,
         };
         tracing::info!(resource = "User", id = %rec.id, source = "scim", operation = "create", "utilisateur créé");
         users.push(rec.clone());
@@ -482,6 +491,7 @@ impl Directory for InMemoryDirectory {
             members,
             created: now,
             last_modified: now,
+            version: 1,
         };
         tracing::info!(resource = "Group", id = %rec.id, source = "scim", operation = "create", "groupe créé");
         groups.push(rec.clone());
@@ -513,6 +523,7 @@ impl Directory for InMemoryDirectory {
             manager_id,
             created: existing.created,
             last_modified: Utc::now(),
+            version: existing.version + 1,
         };
         *users.iter_mut().find(|u| u.id == id).expect("déjà vérifié") = rec.clone();
         tracing::info!(resource = "User", id = %id, source = "scim", operation = "replace", "utilisateur remplacé");
@@ -535,6 +546,7 @@ impl Directory for InMemoryDirectory {
             members,
             created: existing.created,
             last_modified: Utc::now(),
+            version: existing.version + 1,
         };
         *groups
             .iter_mut()
@@ -553,10 +565,23 @@ impl Directory for InMemoryDirectory {
         if users.len() == before {
             return Err(DirectoryError::NotFound);
         }
+        // Comme PostgreSQL : les personnes encadrées perdent leur manager
+        // et les groupes un membre, leurs versions croissent.
+        let now = Utc::now();
+        for u in users.iter_mut().filter(|u| u.manager_id == Some(id)) {
+            u.manager_id = None;
+            u.version += 1;
+            u.last_modified = now;
+        }
         drop(users);
         let mut groups = self.groups.write().expect("in_memory lock poisoned");
         for g in groups.iter_mut() {
+            let members = g.members.len();
             g.members.retain(|m| m.value != id);
+            if g.members.len() != members {
+                g.version += 1;
+                g.last_modified = now;
+            }
         }
         tracing::info!(resource = "User", id = %id, source = "scim", operation = "delete", "utilisateur supprimé");
         Ok(())
@@ -620,6 +645,8 @@ impl Directory for InMemoryDirectory {
             manager_id: state.manager_id,
             created: existing.created,
             last_modified: Utc::now(),
+            // Un PATCH sans opération n'écrit rien (comme PostgreSQL).
+            version: existing.version + i64::from(!ops.is_empty()),
         };
         *users.iter_mut().find(|u| u.id == id).expect("déjà vérifié") = rec.clone();
         tracing::info!(resource = "User", id = %id, source = "scim", operation = "patch", ops = ops.len(), "utilisateur patché");
@@ -658,6 +685,8 @@ impl Directory for InMemoryDirectory {
             members: resolve_members(&users, &members)?,
             created: existing.created,
             last_modified: Utc::now(),
+            // Un PATCH sans opération n'écrit rien (comme PostgreSQL).
+            version: existing.version + i64::from(!ops.is_empty()),
         };
         check_display_name(&groups, &rec.display_name, Some(id))?;
         *groups

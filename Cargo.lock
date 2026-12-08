@@ -1000,6 +1000,7 @@ dependencies = [
  "argon2",
  "async-trait",
  "chrono",
+ "futures-util",
  "pest",
  "pest_derive",
  "rand 0.9.5",

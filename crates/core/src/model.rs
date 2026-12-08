@@ -91,6 +91,45 @@ pub struct Meta {
     pub last_modified: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Compteur d'écritures de la ressource (colonne `version`) :
+    /// strictement croissant dans l'ordre des commits, contrairement à
+    /// `last_modified`. Sérialisé en ETag faible, `"W/\"<n>\""` (RFC 7644
+    /// §3.14) : faible, car les `display` dérivés d'autres ressources
+    /// (`members[].display`, `groups[]`, `manager.displayName`) peuvent
+    /// changer sans que la version de la ressource change.
+    #[serde(with = "weak_etag")]
+    pub version: i64,
+}
+
+impl Meta {
+    /// ETag faible de la ressource (`W/"<version>"`, RFC 7644 §3.14), tel
+    /// que sérialisé dans `meta.version`.
+    pub fn etag(&self) -> String {
+        weak_etag::to_etag(self.version)
+    }
+}
+
+/// (Dé)sérialisation de `meta.version` en ETag faible (RFC 7232 §2.3) :
+/// `W/"<n>"`. À la lecture, la forme forte `"<n>"` est aussi acceptée.
+mod weak_etag {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn to_etag(version: i64) -> String {
+        format!("W/\"{version}\"")
+    }
+
+    pub(super) fn serialize<S: Serializer>(version: &i64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&to_etag(*version))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+        let raw = String::deserialize(d)?;
+        let tag = raw.strip_prefix("W/").unwrap_or(&raw);
+        tag.strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| D::Error::custom(format!("meta.version : ETag invalide « {raw} »")))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
