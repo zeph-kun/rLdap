@@ -584,7 +584,11 @@ async fn supprimer_un_utilisateur_incremente_ses_groupes_et_ses_subordonnes() {
 /// Critère « Terminé quand » : PATCH qui ajoute un membre à un groupe de
 /// 10 000 membres, et remplacement complet du même groupe, mesurés. Le
 /// chiffre (médiane de 5, appel complet relecture comprise) est affiché :
-/// `cargo test --test pg_writes gros_groupe -- --nocapture`.
+/// `cargo test --release --test pg_writes gros_groupe -- --nocapture`.
+///
+/// Le seuil de 100 ms vaut pour un build optimisé. En debug, à côté des
+/// autres tests, la médiane le frôle : le seuil de 500 ms n'y sert qu'à
+/// attraper le retour à une écriture ligne par ligne.
 #[tokio::test]
 async fn gros_groupe_patch_d_un_membre_sous_100_ms_et_remplacement_mesure() {
     let pool = pool().await;
@@ -646,8 +650,9 @@ async fn gros_groupe_patch_d_un_membre_sous_100_ms_et_remplacement_mesure() {
         patch_times[0],
         patch_times[patch_times.len() - 1]
     );
+    let limit = Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 100 });
     assert!(
-        patch_median < Duration::from_millis(100),
+        patch_median < limit,
         "PATCH +1 membre sur 10 000 : {patch_median:?}"
     );
 }
