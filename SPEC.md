@@ -268,17 +268,19 @@ un pointeur d'invalidation, pas un transport de valeur).
 
 ### Durcissement
 
-- **Lockout du bind** (`LDAP_BIND_LOCKOUT_*`) : état en RAM, par DN
-  exact, par instance — en multi-instance le budget d'échecs est
-  multiplié par le nombre d'instances (écart assumé ; option état
+- **Lockout du bind** (`LDAP_BIND_LOCKOUT_*`) : état en RAM, par compte
+  (DN en minuscules, noms et valeurs). Deux paliers : (compte, IP
+  source ; IPv6 par /64) à `MAX` échecs, puis compte toutes sources à
+  `MAX_GLOBAL`. État par instance **et par listener** (LDAP et LDAPS) :
+  le budget d'échecs est multiplié d'autant (écart assumé ; option état
   partagé PG plus tard). Réponse identique à un échec ordinaire (testée
   octet-identique hors msgid) mais latence différente (µs vs ~50 ms
   argon2) : choix assumé, la protection CPU prime. **Chaque rejet
   verrouillé est journalisé** (critère M6 plein) : `audit_bind_attempt`
   écrit `action='bind_failure'`, `detail="locked"`, `actor` = DN brut,
   aucun secret — une requête PG sur ce chemin protégé uniquement.
-  Table plafonnée (65 536 DN), fail-open au-delà (borne la RAM contre
-  les bombardements de DN distincts).
+  Table plafonnée (65 536 entrées), fail-open au-delà (borne la RAM
+  contre les bombardements de DN distincts).
 - **Conventions d'`actor` dans l'audit** : tentatives de bind ordinaires
   = `actor` = userName (avec `resource_id` résolu si l'utilisateur
   existe) ; rejets lockout = `actor` = DN brut (jamais résolu, rien de

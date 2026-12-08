@@ -5,6 +5,7 @@
 //! du stockage. Le trait [`Directory`] est le seam du projet : deux adapters
 //! (PostgreSQL pour la production, en mémoire pour les tests des vues).
 
+pub mod actor;
 pub mod audit_sink;
 pub mod cache;
 pub mod directory;

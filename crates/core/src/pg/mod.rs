@@ -8,18 +8,24 @@
 //! Découpage : `rows` (mapping de lignes), `write` (CRUD + audit
 //! d'écriture), `patch` (orchestration PATCH), `bind` (vérification des
 //! mots de passe LDAP via `crate::kdf`), `audit` (audit des binds, écrit
-//! par `crate::audit_sink`, et rétention partitionnée). Les sémantiques métier
-//! (PATCH, filtres) vivent dans `core::patch` et `core::filter` ; ce
-//! répertoire ne contient que la persistance. L'implémentation du trait
-//! [`Directory`] ci-dessous est une table de délégation fine : les
-//! lectures vivent ici (mapping via `rows`), chaque écriture/bind/audit
-//! délègue à son module.
+//! par `crate::audit_sink`, et rétention partitionnée), `sync` (snapshot et
+//! changements depuis un filigrane, pour le resync du cache). Les
+//! sémantiques métier (PATCH, filtres) vivent dans `core::patch` et
+//! `core::filter` ; ce répertoire ne contient que la persistance.
+//! L'implémentation du trait [`Directory`] ci-dessous est une table de
+//! délégation fine : les lectures vivent ici (mapping via `rows`), chaque
+//! écriture/bind/audit délègue à son module.
 
 mod audit;
 mod bind;
 mod patch;
 mod rows;
+pub mod sync;
 mod write;
+
+pub use sync::{
+    Changes, ChangesSince, GroupRecord, ResourceKind, Snapshot, Tombstone, UserRecord, Watermark,
+};
 
 use crate::audit_sink::{AuditSink, AuditSinkConfig};
 use crate::directory::{Directory, Page, PageReq};
@@ -31,7 +37,7 @@ use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use rows::{USER_COLUMNS, group_from_row, user_from_row};
+use rows::{GROUP_COLUMNS, USER_COLUMNS, group_from_row, posix_from_row, user_from_row};
 
 /// Bornes SQL d'une page : `start_index` base 1 (< 1 => 1), `count <= 0`
 /// => `LIMIT 0` (aucun item, le total reste calculé séparément).
@@ -266,8 +272,7 @@ impl Directory for PgDirectory {
 
         let rows = bind_all(
             sqlx::query(&format!(
-                "SELECT id, external_id, display_name, created_at, updated_at \
-                 FROM groups g WHERE {clause} \
+                "SELECT {GROUP_COLUMNS} FROM groups g WHERE {clause} \
                  ORDER BY g.display_name LIMIT ${} OFFSET ${}",
                 binds.len() + 1,
                 binds.len() + 2
@@ -341,10 +346,10 @@ impl Directory for PgDirectory {
             .fetch_one(&self.pool)
             .await?;
 
-        let rows = sqlx::query(
-            "SELECT id, external_id, display_name, created_at, updated_at \
-             FROM groups ORDER BY display_name LIMIT $1 OFFSET $2",
-        )
+        let rows = sqlx::query(&format!(
+            "SELECT {GROUP_COLUMNS} FROM groups g \
+             ORDER BY g.display_name LIMIT $1 OFFSET $2"
+        ))
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -371,10 +376,9 @@ impl Directory for PgDirectory {
     }
 
     async fn get_group(&self, id: Uuid) -> Result<Option<Group>, DirectoryError> {
-        let row = sqlx::query(
-            "SELECT id, external_id, display_name, created_at, updated_at \
-             FROM groups WHERE id = $1",
-        )
+        let row = sqlx::query(&format!(
+            "SELECT {GROUP_COLUMNS} FROM groups g WHERE g.id = $1"
+        ))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -447,21 +451,9 @@ impl Directory for PgDirectory {
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
         // Attributs POSIX attribués par le Core à la création : si la ligne
         // n'en a pas (seed manuel sans numéros), il n'y a rien à exposer.
-        let uid_number: Option<i32> = row.get("uid_number");
-        let gid_number: Option<i32> = row.get("gid_number");
-        Ok(match (uid_number, gid_number) {
-            (Some(uid), Some(gid)) => Some(PosixAccount {
-                uid_number: i64::from(uid),
-                gid_number: i64::from(gid),
-                home_directory: row.get("home_directory"),
-            }),
-            _ => None,
-        })
+        Ok(row.as_ref().and_then(posix_from_row))
     }
 
     async fn get_group_gid_number(&self, id: Uuid) -> Result<Option<i64>, DirectoryError> {
@@ -487,22 +479,10 @@ impl Directory for PgDirectory {
         .bind(ids)
         .fetch_all(&self.pool)
         .await?;
-        let mut map = HashMap::with_capacity(rows.len());
-        for row in &rows {
-            let uid_number: Option<i32> = row.get("uid_number");
-            let gid_number: Option<i32> = row.get("gid_number");
-            if let (Some(uid), Some(gid)) = (uid_number, gid_number) {
-                map.insert(
-                    row.get("id"),
-                    PosixAccount {
-                        uid_number: i64::from(uid),
-                        gid_number: i64::from(gid),
-                        home_directory: row.get("home_directory"),
-                    },
-                );
-            }
-        }
-        Ok(map)
+        Ok(rows
+            .iter()
+            .filter_map(|row| posix_from_row(row).map(|posix| (row.get::<Uuid, _>("id"), posix)))
+            .collect())
     }
 
     async fn get_group_gid_numbers(

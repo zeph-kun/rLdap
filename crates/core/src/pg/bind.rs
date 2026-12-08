@@ -90,11 +90,12 @@ impl PgDirectory {
         };
         let result: Result<bool, DirectoryError> = async {
             let mut tx = self.pool.begin().await?;
-            // Fusion A1 : ajouter ici le versionnement de la ligne
-            // (`version = version + 1`), pour que la garde de version des
-            // caches distants accepte la relecture.
+            // `version` et `change_xid` avancent comme pour toute écriture
+            // (voir `write::BUMP`) : la garde de version des caches accepte
+            // la relecture et `changes_since` revoit la ligne.
             let updated = sqlx::query(
-                "UPDATE users SET password_hash = $1 \
+                "UPDATE users SET password_hash = $1, version = version + 1, \
+                 change_xid = pg_current_xact_id() \
                  WHERE id = $2 AND password_hash = $3",
             )
             .bind(&new_hash)
