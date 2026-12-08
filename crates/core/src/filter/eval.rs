@@ -8,7 +8,8 @@
 //!
 //! L'évaluation se fait sur les modèles de sortie ([`User`], [`Group`]) :
 //! c'est ce que les vues observent. Utilisé par l'adapter en mémoire
-//! (`crate::memory`) pour `list_*_filtered`.
+//! (`crate::memory`) et par le cache (`crate::cache`) pour
+//! `list_*_filtered`.
 
 use uuid::Uuid;
 
@@ -47,8 +48,12 @@ impl FVal {
                 let ScimValue::Str(s) = value else {
                     return Err(invalid(&format!("valeur chaîne attendue pour {label}")));
                 };
+                // `lower()` de PostgreSQL abaisse aussi l'hors-ASCII
+                // (`É` → `é`) : même repli que `co` et `sw`.
                 Ok(match op {
-                    FOp::Eq => field.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(s)),
+                    FOp::Eq => field
+                        .as_deref()
+                        .is_some_and(|f| f.to_lowercase() == s.to_lowercase()),
                     FOp::Co => field
                         .as_deref()
                         .is_some_and(|f| f.to_lowercase().contains(&s.to_lowercase())),
@@ -177,6 +182,7 @@ fn is_bare_value_path(op: FOp, value: &ScimValue) -> bool {
 /// Évalue une comparaison (Eq/Co/Sw) contre un utilisateur.
 fn eval_user_cmp(
     u: &User,
+    groups: &[Uuid],
     path: &AttrPath,
     value: &ScimValue,
     op: FOp,
@@ -215,12 +221,11 @@ fn eval_user_cmp(
                         other => Err(invalid(&format!("attribut inconnu : groups.{other}"))),
                     }
                 };
-                let ids: Vec<Uuid> = u.groups.iter().map(|g| g.value).collect();
                 if let Some(sub) = &path.sub_attr {
                     if sub != "value" {
                         return Err(invalid(&format!("attribut inconnu : groups.{sub}")));
                     }
-                    for id in &ids {
+                    for id in groups {
                         if eval_elem_filter(id, &group_field, inner)?
                             && group_field(id, "value")?.cmp(op, value, &label)?
                         {
@@ -229,7 +234,7 @@ fn eval_user_cmp(
                     }
                     Ok(false)
                 } else if is_bare_value_path(op, value) {
-                    for id in &ids {
+                    for id in groups {
                         if eval_elem_filter(id, &group_field, inner)? {
                             return Ok(true);
                         }
@@ -261,8 +266,8 @@ fn eval_user_cmp(
             if path.sub_attr.as_deref() != Some("value") {
                 return Err(invalid(&format!("attribut inconnu : {label}")));
             }
-            for g in &u.groups {
-                if FVal::Uuid(Some(g.value)).cmp(op, value, &label)? {
+            for id in groups {
+                if FVal::Uuid(Some(*id)).cmp(op, value, &label)? {
                     return Ok(true);
                 }
             }
@@ -275,12 +280,28 @@ fn eval_user_cmp(
 /// Évalue un filtre complet contre un [`User`]. Pures : mêmes attributs,
 /// mêmes types et mêmes erreurs que la compilation SQL.
 pub fn eval_user(filter: &ScimFilter, user: &User) -> Result<bool, DirectoryError> {
+    let groups: Vec<Uuid> = user.groups.iter().map(|g| g.value).collect();
+    eval_user_in_groups(filter, user, &groups)
+}
+
+/// Comme [`eval_user`], les groupes de l'utilisateur étant donnés à part
+/// (`groups.value`) : le cache évalue ainsi son entrée stockée, dont
+/// `User.groups` est vide, sans la cloner.
+pub fn eval_user_in_groups(
+    filter: &ScimFilter,
+    user: &User,
+    groups: &[Uuid],
+) -> Result<bool, DirectoryError> {
     match filter {
-        ScimFilter::And(a, b) => Ok(eval_user(a, user)? && eval_user(b, user)?),
-        ScimFilter::Or(a, b) => Ok(eval_user(a, user)? || eval_user(b, user)?),
-        ScimFilter::Eq(p, v) => eval_user_cmp(user, p, v, FOp::Eq),
-        ScimFilter::Co(p, v) => eval_user_cmp(user, p, v, FOp::Co),
-        ScimFilter::Sw(p, v) => eval_user_cmp(user, p, v, FOp::Sw),
+        ScimFilter::And(a, b) => {
+            Ok(eval_user_in_groups(a, user, groups)? && eval_user_in_groups(b, user, groups)?)
+        }
+        ScimFilter::Or(a, b) => {
+            Ok(eval_user_in_groups(a, user, groups)? || eval_user_in_groups(b, user, groups)?)
+        }
+        ScimFilter::Eq(p, v) => eval_user_cmp(user, groups, p, v, FOp::Eq),
+        ScimFilter::Co(p, v) => eval_user_cmp(user, groups, p, v, FOp::Co),
+        ScimFilter::Sw(p, v) => eval_user_cmp(user, groups, p, v, FOp::Sw),
     }
 }
 

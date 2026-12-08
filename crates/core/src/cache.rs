@@ -13,10 +13,17 @@
 //! moitié chauds » difficiles à tester. Le coût en mémoire est mesuré dans
 //! BENCH.md (cible R2 : un million d'utilisateurs).
 //!
-//! # Ce que le cache ne fait PAS
+//! # Filtrage SCIM
 //!
-//! - `list_users_filtered` / `list_groups_filtered` : déléguées à
-//!   PostgreSQL, sauf le préfixe `sw` sur `userName` et `displayName`.
+//! `list_users_filtered` et `list_groups_filtered` sont servies depuis la
+//! RAM. Le filtre est d'abord compilé en SQL sans être exécuté, pour
+//! refuser exactement ce que PostgreSQL refuse. Les index donnent ensuite
+//! un sur-ensemble des candidats (`id`, `userName` et `displayName` en
+//! `eq` ou `sw`, `groups.value`, `members.value`, `manager.value`) : un
+//! `and` prend le plus petit côté indexé, un `or` l'union si ses deux
+//! côtés le sont. Sinon, tout l'annuaire est parcouru. Chaque candidat est
+//! réévalué par `filter::eval`, l'équivalent du SQL compilé, sur son
+//! entrée stockée sans la cloner ; seule la page rendue est construite.
 //!
 //! # Bind servi depuis la RAM (décision R1)
 //!
@@ -114,7 +121,7 @@
 
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
-use crate::filter::{ScimFilter, ScimValue};
+use crate::filter::{AttrPath, ScimFilter, ScimValue, eval};
 use crate::model::{
     Group, GroupInput, GroupRef, MemberRef, PatchOp, PosixAccount, User, UserInput,
 };
@@ -126,7 +133,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::{Deref, DerefMut};
+use std::ops::{Bound, Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -330,6 +337,36 @@ struct GroupSnapshot {
 /// Bornes d'une page en RAM, sémantique IDENTIQUE à `pg::page_bounds` :
 /// `start_index < 1` → page 1 ; `count <= 0` → aucun item ; le total,
 /// calculé séparément, reste exact dans tous les cas.
+/// Chemin simple (`userName`, `groups.value`), sans filtre de valeur.
+fn is_plain(path: &AttrPath, attr: &str, sub: Option<&str>) -> bool {
+    path.attr == attr && path.sub_attr.as_deref() == sub && path.value_filter.is_none()
+}
+
+/// Clés d'un index `lower(nom)` qui commencent par `prefix`.
+fn prefix_range<'a>(
+    index: &'a BTreeMap<String, Uuid>,
+    prefix: &'a str,
+) -> impl Iterator<Item = Uuid> + 'a {
+    index
+        .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(move |(k, _)| k.starts_with(prefix))
+        .map(|(_, id)| *id)
+}
+
+/// Candidats d'un `and` : le plus petit des côtés indexés.
+fn smallest(a: Option<HashSet<Uuid>>, b: Option<HashSet<Uuid>>) -> Option<HashSet<Uuid>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if a.len() <= b.len() { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Candidats d'un `or` : l'union, si les deux côtés sont indexés.
+fn union(mut a: HashSet<Uuid>, b: HashSet<Uuid>) -> Option<HashSet<Uuid>> {
+    a.extend(b);
+    Some(a)
+}
+
 fn page_slice(page: PageReq) -> (usize, usize) {
     let skip = usize::try_from(page.start_index.max(1).saturating_sub(1)).unwrap_or(usize::MAX);
     let take = usize::try_from(page.count.max(0)).unwrap_or(usize::MAX);
@@ -337,6 +374,147 @@ fn page_slice(page: PageReq) -> (usize, usize) {
 }
 
 impl State {
+    /// Utilisateurs qui satisfont `filter`, dans l'ordre de
+    /// `ORDER BY u.user_name`. Les candidats viennent des index quand le
+    /// filtre le permet, sinon de tout l'annuaire ; chacun est réévalué
+    /// par `filter::eval` sur son entrée stockée.
+    fn users_matching(&self, filter: &ScimFilter) -> Result<Vec<Uuid>, DirectoryError> {
+        let no_groups = Vec::new();
+        let keep = |id: Uuid| -> Result<bool, DirectoryError> {
+            let Some(cached) = self.users.get(&id) else {
+                return Ok(false);
+            };
+            let groups = self.memberships.get(&id).unwrap_or(&no_groups);
+            eval::eval_user_in_groups(filter, &cached.user, groups)
+        };
+        let mut matched = Vec::new();
+        match self.user_candidates(filter) {
+            Some(candidates) => {
+                for id in candidates {
+                    if keep(id)? {
+                        matched.push(id);
+                    }
+                }
+                matched.sort_by(|a, b| {
+                    self.users[a]
+                        .user
+                        .user_name
+                        .cmp(&self.users[b].user.user_name)
+                });
+            }
+            None => {
+                for id in self.user_order.values() {
+                    if keep(*id)? {
+                        matched.push(*id);
+                    }
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Sur-ensemble, tiré des index, des utilisateurs qui satisfont
+    /// `filter` ; `None` quand seul un parcours complet le garantit.
+    fn user_candidates(&self, filter: &ScimFilter) -> Option<HashSet<Uuid>> {
+        match filter {
+            ScimFilter::And(a, b) => smallest(self.user_candidates(a), self.user_candidates(b)),
+            ScimFilter::Or(a, b) => union(self.user_candidates(a)?, self.user_candidates(b)?),
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "id", None) => {
+                let id = Uuid::parse_str(v).ok()?;
+                Some(HashSet::from([id]))
+            }
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "username", None) => Some(
+                self.uid_index
+                    .get(&v.to_lowercase())
+                    .copied()
+                    .into_iter()
+                    .collect(),
+            ),
+            ScimFilter::Sw(p, ScimValue::Str(v)) if is_plain(p, "username", None) => {
+                Some(prefix_range(&self.uid_index, &v.to_lowercase()).collect())
+            }
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "groups", Some("value")) => {
+                let gid = Uuid::parse_str(v).ok()?;
+                let members = self.groups.get(&gid).map(|cg| &cg.group.members);
+                Some(members.into_iter().flatten().map(|m| m.value).collect())
+            }
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "manager", Some("value")) => {
+                let manager = Uuid::parse_str(v).ok()?;
+                Some(self.reports.get(&manager).cloned().unwrap_or_default())
+            }
+            _ => None,
+        }
+    }
+
+    /// Groupes qui satisfont `filter`, dans l'ordre de
+    /// `ORDER BY display_name` (même méthode que [`State::users_matching`]).
+    fn groups_matching(&self, filter: &ScimFilter) -> Result<Vec<Uuid>, DirectoryError> {
+        let keep = |id: Uuid| -> Result<bool, DirectoryError> {
+            match self.groups.get(&id) {
+                Some(cg) => eval::eval_group(filter, &cg.group),
+                None => Ok(false),
+            }
+        };
+        let mut matched = Vec::new();
+        match self.group_candidates(filter) {
+            Some(candidates) => {
+                for id in candidates {
+                    if keep(id)? {
+                        matched.push(id);
+                    }
+                }
+                matched.sort_by(|a, b| {
+                    self.groups[a]
+                        .group
+                        .display_name
+                        .cmp(&self.groups[b].group.display_name)
+                });
+            }
+            None => {
+                for id in self.group_order.values() {
+                    if keep(*id)? {
+                        matched.push(*id);
+                    }
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Sur-ensemble, tiré des index, des groupes qui satisfont `filter`.
+    fn group_candidates(&self, filter: &ScimFilter) -> Option<HashSet<Uuid>> {
+        match filter {
+            ScimFilter::And(a, b) => smallest(self.group_candidates(a), self.group_candidates(b)),
+            ScimFilter::Or(a, b) => union(self.group_candidates(a)?, self.group_candidates(b)?),
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "id", None) => {
+                let id = Uuid::parse_str(v).ok()?;
+                Some(HashSet::from([id]))
+            }
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "displayname", None) => Some(
+                self.group_lower_index
+                    .get(&v.to_lowercase())
+                    .copied()
+                    .into_iter()
+                    .collect(),
+            ),
+            ScimFilter::Sw(p, ScimValue::Str(v)) if is_plain(p, "displayname", None) => {
+                Some(prefix_range(&self.group_lower_index, &v.to_lowercase()).collect())
+            }
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "members", Some("value")) => {
+                let uid = Uuid::parse_str(v).ok()?;
+                Some(
+                    self.memberships
+                        .get(&uid)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
     /// `User.groups` dérivé de l'index inverse, ordonné par `display_name`
     /// brut (équivalent de `ORDER BY g.display_name`).
     fn groups_of(&self, uid: Uuid) -> Vec<GroupRef> {
@@ -1192,43 +1370,29 @@ impl Directory for CachedDirectory {
     }
 
     // ------------------------------------------------------------ filtres
-    // Filtrage composé délégué à PostgreSQL, sauf les préfixes `sw`.
+    // Servis depuis la RAM (voir « Filtrage SCIM » dans l'en-tête).
 
     async fn list_users_filtered(
         &self,
         filter: &ScimFilter,
         page: PageReq,
     ) -> Result<Page<User>, DirectoryError> {
-        // Chemin rapide RAM : userName sw "x" → parcours de plage du B-tree
-        // (équivalent de l'index préfixe d'un annuaire natif).
-        if let ScimFilter::Sw(path, ScimValue::Str(prefix)) = filter
-            && path.attr == "username"
-            && path.sub_attr.is_none()
-            && path.value_filter.is_none()
-        {
-            let state = self.inner.state.read().await;
-            let lower = prefix.to_lowercase();
-            let total = state
-                .uid_index
-                .range(lower.clone()..)
-                .take_while(|(k, _)| k.starts_with(&lower))
-                .count() as i64;
-            let (skip, take) = page_slice(page);
-            let items = state
-                .uid_index
-                .range(lower.clone()..)
-                .filter(|(k, _)| k.starts_with(&lower))
-                .map(|(_, id)| *id)
-                .skip(skip)
-                .take(take)
-                .filter_map(|id| state.user_with_groups(id))
-                .collect();
-            return Ok(Page {
-                total_results: total,
-                items,
-            });
-        }
-        self.inner.pg.list_users_filtered(filter, page).await
+        // Validation par le compilateur SQL : mêmes refus que PostgreSQL,
+        // même quand aucun candidat n'est évalué.
+        crate::filter::compile_user_filter(filter, &mut Vec::new())?;
+        let state = self.inner.state.read().await;
+        let ids = state.users_matching(filter)?;
+        let (skip, take) = page_slice(page);
+        let items = ids
+            .iter()
+            .skip(skip)
+            .take(take)
+            .filter_map(|id| state.user_with_groups(*id))
+            .collect();
+        Ok(Page {
+            total_results: ids.len() as i64,
+            items,
+        })
     }
 
     async fn list_groups_filtered(
@@ -1236,38 +1400,20 @@ impl Directory for CachedDirectory {
         filter: &ScimFilter,
         page: PageReq,
     ) -> Result<Page<Group>, DirectoryError> {
-        // Chemin rapide RAM : displayName sw "x" → plage du B-tree
-        // group_lower_index (clés lower : sémantique identique au SQL
-        // `lower(display_name) LIKE 'x%'` — l'index d'ordre, aux clés
-        // brutes, ne serait PAS filtrable par un préfixe lower()).
-        if let ScimFilter::Sw(path, ScimValue::Str(prefix)) = filter
-            && path.attr == "displayname"
-            && path.sub_attr.is_none()
-            && path.value_filter.is_none()
-        {
-            let state = self.inner.state.read().await;
-            let lower = prefix.to_lowercase();
-            let total = state
-                .group_lower_index
-                .range(lower.clone()..)
-                .take_while(|(k, _)| k.starts_with(&lower))
-                .count() as i64;
-            let (skip, take) = page_slice(page);
-            let items = state
-                .group_lower_index
-                .range(lower.clone()..)
-                .filter(|(k, _)| k.starts_with(&lower))
-                .map(|(_, id)| *id)
-                .skip(skip)
-                .take(take)
-                .filter_map(|id| state.groups.get(&id).map(|cg| cg.group.clone()))
-                .collect();
-            return Ok(Page {
-                total_results: total,
-                items,
-            });
-        }
-        self.inner.pg.list_groups_filtered(filter, page).await
+        crate::filter::compile_group_filter(filter, &mut Vec::new())?;
+        let state = self.inner.state.read().await;
+        let ids = state.groups_matching(filter)?;
+        let (skip, take) = page_slice(page);
+        let items = ids
+            .iter()
+            .skip(skip)
+            .take(take)
+            .filter_map(|id| state.groups.get(id).map(|cg| cg.group.clone()))
+            .collect();
+        Ok(Page {
+            total_results: ids.len() as i64,
+            items,
+        })
     }
 
     /// Bind servi depuis la RAM (voir l'en-tête du module) : mêmes issues

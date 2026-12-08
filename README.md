@@ -42,7 +42,7 @@ Prometheus ──────► GET /metrics (M6)
 | Client LDAP (tests) | `ldap3` |
 | Mots de passe | `argon2` (argon2id), jamais stockés en clair |
 | TLS serveur (LDAPS) | `rustls` + `tokio-rustls` (décision D5 : LDAPS natif) |
-| Filtrage SCIM | grammaire `pest` → AST typé → SQL à paramètres liés |
+| Filtrage SCIM | grammaire `pest` → AST typé → évaluation sur l'index RAM (SQL à paramètres liés côté `PgDirectory`) |
 | Logs | `tracing` |
 | Métriques | exposition Prometheus texte (M6) |
 

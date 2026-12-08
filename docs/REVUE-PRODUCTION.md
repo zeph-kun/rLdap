@@ -28,11 +28,11 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 ## P0 : index d'entrées LDAP et planificateur de requêtes
 
 > **État au 2026-12-08 :** les deux critères « Terminé quand » sont vérifiés
-> (chiffres dans BENCH.md, test dans `crates/ldap/src/index.rs`). Reste le
-> filtrage SCIM depuis la RAM, désormais possible : les écritures sans
-> verrou, la garde par `version`, le resync par `changes_since` et le bind
-> depuis la RAM (R1) sont faits dans le cache (2026-12-08, voir P1
-> ci-dessous).
+> (chiffres dans BENCH.md, test dans `crates/ldap/src/index.rs`). Le
+> filtrage SCIM est servi depuis la RAM (planificateur sur les index du
+> cache, puis `filter::eval`), comparé à PostgreSQL par un test de
+> propriété (`crates/core/tests/cache_filter.rs`). PostgreSQL ne sert plus
+> qu'aux écritures et au chargement.
 
 **Causes :**
 - Les chemins rapides ne reconnaissent qu'un filtre **de premier niveau** : `(uid=X)`, `(entryUUID=X)`, `(uid=X*)` et, pour les groupes, `(cn=X)`. Tout `&`, `|` ou `!` déclenche un parcours complet : pages de 500 utilisateurs, construction de chaque `LdapEntry`, puis évaluation du filtre (`crates/ldap/src/server.rs:1112-1243`).

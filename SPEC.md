@@ -133,7 +133,8 @@ Classes : voir D3.
 - `POST`, `PUT`, `PATCH`, `DELETE` sur `/Users` et `/Groups`.
 - `POST` en doublon : 409 avec `scimType: uniqueness`.
 - `PUT` remplace la ressource : un attribut modifiable omis est effacé, sauf `password` et `active`, qui sont conservés.
-- Filtrage : grammaire `pest`, puis AST typé, puis SQL.
+- Filtrage : grammaire `pest`, puis AST typé, évalué sur l'index RAM
+  (`filter::eval`). Le SQL compilé valide le filtre et sert de référence.
   - `eq`, `co`, `sw`, `and`, `or`, parenthèses.
   - Sous-attributs (`emails.type`) et filtres de valeur (`emails[type eq "work"]`).
   - Noms d'attributs et opérateurs insensibles à la casse.
@@ -380,5 +381,12 @@ Plus rapide qu'OpenDJ sur **tous** les chemins de lecture réalistes, mesurés a
   (testé : pool fermé). Mêmes règles que le bind PostgreSQL : un seul
   calcul KDF par tentative, `active` testé après. Le re-hachage d'un hash
   hérité part en tâche de fond. Le hash ne sort par aucune lecture.
-- Reste à faire : le filtrage SCIM composé est encore délégué à
-  PostgreSQL.
+- **Filtrage SCIM en RAM** : le filtre est compilé en SQL sans être
+  exécuté (mêmes refus que PostgreSQL), puis évalué sur les entrées de
+  l'index. Les candidats viennent des index quand le filtre le permet
+  (`id`, `userName`, `displayName`, `groups.value`, `members.value`,
+  `manager.value`), sinon d'un parcours complet. Un test de propriété
+  compare pages, ordre et `totalResults` à PostgreSQL sur des filtres
+  aléatoires (`crates/core/tests/cache_filter.rs`). Limite connue :
+  `lower()` de PostgreSQL et `to_lowercase` de Rust divergent sur le sigma
+  final grec (`Σ` en fin de mot).
