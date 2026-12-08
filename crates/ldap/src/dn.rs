@@ -245,6 +245,25 @@ impl Dn {
     }
 }
 
+impl Dn {
+    /// Forme normalisée du DN pour une comparaison **insensible à la
+    /// casse des valeurs** (règle `caseIgnoreMatch`, RFC 4517 §4.2.11) :
+    /// le rendu RFC 4514 entièrement en minuscules (noms d'attributs,
+    /// déjà normalisés, ET valeurs). `uid=Alice,…` et `uid=alice,…`
+    /// donnent la même clé.
+    ///
+    /// Sert de clé de compte au verrouillage du bind (P1) : le bind
+    /// compare `lower(userName)`, le compteur d'échecs doit donc
+    /// confondre les variantes de casse. Ne remplace PAS l'égalité de
+    /// [`Dn`] (règle M4 : valeurs exactes) pour la résolution des
+    /// cibles. L'échappement est fait AVANT la mise en minuscules : les
+    /// caractères spéciaux (`,` `+` `"` `\` `<` `>` `;` `#` espace) n'ont
+    /// pas de casse, la clé reste donc non ambiguë.
+    pub fn normalized(&self) -> String {
+        self.to_string().to_lowercase()
+    }
+}
+
 impl std::fmt::Display for Dn {
     /// Rendu RFC 4514 : composants joints par `,`, valeurs échappées
     /// (§2.4). Forme canonique — les séparateurs `;` et les RDN

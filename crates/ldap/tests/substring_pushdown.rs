@@ -54,6 +54,7 @@ fn user(name: &str, display: Option<&str>) -> User {
             created: SystemTime::now().into(),
             last_modified: SystemTime::now().into(),
             location: None,
+            version: 1,
         },
     }
 }

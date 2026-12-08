@@ -4,14 +4,26 @@
 //! l'écriture. La sémantique métier (dédoublonnage des membres, PUT
 //! conservant password/active) vit dans le modèle et `core::patch` ; ici,
 //! uniquement la persistance.
+//!
+//! Règles communes à toutes les écritures (migration 0005) :
+//! - chaque ligne écrite reçoit [`BUMP`] : `version + 1` (strictement
+//!   croissante sous le verrou de ligne), `change_xid` (filigrane du
+//!   resync incrémental, `pg/sync.rs`) et `updated_at` ; un changement
+//!   d'appartenance incrémente la version du GROUPE (l'appartenance vit
+//!   côté groupe ; `User.groups` est dérivé et ne compte pas) ;
+//! - le mot de passe est haché AVANT `BEGIN` : aucune connexion ni
+//!   transaction n'est tenue pendant le KDF ;
+//! - l'appartenance s'écrit par DELTA, en tableaux (un `INSERT` et un
+//!   `DELETE` au plus, quelle que soit la taille du groupe) ;
+//! - une suppression laisse une pierre tombale (`directory_tombstones`).
 
+use std::collections::HashSet;
+
+use crate::actor;
 use crate::directory::Directory;
 use crate::error::DirectoryError;
 use crate::model::{EnterpriseUser, Group, GroupInput, Name, User, UserInput};
 use crate::patch;
-use argon2::Argon2;
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHasher, SaltString};
 use serde_json::Value;
 use sqlx::PgConnection;
 use sqlx::types::Json;
@@ -26,15 +38,26 @@ use super::PgDirectory;
 /// sort immédiatement.
 const POSIX_ID_ATTEMPTS: usize = 16;
 
-/// Hache un mot de passe en argon2id avec un sel aléatoire (16 octets). Le
-/// clair n'est persisté nulle part : seule la chaîne PHC (`$argon2id$...`)
-/// l'est, et elle ne ressort jamais du Core.
-pub(super) fn hash_password(plain: &str) -> Result<String, DirectoryError> {
-    // Sel aléatoire fourni par le rand_core d'argon2 (16 octets par défaut).
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
-        .hash_password(plain.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
+/// Fragment `SET` commun à toute écriture d'une ligne `users`/`groups` :
+/// la version croît de 1 (le verrou de ligne la rend strictement
+/// monotone dans l'ordre des commits), `change_xid` reçoit le xid de la
+/// transaction (le resync incrémental relira la ligne), `updated_at`
+/// donne `meta.lastModified`.
+pub(super) const BUMP: &str =
+    "version = version + 1, change_xid = pg_current_xact_id(), updated_at = now()";
+
+/// Hache un mot de passe en argon2id avec un sel aléatoire (16 octets), par
+/// le KDF de l'adapter (A2) : le calcul s'exécute sur le pool bloquant
+/// borné, jamais sur un worker du runtime. Le clair n'est persisté nulle
+/// part : seule la chaîne PHC (`$argon2id$...`) l'est, et elle ne ressort
+/// jamais du Core.
+pub(super) async fn hash_password(
+    dir: &PgDirectory,
+    plain: &str,
+) -> Result<String, DirectoryError> {
+    dir.kdf
+        .hash(plain)
+        .await
         .map_err(|_| DirectoryError::Invalid("hachage du mot de passe impossible".into()))
 }
 
@@ -115,9 +138,8 @@ pub(super) async fn notify(
 }
 
 /// Insère une entrée d'audit d'écriture dans la transaction ouverte.
-/// Source `scim`, actor `scim-client` : la vue SCIM est le seul auteur
-/// d'écritures (l'annuaire LDAP est en lecture seule, invariant SPEC.md),
-/// le Core n'a donc pas besoin qu'on lui passe l'auteur.
+/// Source et auteur : l'acteur ambiant ([`actor::current`]), posé par la
+/// vue autour de la requête ; à défaut, `scim` / `scim-client`.
 pub(super) async fn audit_write(
     tx: &mut PgConnection,
     action: &str,
@@ -125,14 +147,97 @@ pub(super) async fn audit_write(
     resource_id: Uuid,
     detail: Option<Value>,
 ) -> Result<(), DirectoryError> {
+    let actor = actor::current();
     sqlx::query(
         "INSERT INTO audit_log (source, actor, action, resource_type, resource_id, detail) \
-         VALUES ('scim', 'scim-client', $1, $2, $3, $4)",
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
+    .bind(actor.source.as_str())
+    .bind(&actor.name)
     .bind(action)
     .bind(resource_type)
     .bind(resource_id)
     .bind(detail.map(Json))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Membres actuels d'un groupe. À appeler sous le verrou de la ligne du
+/// groupe : tout écrivain d'appartenance prend ce verrou d'abord, la
+/// liste lue ne peut donc pas changer avant le commit.
+pub(super) async fn load_members(
+    tx: &mut PgConnection,
+    group_id: Uuid,
+) -> Result<Vec<Uuid>, DirectoryError> {
+    // Un seul tableau plutôt qu'une ligne par membre : sur un groupe de
+    // 100 000 membres, c'est le décodage des lignes qui coûte.
+    Ok(
+        sqlx::query_scalar("SELECT ARRAY(SELECT user_id FROM memberships WHERE group_id = $1)")
+            .bind(group_id)
+            .fetch_one(&mut *tx)
+            .await?,
+    )
+}
+
+/// Ajoute des membres en UNE requête (tableau `uuid[]`). Un membre déjà
+/// présent est ignoré ; un membre inconnu viole la clé étrangère et
+/// devient [`DirectoryError::Invalid`] (la transaction entière roule back).
+async fn add_members(
+    tx: &mut PgConnection,
+    group_id: Uuid,
+    user_ids: &[Uuid],
+) -> Result<(), DirectoryError> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO memberships (group_id, user_id) \
+         SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(group_id)
+    .bind(user_ids)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_write_error)?;
+    Ok(())
+}
+
+/// Écrit le passage de `current` à `desired` par delta, calculé avec des
+/// `HashSet` (linéaire) : un `DELETE … = ANY` pour les retraits, un
+/// `INSERT … unnest` pour les ajouts. Ajouter un membre à un groupe de
+/// 100 000 membres écrit une ligne, pas 100 000.
+pub(super) async fn write_members_delta(
+    tx: &mut PgConnection,
+    group_id: Uuid,
+    current: &[Uuid],
+    desired: &[Uuid],
+) -> Result<(), DirectoryError> {
+    let current_set: HashSet<Uuid> = current.iter().copied().collect();
+    let desired_set: HashSet<Uuid> = desired.iter().copied().collect();
+    let removed: Vec<Uuid> = current_set.difference(&desired_set).copied().collect();
+    let added: Vec<Uuid> = desired_set.difference(&current_set).copied().collect();
+    if !removed.is_empty() {
+        sqlx::query("DELETE FROM memberships WHERE group_id = $1 AND user_id = ANY($2)")
+            .bind(group_id)
+            .bind(&removed)
+            .execute(&mut *tx)
+            .await?;
+    }
+    add_members(tx, group_id, &added).await
+}
+
+/// Pierre tombale d'une suppression, dans la transaction qui supprime :
+/// le resync incrémental n'a plus de ligne à relire, il lit cette trace.
+/// Un id déjà enterré (recréé puis resupprimé) reprend le xid courant.
+async fn tombstone(tx: &mut PgConnection, kind: &str, id: Uuid) -> Result<(), DirectoryError> {
+    sqlx::query(
+        "INSERT INTO directory_tombstones (kind, id) VALUES ($1, $2) \
+         ON CONFLICT (kind, id) DO UPDATE \
+         SET change_xid = pg_current_xact_id(), deleted_at = now()",
+    )
+    .bind(kind)
+    .bind(id)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -144,8 +249,10 @@ pub(super) async fn create_user(
 ) -> Result<User, DirectoryError> {
     let id = Uuid::new_v4();
     let active = input.active.unwrap_or(true);
+    // Hachage AVANT toute transaction : le KDF ne tient ni connexion ni
+    // verrou.
     let password_hash = match &input.password {
-        Some(plain) => Some(hash_password(plain)?),
+        Some(plain) => Some(hash_password(dir, plain).await?),
         None => None,
     };
     let (formatted, family, given) = name_parts(&input.name);
@@ -162,6 +269,7 @@ pub(super) async fn create_user(
         let (n,): (i32,) = sqlx::query_as("SELECT nextval('uid_number_seq')::int")
             .fetch_one(&mut *tx)
             .await?;
+        // `version` (1) et `change_xid` (xid courant) : valeurs par défaut.
         let result = sqlx::query(
             "INSERT INTO users (id, external_id, user_name, formatted_name, family_name, \
                  given_name, display_name, emails, active, password_hash, employee_number, \
@@ -227,31 +335,29 @@ pub(super) async fn replace_user(
 ) -> Result<User, DirectoryError> {
     // RFC 7644 §3.5.1 : tout attribut modifiable omis est effacé, SAUF
     // `password` et `active`, conservés quand ils valent `None` (SPEC M2).
-    // Transaction : l'UPDATE et l'entrée d'audit (M6) sont atomiques.
-    let mut tx = dir.pool.begin().await?;
-    let existing: Option<(bool, Option<String>)> =
-        sqlx::query_as("SELECT active, password_hash FROM users WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((current_active, current_hash)) = existing else {
-        return Err(DirectoryError::NotFound); // tx abandonnée => rollback
-    };
-    let active = input.active.unwrap_or(current_active);
+    // Hachage AVANT `BEGIN` : le KDF ne tient ni connexion ni verrou.
     let password_hash = match &input.password {
-        Some(plain) => Some(hash_password(plain)?),
-        None => current_hash,
+        Some(plain) => Some(hash_password(dir, plain).await?),
+        None => None,
     };
     let (formatted, family, given) = name_parts(&input.name);
     let (employee_number, department, manager_id) = enterprise_parts(&input.enterprise);
     let emails = Json(input.emails);
 
-    let result = sqlx::query(
+    // Une seule requête, sans lecture préalable : la conservation de
+    // `active` et du hash (`COALESCE`) est évaluée SOUS le verrou de
+    // ligne que prend l'UPDATE. Un PUT concurrent attend le premier, puis
+    // READ COMMITTED réévalue la ligne commitée : aucune mise à jour
+    // perdue (l'ancien code lisait le hash sans verrou, puis le
+    // réécrivait). Transaction : l'UPDATE et l'audit (M6) sont atomiques.
+    let mut tx = dir.pool.begin().await?;
+    let result = sqlx::query(&format!(
         "UPDATE users SET external_id = $1, user_name = $2, formatted_name = $3, \
-             family_name = $4, given_name = $5, display_name = $6, emails = $7, active = $8, \
-             password_hash = $9, employee_number = $10, department = $11, manager_id = $12, \
-             updated_at = now() WHERE id = $13",
-    )
+             family_name = $4, given_name = $5, display_name = $6, emails = $7, \
+             active = COALESCE($8, active), password_hash = COALESCE($9, password_hash), \
+             employee_number = $10, department = $11, manager_id = $12, {BUMP} \
+         WHERE id = $13"
+    ))
     .bind(&input.external_id)
     .bind(&input.user_name)
     .bind(&formatted)
@@ -259,7 +365,7 @@ pub(super) async fn replace_user(
     .bind(&given)
     .bind(&input.display_name)
     .bind(&emails)
-    .bind(active)
+    .bind(input.active)
     .bind(&password_hash)
     .bind(&employee_number)
     .bind(&department)
@@ -288,17 +394,47 @@ pub(super) async fn replace_user(
 }
 
 pub(super) async fn delete_user(dir: &PgDirectory, id: Uuid) -> Result<(), DirectoryError> {
-    // Transaction : la suppression (memberships en cascade) et
-    // l'entrée d'audit (M6) sont atomiques.
+    // Transaction : la suppression, ses effets sur les lignes voisines,
+    // la pierre tombale et l'audit (M6) sont atomiques.
     let mut tx = dir.pool.begin().await?;
-    let result = sqlx::query("DELETE FROM users WHERE id = $1")
+    // 1. Verrou de l'utilisateur D'ABORD : une insertion concurrente de
+    //    membre (contrôle de clé étrangère, FOR KEY SHARE) attend ce
+    //    commit puis échoue proprement ; la liste des groupes lue à
+    //    l'étape 2 est donc complète.
+    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if found.is_none() {
+        return Err(DirectoryError::NotFound); // tx abandonnée => rollback
+    }
+    // 2. La cascade retire l'utilisateur de ses groupes : c'est un
+    //    changement d'appartenance, la version de chaque groupe croît.
+    //    Verrous pris dans l'ordre des ids : deux suppressions
+    //    concurrentes qui partagent des groupes ne s'interbloquent pas.
+    sqlx::query(&format!(
+        "UPDATE groups SET {BUMP} WHERE id IN ( \
+             SELECT g.id FROM groups g JOIN memberships m ON m.group_id = g.id \
+             WHERE m.user_id = $1 ORDER BY g.id FOR UPDATE OF g)"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    // 3. Les personnes encadrées perdent leur manager : `ON DELETE SET
+    //    NULL` le ferait sans toucher leur version, on l'écrit donc ici.
+    sqlx::query(&format!(
+        "UPDATE users SET manager_id = NULL, {BUMP} WHERE manager_id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    // 4. Suppression (memberships en cascade), pierre tombale, audit.
+    sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
-    if result.rows_affected() == 0 {
-        return Err(DirectoryError::NotFound); // tx abandonnée => rollback
-    }
+    tombstone(&mut tx, "user", id).await?;
     audit_write(&mut tx, "delete", "user", id, None).await?;
     notify(&mut tx, "user", id, "delete").await?;
     tx.commit().await?;
@@ -315,12 +451,12 @@ pub(super) async fn create_group(
 
     let mut created = false;
     for _ in 0..POSIX_ID_ATTEMPTS {
-        let (n,): (i32,) = sqlx::query_as("SELECT nextval('gid_number_seq')::int")
-            .fetch_one(&dir.pool)
-            .await?;
-        // Transaction : le groupe et ses membres sont créés ensemble ;
-        // un membre inconnu (FK) invalide la création entière.
+        // Transaction : gidNumber, groupe, membres et audit ensemble ; un
+        // membre inconnu (FK) invalide la création entière.
         let mut tx = dir.pool.begin().await?;
+        let (n,): (i32,) = sqlx::query_as("SELECT nextval('gid_number_seq')::int")
+            .fetch_one(&mut *tx)
+            .await?;
         let result = sqlx::query(
             "INSERT INTO groups (id, external_id, display_name, gid_number) \
                  VALUES ($1, $2, $3, $4)",
@@ -333,14 +469,8 @@ pub(super) async fn create_group(
         .await;
         match result {
             Ok(_) => {
-                for user_id in &members {
-                    sqlx::query("INSERT INTO memberships (group_id, user_id) VALUES ($1, $2)")
-                        .bind(id)
-                        .bind(user_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(map_write_error)?;
-                }
+                // Tous les membres en UN seul INSERT.
+                add_members(&mut tx, id, &members).await?;
                 // M6 : audit dans la même transaction que la création.
                 audit_write(
                     &mut tx,
@@ -378,14 +508,17 @@ pub(super) async fn replace_group(
     id: Uuid,
     input: GroupInput,
 ) -> Result<Group, DirectoryError> {
-    let members = patch::dedup_members(input.members.iter().map(|m| m.value).collect());
-    // Transaction : la ligne et la membership exacte sont remplacées
+    let desired = patch::dedup_members(input.members.iter().map(|m| m.value).collect());
+    // Transaction : la ligne et l'appartenance exacte sont remplacées
     // ensemble ; un membre inconnu (FK) laisse le groupe inchangé.
     let mut tx = dir.pool.begin().await?;
-    let result = sqlx::query(
-        "UPDATE groups SET external_id = $1, display_name = $2, updated_at = now() \
-             WHERE id = $3",
-    )
+    // L'UPDATE verrouille la ligne du groupe AVANT la lecture des membres
+    // (l'effet d'un `SELECT … FOR UPDATE`, un aller-retour de moins) :
+    // deux PUT concurrents se sérialisent, le second calcule son delta
+    // sur l'appartenance commitée par le premier.
+    let result = sqlx::query(&format!(
+        "UPDATE groups SET external_id = $1, display_name = $2, {BUMP} WHERE id = $3"
+    ))
     .bind(&input.external_id)
     .bind(&input.display_name)
     .bind(id)
@@ -396,18 +529,8 @@ pub(super) async fn replace_group(
         Ok(_) => {}
         Err(e) => return Err(map_write_error(e)),
     }
-    sqlx::query("DELETE FROM memberships WHERE group_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    for user_id in &members {
-        sqlx::query("INSERT INTO memberships (group_id, user_id) VALUES ($1, $2)")
-            .bind(id)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_write_error)?;
-    }
+    let current = load_members(&mut tx, id).await?;
+    write_members_delta(&mut tx, id, &current, &desired).await?;
     // M6 : audit dans la même transaction que le remplacement.
     audit_write(
         &mut tx,
@@ -424,8 +547,8 @@ pub(super) async fn replace_group(
 }
 
 pub(super) async fn delete_group(dir: &PgDirectory, id: Uuid) -> Result<(), DirectoryError> {
-    // Transaction : la suppression (memberships en cascade) et
-    // l'entrée d'audit (M6) sont atomiques.
+    // Transaction : la suppression (memberships en cascade), la pierre
+    // tombale et l'entrée d'audit (M6) sont atomiques.
     let mut tx = dir.pool.begin().await?;
     let result = sqlx::query("DELETE FROM groups WHERE id = $1")
         .bind(id)
@@ -435,6 +558,9 @@ pub(super) async fn delete_group(dir: &PgDirectory, id: Uuid) -> Result<(), Dire
     if result.rows_affected() == 0 {
         return Err(DirectoryError::NotFound); // tx abandonnée => rollback
     }
+    // `User.groups` est dérivé : les membres perdent ce groupe sans que
+    // leur version change ; la pierre tombale suffit au resync.
+    tombstone(&mut tx, "group", id).await?;
     audit_write(&mut tx, "delete", "group", id, None).await?;
     notify(&mut tx, "group", id, "delete").await?;
     tx.commit().await?;

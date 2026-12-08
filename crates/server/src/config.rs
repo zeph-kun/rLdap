@@ -15,6 +15,7 @@
 //! (ou du fichier, hors du dépôt) ; absence de token SCIM ou de mot de
 //! passe readonly => erreur de démarrage claire.
 
+use ldap_scim_core::kdf::{Kdf, KdfParams};
 use serde::{Deserialize, Serialize};
 
 /// Erreur de configuration : message destiné à l'opérateur au démarrage.
@@ -419,6 +420,17 @@ pub struct Config {
     pub ldap_bind_lockout_seconds: u64,
     /// Rétention du journal d'audit, en jours (A3, purge quotidienne).
     pub audit_retention_days: i64,
+    /// KDF des mots de passe (A2) : mémoire argon2id en Kio (défaut
+    /// 19 456). Changer un paramètre re-hache chaque compte à son
+    /// prochain bind réussi.
+    pub password_argon2_m_kib: u32,
+    /// KDF : nombre de passes argon2id (défaut 2).
+    pub password_argon2_t: u32,
+    /// KDF : parallélisme interne d'un calcul argon2id (défaut 1).
+    pub password_argon2_p: u32,
+    /// KDF : calculs simultanés au plus sur le pool bloquant ; 0 = auto
+    /// (`max(1, cœurs / 2)`).
+    pub password_kdf_max_parallel: usize,
     /// Certificat PEM du LDAPS : `Some` avec `ldap_tls_key` => LDAPS actif.
     pub ldap_tls_cert: Option<String>,
     /// Clé privée PEM du LDAPS.
@@ -434,6 +446,28 @@ pub struct Config {
     /// défaut : format texte inchangé.
     #[serde(default)]
     pub log_json: bool,
+    /// P1 : échecs de bind tolérés pour un compte, toutes sources
+    /// confondues, avant verrouillage pour toutes les sources
+    /// (`LDAP_BIND_LOCKOUT_MAX_GLOBAL`, défaut 50 ; 0 = palier désactivé).
+    pub ldap_bind_lockout_max_global: u32,
+    /// P2 : connexions LDAP simultanées par listener
+    /// (`LDAP_MAX_CONNECTIONS`, défaut 10 000).
+    pub ldap_max_connections: usize,
+    /// P2 : inactivité tolérée d'une connexion LDAP, en secondes
+    /// (`LDAP_IDLE_TIMEOUT_SECS`, défaut 300 ; 0 = jamais fermée).
+    pub ldap_idle_timeout_secs: u64,
+    /// P2 : durée maximale du handshake LDAPS, en secondes
+    /// (`LDAP_TLS_HANDSHAKE_TIMEOUT_SECS`, défaut 10 ; 0 = sans limite).
+    pub ldap_tls_handshake_timeout_secs: u64,
+    /// P2 : durée maximale d'écriture d'un lot de réponses LDAP, en
+    /// secondes (`LDAP_WRITE_TIMEOUT_SECS`, défaut 30 ; 0 = sans limite).
+    pub ldap_write_timeout_secs: u64,
+    /// P2 / R3 : opérations LDAP en vol par connexion
+    /// (`LDAP_MAX_INFLIGHT`, défaut 64).
+    pub ldap_max_inflight: usize,
+    /// P2 : durée maximale d'une recherche LDAP, en secondes
+    /// (`LDAP_MAX_SEARCH_SECS`, défaut 60 ; 0 = seule la limite du client).
+    pub ldap_max_search_secs: u64,
 }
 
 impl Default for Config {
@@ -453,11 +487,22 @@ impl Default for Config {
             ldap_bind_lockout_window_secs: 60,
             ldap_bind_lockout_seconds: 300,
             audit_retention_days: 90,
+            password_argon2_m_kib: KdfParams::default().m_kib,
+            password_argon2_t: KdfParams::default().t,
+            password_argon2_p: KdfParams::default().p,
+            password_kdf_max_parallel: 0,
             ldap_tls_cert: None,
             ldap_tls_key: None,
             log_level: None,
             log_json: false,
             config_errors: Vec::new(),
+            ldap_bind_lockout_max_global: 50,
+            ldap_max_connections: 10_000,
+            ldap_idle_timeout_secs: 300,
+            ldap_tls_handshake_timeout_secs: 10,
+            ldap_write_timeout_secs: 30,
+            ldap_max_inflight: 64,
+            ldap_max_search_secs: 60,
         }
     }
 }
@@ -541,6 +586,88 @@ impl Config {
             &mut self.audit_retention_days,
             &mut self.config_errors,
         );
+        // P1/P2 : verrouillage par palier et plafonds de session LDAP.
+        set_num(
+            &get,
+            "LDAP_BIND_LOCKOUT_MAX_GLOBAL",
+            &mut self.ldap_bind_lockout_max_global,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "LDAP_MAX_CONNECTIONS",
+            &mut self.ldap_max_connections,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "LDAP_IDLE_TIMEOUT_SECS",
+            &mut self.ldap_idle_timeout_secs,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "LDAP_TLS_HANDSHAKE_TIMEOUT_SECS",
+            &mut self.ldap_tls_handshake_timeout_secs,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "LDAP_WRITE_TIMEOUT_SECS",
+            &mut self.ldap_write_timeout_secs,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "LDAP_MAX_INFLIGHT",
+            &mut self.ldap_max_inflight,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "LDAP_MAX_SEARCH_SECS",
+            &mut self.ldap_max_search_secs,
+            &mut self.config_errors,
+        );
+        // A2 : paramètres du KDF des mots de passe.
+        set_num(
+            &get,
+            "PASSWORD_ARGON2_M_KIB",
+            &mut self.password_argon2_m_kib,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "PASSWORD_ARGON2_T",
+            &mut self.password_argon2_t,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "PASSWORD_ARGON2_P",
+            &mut self.password_argon2_p,
+            &mut self.config_errors,
+        );
+        set_num(
+            &get,
+            "PASSWORD_KDF_MAX_PARALLEL",
+            &mut self.password_kdf_max_parallel,
+            &mut self.config_errors,
+        );
+    }
+
+    /// Paramètres du KDF (A2) ; `password_kdf_max_parallel = 0` => défaut
+    /// `max(1, cœurs / 2)`.
+    pub fn kdf_params(&self) -> KdfParams {
+        KdfParams {
+            m_kib: self.password_argon2_m_kib,
+            t: self.password_argon2_t,
+            p: self.password_argon2_p,
+            max_parallel: match self.password_kdf_max_parallel {
+                0 => ldap_scim_core::kdf::default_max_parallel(),
+                n => n,
+            },
+        }
     }
 
     /// Chargement complet : défauts, puis fichier `LDAP_SCIM_CONFIG`
@@ -615,11 +742,27 @@ impl Config {
                     .to_string(),
             ));
         }
+        // A2 : des paramètres argon2 invalides (m < 8 × p, t = 0…) sont
+        // refusés au démarrage plutôt qu'au premier bind.
+        if let Err(err) = Kdf::new(self.kdf_params()) {
+            return Err(ConfigError(format!(
+                "PASSWORD_ARGON2_M_KIB / _T / _P : {err} (défauts : 19456, 2, 1)"
+            )));
+        }
         if self.ldap_readonly_password.is_empty() {
             return Err(ConfigError(
                 "LDAP_READONLY_PASSWORD n'est pas défini : la vue LDAP exige \
                  le mot de passe du compte de service readonly (D2, hors du \
                  dépôt)."
+                    .to_string(),
+            ));
+        }
+        // P2 : un plafond nul bloquerait toute connexion ou toute
+        // opération — c'est une erreur de configuration, pas un réglage.
+        if self.ldap_max_connections < 1 || self.ldap_max_inflight < 1 {
+            return Err(ConfigError(
+                "LDAP_MAX_CONNECTIONS et LDAP_MAX_INFLIGHT doivent valoir au \
+                 moins 1 (défauts : 10000 et 64)."
                     .to_string(),
             ));
         }
@@ -897,6 +1040,42 @@ mod tests {
     }
 
     #[test]
+    fn l_environnement_configure_le_kdf_et_refuse_des_parametres_invalides() {
+        // Défauts : argon2id m = 19 MiB, t = 2, p = 1, parallélisme auto.
+        let config = valid();
+        let params = config.kdf_params();
+        assert_eq!((params.m_kib, params.t, params.p), (19_456, 2, 1));
+        assert_eq!(
+            params.max_parallel,
+            ldap_scim_core::kdf::default_max_parallel()
+        );
+
+        let mut config = valid();
+        let env: HashMap<&str, String> = [
+            ("PASSWORD_ARGON2_M_KIB", "65536".to_string()),
+            ("PASSWORD_ARGON2_T", "3".to_string()),
+            ("PASSWORD_ARGON2_P", "2".to_string()),
+            ("PASSWORD_KDF_MAX_PARALLEL", "4".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        config.validate().unwrap();
+        let params = config.kdf_params();
+        assert_eq!(
+            (params.m_kib, params.t, params.p, params.max_parallel),
+            (65_536, 3, 2, 4)
+        );
+
+        // m < 8 × p : argon2 refuse, le démarrage aussi (message clair).
+        let mut config = valid();
+        config.password_argon2_m_kib = 8;
+        config.password_argon2_p = 4;
+        let err = config.validate().unwrap_err();
+        assert!(err.0.contains("PASSWORD_ARGON2"), "message : {err}");
+    }
+
+    #[test]
     fn token_scim_sans_aucun_element_valide_refuse_le_demarrage() {
         // SCIM_BEARER_TOKEN est une LISTE : une valeur qui ne contient
         // aucun token exploitable ne peut pas démarrer « à l'aveugle ».
@@ -919,6 +1098,64 @@ mod tests {
             config.audit_retention_days = jours;
             let err = config.validate().unwrap_err();
             assert!(err.0.contains("AUDIT_RETENTION_DAYS"), "message : {err}");
+        }
+    }
+
+    // ------------------------------------------- P1/P2 : session LDAP
+
+    #[test]
+    fn plafonds_ldap_ont_les_defauts_du_contrat() {
+        let config = Config::default();
+        assert_eq!(config.ldap_bind_lockout_max_global, 50);
+        assert_eq!(config.ldap_max_connections, 10_000);
+        assert_eq!(config.ldap_idle_timeout_secs, 300);
+        assert_eq!(config.ldap_tls_handshake_timeout_secs, 10);
+        assert_eq!(config.ldap_write_timeout_secs, 30);
+        assert_eq!(config.ldap_max_inflight, 64);
+        assert_eq!(config.ldap_max_search_secs, 60);
+    }
+
+    #[test]
+    fn l_environnement_configure_les_plafonds_ldap() {
+        let mut config = valid();
+        let env: HashMap<&str, String> = [
+            ("LDAP_BIND_LOCKOUT_MAX_GLOBAL", "20".to_string()),
+            ("LDAP_MAX_CONNECTIONS", "500".to_string()),
+            ("LDAP_IDLE_TIMEOUT_SECS", "0".to_string()),
+            ("LDAP_TLS_HANDSHAKE_TIMEOUT_SECS", "5".to_string()),
+            ("LDAP_WRITE_TIMEOUT_SECS", "15".to_string()),
+            ("LDAP_MAX_INFLIGHT", "8".to_string()),
+            ("LDAP_MAX_SEARCH_SECS", "120".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        config.validate().unwrap();
+        assert_eq!(config.ldap_bind_lockout_max_global, 20);
+        assert_eq!(config.ldap_max_connections, 500);
+        assert_eq!(config.ldap_idle_timeout_secs, 0, "0 = désactivé");
+        assert_eq!(config.ldap_tls_handshake_timeout_secs, 5);
+        assert_eq!(config.ldap_write_timeout_secs, 15);
+        assert_eq!(config.ldap_max_inflight, 8);
+        assert_eq!(config.ldap_max_search_secs, 120);
+    }
+
+    #[test]
+    fn plafonds_ldap_invalides_refusent_le_demarrage() {
+        let mut config = valid();
+        let env: HashMap<&str, String> = [("LDAP_MAX_INFLIGHT", "-1".to_string())]
+            .into_iter()
+            .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        let err = config.validate().unwrap_err();
+        assert!(err.0.contains("LDAP_MAX_INFLIGHT"), "message : {err}");
+
+        for (key, value) in [("LDAP_MAX_CONNECTIONS", "0"), ("LDAP_MAX_INFLIGHT", "0")] {
+            let mut config = valid();
+            let env: HashMap<&str, String> = [(key, value.to_string())].into_iter().collect();
+            config.apply_env_overrides(|k| env.get(k).cloned());
+            let err = config.validate().unwrap_err();
+            assert!(err.0.contains(key), "{key} : {err}");
         }
     }
 }

@@ -176,12 +176,14 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// Copie d'une ressource sans `meta.lastModified` : l'état « identique »
-/// après deux PUT porte sur les données, pas sur l'horodatage d'écriture.
+/// Copie d'une ressource sans `meta.lastModified` ni `meta.version` :
+/// l'état « identique » après deux PUT porte sur les données, pas sur
+/// l'horodatage ni sur le compteur d'écritures (chaque PUT en est une).
 fn sans_last_modified(v: &Value) -> Value {
     let mut copy = v.clone();
-    if copy["meta"].is_object() {
-        copy["meta"].as_object_mut().unwrap().remove("lastModified");
+    if let Some(meta) = copy["meta"].as_object_mut() {
+        meta.remove("lastModified");
+        meta.remove("version");
     }
     copy
 }

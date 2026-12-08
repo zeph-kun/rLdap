@@ -122,6 +122,8 @@ impl Metrics {
             "ldap_connections_total {}\n",
             self.ldap.connections()
         ));
+        // P2 : histogrammes de latence et jauges de session, rendus par la vue LDAP.
+        self.ldap.render_prometheus(&mut out);
         out.push_str("# HELP process_uptime_seconds Uptime du processus en secondes.\n");
         out.push_str("# TYPE process_uptime_seconds gauge\n");
         out.push_str(&format!(

@@ -15,7 +15,12 @@
 //!   par la vue SCIM, jamais par LDAP.
 //! - **Limites** : profondeur de filtres, nombre de résultats (tronqués avec
 //!   `sizeLimitExceeded`), taille des messages plafonnée nativement par le
-//!   codec BER de ldap3_proto (32 Kio).
+//!   codec BER de ldap3_proto (32 Kio), durée des recherches
+//!   (`timeLimitExceeded`).
+//! - **Session** (R3) : les opérations hors bind d'une même connexion
+//!   s'exécutent en parallèle (`abandon` annule l'opération visée) ; le
+//!   bind est exclusif. Plafonds réseau : connexions, opérations en vol,
+//!   inactivité, handshake TLS, écriture.
 //!
 //! Le DN d'un utilisateur est calculé depuis `userName` ; l'identité stable
 //! d'une entrée est son `entryUUID` (décision D4).
@@ -24,9 +29,12 @@ pub mod config;
 pub mod dn;
 pub mod entry;
 pub mod filter;
-// A3 : lockout du bind — état RAM par DN (le chemin search n'en dépend pas).
+// A3/P1 : verrouillage du bind — état RAM par compte normalisé et par
+// source (le chemin search n'en dépend pas).
 mod bind_lockout;
+mod metrics;
 mod server;
 
-pub use config::{LdapConfig, LdapMetrics, TlsConfig};
+pub use config::{LdapConfig, TlsConfig};
+pub use metrics::LdapMetrics;
 pub use server::{LdapServer, serve, serve_tls, serve_tls_with_shutdown, serve_with_shutdown};

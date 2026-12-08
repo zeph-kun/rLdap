@@ -34,6 +34,7 @@ fn meta(resource_type: &str) -> Meta {
         created: t,
         last_modified: t,
         location: None,
+        version: 1,
     }
 }
 

@@ -604,11 +604,15 @@ async fn write_through_delete_user_le_retire_de_tout_en_ram() {
     );
     let got_g2 = cache.get_group(g2.id).await.unwrap().unwrap();
     assert!(got_g2.members.is_empty());
-    assert_eq!(
-        got_g1,
-        pg.get_group(g1.id).await.unwrap().unwrap(),
-        "équivalent à pg après suppression"
-    );
+    // Contrat (migration 0005) : la suppression d'un membre change
+    // l'appartenance du groupe, PostgreSQL incrémente donc sa version et
+    // son lastModified. Le cache write-through actuel ne relit pas le
+    // groupe : seules les données sont comparées ici, `meta` attendra la
+    // garde par version du cache.
+    let mut from_pg = pg.get_group(g1.id).await.unwrap().unwrap();
+    assert_eq!(from_pg.meta.version, got_g1.meta.version + 1);
+    from_pg.meta = got_g1.meta.clone();
+    assert_eq!(got_g1, from_pg, "équivalent à pg après suppression");
 
     // L'index inverse : u2 appartient toujours à g1, u1 n'appartient plus rien.
     let got_u2 = cache.get_user(u2.id).await.unwrap().unwrap();

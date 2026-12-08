@@ -1,59 +1,8 @@
 //! Configuration de la vue LDAP (décisions D1-D5 de SPEC.md).
 
+use crate::metrics::LdapMetrics;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-// ---------------------------------------------------------------------------
-// M6 : métriques. Hook additif : la vue LDAP incrémente des compteurs,
-// le serveur principal les lit et les expose sur `/metrics`. `None` par
-// défaut : aucun compteur n'est tenu tant que le hook n'est pas injecté.
-// ---------------------------------------------------------------------------
-
-/// Compteurs de la vue LDAP, incrémentés de façon lock-free (atomiques) :
-/// - `ldap_binds_total{result="success"|"failure"}` ;
-/// - `ldap_connections_total` (une par connexion TCP acceptée).
-#[derive(Debug, Default)]
-pub struct LdapMetrics {
-    binds_success: AtomicU64,
-    binds_failure: AtomicU64,
-    connections: AtomicU64,
-}
-
-impl LdapMetrics {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Binds simples aboutis (utilisateur ou compte readonly).
-    pub fn binds_success(&self) -> u64 {
-        self.binds_success.load(Ordering::Relaxed)
-    }
-
-    /// Binds simples refusés (identifiants erronés, compte inactif, mot de
-    /// passe vide, anonyme... : toute tentative de bind simple qui n'a pas
-    /// abouti).
-    pub fn binds_failure(&self) -> u64 {
-        self.binds_failure.load(Ordering::Relaxed)
-    }
-
-    /// Connexions TCP acceptées (PLAIN ou LDAPS).
-    pub fn connections(&self) -> u64 {
-        self.connections.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn record_bind(&self, success: bool) {
-        if success {
-            self.binds_success.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.binds_failure.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(crate) fn record_connection(&self) {
-        self.connections.fetch_add(1, Ordering::Relaxed);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // M6 : TLS natif (décision D5 : LDAPS natif, HTTPS par un proxy).
@@ -93,8 +42,9 @@ pub struct LdapConfig {
     pub max_filter_depth: usize,
     /// Compteurs incrémentés par la vue (M6) ; `None` = désactivé.
     pub metrics: Option<Arc<LdapMetrics>>,
-    /// A3 : échecs de bind tolérés (fenêtre glissante) avant lockout du
-    /// DN ; 0 = lockout désactivé (défaut 5, `LDAP_BIND_LOCKOUT_MAX`).
+    /// A3/P1 : échecs de bind tolérés (fenêtre glissante) par couple
+    /// (compte normalisé, source) avant verrouillage de ce couple ; 0 =
+    /// verrouillage entièrement désactivé (défaut 5, `LDAP_BIND_LOCKOUT_MAX`).
     pub bind_lockout_max: u32,
     /// A3 : fenêtre glissante des échecs, en secondes (défaut 60,
     /// `LDAP_BIND_LOCKOUT_WINDOW_SECS`).
@@ -104,6 +54,36 @@ pub struct LdapConfig {
     pub bind_lockout_seconds: u64,
     /// LDAPS natif (M6, D5) ; `None` = serveur PLAIN (défaut).
     pub tls: Option<TlsConfig>,
+    /// P1 : échecs tolérés pour un compte, toutes sources confondues,
+    /// avant verrouillage pour TOUTES les sources (défaut 50,
+    /// `LDAP_BIND_LOCKOUT_MAX_GLOBAL`) ; 0 = palier global désactivé.
+    /// `bind_lockout_max` devient le seuil par couple (compte, source).
+    pub bind_lockout_max_global: u32,
+    /// P2 : connexions simultanées par listener (défaut 10 000,
+    /// `LDAP_MAX_CONNECTIONS`) ; au-delà, avis de déconnexion `busy`
+    /// (PLAIN) puis fermeture. 0 = aucun plafond.
+    pub max_connections: usize,
+    /// P2 : fermeture d'une connexion sans opération en vol et sans
+    /// requête reçue depuis ce délai, en secondes (défaut 300,
+    /// `LDAP_IDLE_TIMEOUT_SECS`) ; 0 = jamais.
+    pub idle_timeout_secs: u64,
+    /// P2 : durée maximale du handshake LDAPS, en secondes (défaut 10,
+    /// `LDAP_TLS_HANDSHAKE_TIMEOUT_SECS`) ; 0 = sans limite.
+    pub tls_handshake_timeout_secs: u64,
+    /// P2 : durée maximale de l'écriture d'un lot de réponses, en
+    /// secondes (défaut 30, `LDAP_WRITE_TIMEOUT_SECS`) : un client qui ne
+    /// lit plus est déconnecté au lieu de retenir la mémoire ; 0 = sans
+    /// limite.
+    pub write_timeout_secs: u64,
+    /// P2 / R3 : opérations en vol par connexion (défaut 64,
+    /// `LDAP_MAX_INFLIGHT`) ; au plafond, la session cesse de lire
+    /// (contre-pression TCP). Une valeur nulle vaut 1.
+    pub max_inflight: usize,
+    /// P2 : durée maximale d'une recherche, en secondes (défaut 60,
+    /// `LDAP_MAX_SEARCH_SECS`), combinée au `timeLimit` du client (le
+    /// plus petit des deux) ; au-delà, `timeLimitExceeded`. 0 = seule la
+    /// limite du client s'applique.
+    pub max_search_secs: u64,
 }
 
 impl Default for LdapConfig {
@@ -120,6 +100,13 @@ impl Default for LdapConfig {
             bind_lockout_max: 5,
             bind_lockout_window_secs: 60,
             bind_lockout_seconds: 300,
+            bind_lockout_max_global: 50,
+            max_connections: 10_000,
+            idle_timeout_secs: 300,
+            tls_handshake_timeout_secs: 10,
+            write_timeout_secs: 30,
+            max_inflight: 64,
+            max_search_secs: 60,
         }
     }
 }

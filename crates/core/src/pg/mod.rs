@@ -7,28 +7,37 @@
 //!
 //! Découpage : `rows` (mapping de lignes), `write` (CRUD + audit
 //! d'écriture), `patch` (orchestration PATCH), `bind` (vérification des
-//! mots de passe LDAP), `audit` (audit des binds). Les sémantiques métier
-//! (PATCH, filtres) vivent dans `core::patch` et `core::filter` ; ce
-//! répertoire ne contient que la persistance. L'implémentation du trait
-//! [`Directory`] ci-dessous est une table de délégation fine : les
-//! lectures vivent ici (mapping via `rows`), chaque écriture/bind/audit
-//! délègue à son module.
+//! mots de passe LDAP via `crate::kdf`), `audit` (audit des binds, écrit
+//! par `crate::audit_sink`, et rétention partitionnée), `sync` (snapshot et
+//! changements depuis un filigrane, pour le resync du cache). Les
+//! sémantiques métier (PATCH, filtres) vivent dans `core::patch` et
+//! `core::filter` ; ce répertoire ne contient que la persistance.
+//! L'implémentation du trait [`Directory`] ci-dessous est une table de
+//! délégation fine : les lectures vivent ici (mapping via `rows`), chaque
+//! écriture/bind/audit délègue à son module.
 
 mod audit;
 mod bind;
 mod patch;
 mod rows;
+pub mod sync;
 mod write;
 
+pub use sync::{
+    Changes, ChangesSince, GroupRecord, ResourceKind, Snapshot, Tombstone, UserRecord, Watermark,
+};
+
+use crate::audit_sink::{AuditSink, AuditSinkConfig};
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
 use crate::filter::ScimFilter;
+use crate::kdf::Kdf;
 use crate::model::{Group, GroupRef, MemberRef, PosixAccount, User};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use rows::{USER_COLUMNS, group_from_row, user_from_row};
+use rows::{GROUP_COLUMNS, USER_COLUMNS, group_from_row, posix_from_row, user_from_row};
 
 /// Bornes SQL d'une page : `start_index` base 1 (< 1 => 1), `count <= 0`
 /// => `LIMIT 0` (aucun item, le total reste calculé séparément).
@@ -55,11 +64,39 @@ fn bind_all<'q>(
 
 pub struct PgDirectory {
     pool: PgPool,
+    /// A2 : hachage et vérification des mots de passe, hors des workers
+    /// du runtime (pool bloquant borné).
+    kdf: Kdf,
+    /// A2 (R1) : audit des binds, écrit par lots en tâche de fond.
+    audit: AuditSink,
 }
 
 impl PgDirectory {
+    /// Adapter avec les défauts : KDF argon2id (m = 19 MiB, t = 2, p = 1)
+    /// et écrivain d'audit sur le même pool.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        let audit = AuditSink::new(pool.clone(), AuditSinkConfig::default());
+        Self::with_parts(pool, Kdf::default(), audit)
+    }
+
+    /// Adapter avec un KDF et un écrivain d'audit fournis : le binaire
+    /// garde un clone de l'écrivain pour le vider à l'arrêt, les tests y
+    /// injectent un KDF instrumenté ou des délais courts.
+    pub fn with_parts(pool: PgPool, kdf: Kdf, audit: AuditSink) -> Self {
+        Self { pool, kdf, audit }
+    }
+
+    pub fn kdf(&self) -> &Kdf {
+        &self.kdf
+    }
+
+    pub fn audit_sink(&self) -> &AuditSink {
+        &self.audit
+    }
+
+    /// Attend que tous les audits de bind acceptés jusqu'ici soient écrits.
+    pub async fn flush_audit(&self) {
+        self.audit.flush().await;
     }
 
     /// `User.groups` des utilisateurs d'une page, en une requête groupée.
@@ -235,8 +272,7 @@ impl Directory for PgDirectory {
 
         let rows = bind_all(
             sqlx::query(&format!(
-                "SELECT id, external_id, display_name, created_at, updated_at \
-                 FROM groups g WHERE {clause} \
+                "SELECT {GROUP_COLUMNS} FROM groups g WHERE {clause} \
                  ORDER BY g.display_name LIMIT ${} OFFSET ${}",
                 binds.len() + 1,
                 binds.len() + 2
@@ -310,10 +346,10 @@ impl Directory for PgDirectory {
             .fetch_one(&self.pool)
             .await?;
 
-        let rows = sqlx::query(
-            "SELECT id, external_id, display_name, created_at, updated_at \
-             FROM groups ORDER BY display_name LIMIT $1 OFFSET $2",
-        )
+        let rows = sqlx::query(&format!(
+            "SELECT {GROUP_COLUMNS} FROM groups g \
+             ORDER BY g.display_name LIMIT $1 OFFSET $2"
+        ))
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -340,10 +376,9 @@ impl Directory for PgDirectory {
     }
 
     async fn get_group(&self, id: Uuid) -> Result<Option<Group>, DirectoryError> {
-        let row = sqlx::query(
-            "SELECT id, external_id, display_name, created_at, updated_at \
-             FROM groups WHERE id = $1",
-        )
+        let row = sqlx::query(&format!(
+            "SELECT {GROUP_COLUMNS} FROM groups g WHERE g.id = $1"
+        ))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -416,21 +451,9 @@ impl Directory for PgDirectory {
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
         // Attributs POSIX attribués par le Core à la création : si la ligne
         // n'en a pas (seed manuel sans numéros), il n'y a rien à exposer.
-        let uid_number: Option<i32> = row.get("uid_number");
-        let gid_number: Option<i32> = row.get("gid_number");
-        Ok(match (uid_number, gid_number) {
-            (Some(uid), Some(gid)) => Some(PosixAccount {
-                uid_number: i64::from(uid),
-                gid_number: i64::from(gid),
-                home_directory: row.get("home_directory"),
-            }),
-            _ => None,
-        })
+        Ok(row.as_ref().and_then(posix_from_row))
     }
 
     async fn get_group_gid_number(&self, id: Uuid) -> Result<Option<i64>, DirectoryError> {
@@ -456,22 +479,10 @@ impl Directory for PgDirectory {
         .bind(ids)
         .fetch_all(&self.pool)
         .await?;
-        let mut map = HashMap::with_capacity(rows.len());
-        for row in &rows {
-            let uid_number: Option<i32> = row.get("uid_number");
-            let gid_number: Option<i32> = row.get("gid_number");
-            if let (Some(uid), Some(gid)) = (uid_number, gid_number) {
-                map.insert(
-                    row.get("id"),
-                    PosixAccount {
-                        uid_number: i64::from(uid),
-                        gid_number: i64::from(gid),
-                        home_directory: row.get("home_directory"),
-                    },
-                );
-            }
-        }
-        Ok(map)
+        Ok(rows
+            .iter()
+            .filter_map(|row| posix_from_row(row).map(|posix| (row.get::<Uuid, _>("id"), posix)))
+            .collect())
     }
 
     async fn get_group_gid_numbers(

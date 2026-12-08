@@ -19,3 +19,16 @@ argon2 = { workspace = true }
 rand = { workspace = true }
 pest = { workspace = true }
 pest_derive = { workspace = true }
+futures-util = "0.3"
+# A2 (KDF) : vérification des schémas de mots de passe hérités, pour migrer
+# depuis OpenLDAP / OpenDJ / IBM SDS sans réinitialiser les comptes
+# (re-hachage en argon2id au premier bind réussi). Comparaisons en temps
+# constant (`subtle`), copies du clair effacées à la libération (`zeroize`).
+sha1 = "0.10"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha-crypt = { version = "0.5", default-features = false }
+bcrypt = "0.19"
+base64 = "0.22"
+subtle = "2.6"
+zeroize = "1"
