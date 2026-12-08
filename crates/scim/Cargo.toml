@@ -3,6 +3,7 @@ name = "ldap_scim_scim"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
 ldap_scim_core = { workspace = true }

@@ -1,0 +1,56 @@
+# cargo-deny : contrôle des dépendances, lancé par la CI (`cargo deny check`).
+#
+# - advisories : vulnérabilités et crates retirées (base RustSec) ;
+# - licenses   : licences autorisées, la liste couvre le graphe actuel ;
+# - bans       : doublons de versions signalés, jokers interdits ;
+# - sources    : crates.io uniquement, aucun dépôt git ni registre inconnu.
+
+[graph]
+# Les cibles réellement déployées : les dépendances propres à Windows ou
+# macOS n'entrent pas dans le contrôle.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+version = 2
+# Une vulnérabilité connue fait échouer la CI. Une exception éventuelle
+# s'ajoute ici, identifiant RUSTSEC et justification en commentaire.
+ignore = []
+# Crate retirée de crates.io : échec.
+yanked = "deny"
+# « Non maintenue » : bloquant pour nos dépendances directes, informatif
+# pour les transitives (sur lesquelles nous n'avons pas de prise directe).
+unmaintained = "workspace"
+
+[licenses]
+version = 2
+# Licences permissives du graphe actuel, plus MPL-2.0 (copyleft faible au
+# niveau fichier : ldap3_proto, utilisé sans modification).
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+# Les crates du workspace (publish = false) ne sont pas publiées : pas de
+# licence à contrôler.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Les dépendances internes du workspace (chemins) ne sont pas des jokers.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

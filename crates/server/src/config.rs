@@ -47,6 +47,332 @@ fn set_num<T: std::str::FromStr + Copy>(
     }
 }
 
+// ===========================================================================
+// Exploitation : pool PostgreSQL (`DB_*`) et durcissement HTTP SCIM
+// (`SCIM_*` hors secrets).
+//
+// Section regroupée : les champs vivent dans deux sous-structures aplaties
+// dans `Config` (`#[serde(flatten)]`), les clés TOML restent à plat
+// (`db_max_connections`, `scim_max_body_bytes`...). Chaque sous-structure
+// porte ses défauts, son application de l'environnement et sa validation.
+// ===========================================================================
+
+/// Pool PostgreSQL du binaire.
+///
+/// Les défauts visent une instance de production : 32 connexions (les
+/// lectures sont servies depuis la RAM, le pool ne sert qu'aux écritures,
+/// à l'audit et à la synchro), un timeout d'acquisition court (5 s : un
+/// pool saturé ou une base injoignable échoue vite au lieu d'empiler les
+/// requêtes 30 s) et un `statement_timeout` serveur posé à chaque
+/// connexion (30 s) contre les requêtes qui ne rendent jamais la main.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbPoolConfig {
+    /// `DB_MAX_CONNECTIONS` : taille maximale du pool (défaut 32).
+    #[serde(rename = "db_max_connections")]
+    pub max_connections: u32,
+    /// `DB_MIN_CONNECTIONS` : connexions gardées ouvertes (défaut 2).
+    #[serde(rename = "db_min_connections")]
+    pub min_connections: u32,
+    /// `DB_ACQUIRE_TIMEOUT_SECS` : attente maximale d'une connexion libre
+    /// (défaut 5 s).
+    #[serde(rename = "db_acquire_timeout_secs")]
+    pub acquire_timeout_secs: u64,
+    /// `DB_STATEMENT_TIMEOUT_MS` : `statement_timeout` PostgreSQL posé à
+    /// chaque nouvelle connexion (défaut 30 000 ms ; 0 = désactivé, comme
+    /// dans PostgreSQL).
+    #[serde(rename = "db_statement_timeout_ms")]
+    pub statement_timeout_ms: u64,
+}
+
+impl Default for DbPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 32,
+            min_connections: 2,
+            acquire_timeout_secs: 5,
+            statement_timeout_ms: 30_000,
+        }
+    }
+}
+
+impl DbPoolConfig {
+    /// Applique les variables `DB_*` (mêmes règles que les autres
+    /// variables numériques : erreur enregistrée, jamais de repli).
+    fn apply_env(&mut self, get: &dyn Fn(&str) -> Option<String>, errors: &mut Vec<String>) {
+        set_num(get, "DB_MAX_CONNECTIONS", &mut self.max_connections, errors);
+        set_num(get, "DB_MIN_CONNECTIONS", &mut self.min_connections, errors);
+        set_num(
+            get,
+            "DB_ACQUIRE_TIMEOUT_SECS",
+            &mut self.acquire_timeout_secs,
+            errors,
+        );
+        set_num(
+            get,
+            "DB_STATEMENT_TIMEOUT_MS",
+            &mut self.statement_timeout_ms,
+            errors,
+        );
+    }
+
+    /// Cohérence du pool : messages destinés à l'opérateur.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_connections < 1 {
+            return Err(ConfigError(
+                "DB_MAX_CONNECTIONS doit valoir au moins 1 (défaut : 32).".to_string(),
+            ));
+        }
+        if self.min_connections > self.max_connections {
+            return Err(ConfigError(format!(
+                "DB_MIN_CONNECTIONS ({}) dépasse DB_MAX_CONNECTIONS ({}).",
+                self.min_connections, self.max_connections
+            )));
+        }
+        if self.acquire_timeout_secs < 1 {
+            return Err(ConfigError(
+                "DB_ACQUIRE_TIMEOUT_SECS doit valoir au moins 1 seconde (défaut : 5).".to_string(),
+            ));
+        }
+        // PostgreSQL borne statement_timeout à INT_MAX millisecondes.
+        if self.statement_timeout_ms > i32::MAX as u64 {
+            return Err(ConfigError(format!(
+                "DB_STATEMENT_TIMEOUT_MS dépasse le maximum de PostgreSQL ({} ms).",
+                i32::MAX
+            )));
+        }
+        Ok(())
+    }
+
+    /// Timeout d'acquisition d'une connexion du pool.
+    pub fn acquire_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.acquire_timeout_secs)
+    }
+
+    /// `statement_timeout` à poser sur chaque connexion (`None` : 0,
+    /// désactivé).
+    pub fn statement_timeout(&self) -> Option<std::time::Duration> {
+        (self.statement_timeout_ms > 0)
+            .then(|| std::time::Duration::from_millis(self.statement_timeout_ms))
+    }
+}
+
+/// Limites de la vue HTTP SCIM : chaque dépassement répond au format
+/// d'erreur SCIM (`urn:ietf:params:scim:api:messages:2.0:Error`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScimHttpConfig {
+    /// `SCIM_REQUEST_TIMEOUT_SECS` : durée maximale d'une requête, corps
+    /// compris (défaut 30 s ; au-delà : 504).
+    #[serde(rename = "scim_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    /// `SCIM_MAX_BODY_BYTES` : taille maximale d'un corps de requête
+    /// (défaut 1 Mio ; au-delà : 413).
+    #[serde(rename = "scim_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// `SCIM_MAX_CONCURRENCY` : requêtes SCIM traitées simultanément
+    /// (défaut 512 ; au-delà : délestage immédiat en 503, sans file).
+    #[serde(rename = "scim_max_concurrency")]
+    pub max_concurrency: usize,
+}
+
+/// Plancher de `SCIM_MAX_BODY_BYTES` : en dessous, même un `PATCH`
+/// minimal ne passe plus (garde-fou contre une unité oubliée).
+pub const SCIM_MIN_BODY_BYTES: usize = 1024;
+
+impl Default for ScimHttpConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout_secs: 30,
+            max_body_bytes: 1024 * 1024,
+            max_concurrency: 512,
+        }
+    }
+}
+
+impl ScimHttpConfig {
+    /// Applique les variables `SCIM_*` numériques.
+    fn apply_env(&mut self, get: &dyn Fn(&str) -> Option<String>, errors: &mut Vec<String>) {
+        set_num(
+            get,
+            "SCIM_REQUEST_TIMEOUT_SECS",
+            &mut self.request_timeout_secs,
+            errors,
+        );
+        set_num(get, "SCIM_MAX_BODY_BYTES", &mut self.max_body_bytes, errors);
+        set_num(
+            get,
+            "SCIM_MAX_CONCURRENCY",
+            &mut self.max_concurrency,
+            errors,
+        );
+    }
+
+    /// Cohérence des limites : messages destinés à l'opérateur.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.request_timeout_secs < 1 {
+            return Err(ConfigError(
+                "SCIM_REQUEST_TIMEOUT_SECS doit valoir au moins 1 seconde (défaut : 30)."
+                    .to_string(),
+            ));
+        }
+        if self.max_body_bytes < SCIM_MIN_BODY_BYTES {
+            return Err(ConfigError(format!(
+                "SCIM_MAX_BODY_BYTES doit valoir au moins {SCIM_MIN_BODY_BYTES} octets \
+                 (défaut : 1048576, soit 1 Mio)."
+            )));
+        }
+        if self.max_concurrency < 1 || self.max_concurrency > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(ConfigError(format!(
+                "SCIM_MAX_CONCURRENCY doit être compris entre 1 et {} (défaut : 512).",
+                tokio::sync::Semaphore::MAX_PERMITS
+            )));
+        }
+        Ok(())
+    }
+
+    /// Timeout de requête.
+    pub fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.request_timeout_secs)
+    }
+}
+
+#[cfg(test)]
+mod exploitation_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn with_env(pairs: &[(&str, &str)]) -> Config {
+        let mut config = Config {
+            database_url: "postgresql://factice@h/db".into(),
+            scim_bearer_token: "tok".into(),
+            ldap_readonly_password: "pw".into(),
+            ..Config::default()
+        };
+        let env: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        config.apply_env_overrides(|k| env.get(k).cloned());
+        config
+    }
+
+    #[test]
+    fn pool_et_http_ont_les_defauts_du_contrat() {
+        let config = Config::default();
+        assert_eq!(config.db.max_connections, 32, "DB_MAX_CONNECTIONS");
+        assert_eq!(config.db.min_connections, 2, "DB_MIN_CONNECTIONS");
+        assert_eq!(config.db.acquire_timeout_secs, 5, "DB_ACQUIRE_TIMEOUT_SECS");
+        assert_eq!(
+            config.db.statement_timeout_ms, 30_000,
+            "DB_STATEMENT_TIMEOUT_MS"
+        );
+        assert_eq!(
+            config.scim_http.request_timeout_secs, 30,
+            "SCIM_REQUEST_TIMEOUT_SECS"
+        );
+        assert_eq!(
+            config.scim_http.max_body_bytes,
+            1024 * 1024,
+            "SCIM_MAX_BODY_BYTES"
+        );
+        assert_eq!(
+            config.scim_http.max_concurrency, 512,
+            "SCIM_MAX_CONCURRENCY"
+        );
+        assert_eq!(
+            config.db.statement_timeout(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            config.db.acquire_timeout(),
+            std::time::Duration::from_secs(5)
+        );
+        with_env(&[]).validate().expect("les défauts démarrent");
+    }
+
+    #[test]
+    fn l_environnement_configure_pool_et_http() {
+        let config = with_env(&[
+            ("DB_MAX_CONNECTIONS", "64"),
+            ("DB_MIN_CONNECTIONS", "4"),
+            ("DB_ACQUIRE_TIMEOUT_SECS", "2"),
+            ("DB_STATEMENT_TIMEOUT_MS", "0"),
+            ("SCIM_REQUEST_TIMEOUT_SECS", "10"),
+            ("SCIM_MAX_BODY_BYTES", "65536"),
+            ("SCIM_MAX_CONCURRENCY", "64"),
+        ]);
+        config.validate().unwrap();
+        assert_eq!(config.db.max_connections, 64);
+        assert_eq!(config.db.min_connections, 4);
+        assert_eq!(config.db.acquire_timeout_secs, 2);
+        assert_eq!(config.db.statement_timeout(), None, "0 = désactivé");
+        assert_eq!(config.scim_http.request_timeout_secs, 10);
+        assert_eq!(config.scim_http.max_body_bytes, 65_536);
+        assert_eq!(config.scim_http.max_concurrency, 64);
+    }
+
+    #[test]
+    fn le_fichier_toml_configure_pool_et_http_a_plat() {
+        let config = Config::from_toml_str(
+            "database_url = \"postgresql://factice@h/db\"\n\
+             db_max_connections = 8\n\
+             db_statement_timeout_ms = 1500\n\
+             scim_max_concurrency = 16\n",
+        )
+        .unwrap();
+        assert_eq!(config.db.max_connections, 8);
+        assert_eq!(config.db.min_connections, 2, "absent => défaut");
+        assert_eq!(config.db.statement_timeout_ms, 1500);
+        assert_eq!(config.scim_http.max_concurrency, 16);
+        assert_eq!(config.scim_http.max_body_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn valeurs_mal_formees_refusent_le_demarrage() {
+        for (key, raw) in [
+            ("DB_MAX_CONNECTIONS", "beaucoup"),
+            ("DB_MIN_CONNECTIONS", "-1"),
+            ("DB_ACQUIRE_TIMEOUT_SECS", "5s"),
+            ("DB_STATEMENT_TIMEOUT_MS", "30 000"),
+            ("SCIM_REQUEST_TIMEOUT_SECS", "1.5"),
+            ("SCIM_MAX_BODY_BYTES", "1Mio"),
+            ("SCIM_MAX_CONCURRENCY", "illimité"),
+        ] {
+            let err = with_env(&[(key, raw)]).validate().unwrap_err();
+            assert!(err.0.contains(key), "{key}={raw} : message {err}");
+        }
+    }
+
+    #[test]
+    fn valeurs_hors_bornes_refusent_le_demarrage() {
+        for (pairs, key) in [
+            (vec![("DB_MAX_CONNECTIONS", "0")], "DB_MAX_CONNECTIONS"),
+            (
+                vec![("DB_MAX_CONNECTIONS", "4"), ("DB_MIN_CONNECTIONS", "5")],
+                "DB_MIN_CONNECTIONS",
+            ),
+            (
+                vec![("DB_ACQUIRE_TIMEOUT_SECS", "0")],
+                "DB_ACQUIRE_TIMEOUT_SECS",
+            ),
+            (
+                vec![("DB_STATEMENT_TIMEOUT_MS", "2147483648")],
+                "DB_STATEMENT_TIMEOUT_MS",
+            ),
+            (
+                vec![("SCIM_REQUEST_TIMEOUT_SECS", "0")],
+                "SCIM_REQUEST_TIMEOUT_SECS",
+            ),
+            (vec![("SCIM_MAX_BODY_BYTES", "1023")], "SCIM_MAX_BODY_BYTES"),
+            (vec![("SCIM_MAX_CONCURRENCY", "0")], "SCIM_MAX_CONCURRENCY"),
+        ] {
+            let err = with_env(&pairs).validate().unwrap_err();
+            assert!(err.0.contains(key), "{pairs:?} : message {err}");
+        }
+    }
+}
+
 /// Configuration complète du binaire (SCIM + LDAP + LDAPS).
 ///
 /// Sérialisable : un `config.toml` minimal ne fixe que les champs
@@ -57,6 +383,9 @@ pub struct Config {
     /// PostgreSQL (secret d'accès : `DATABASE_URL`).
     #[serde(skip_serializing)]
     pub database_url: String,
+    /// Pool PostgreSQL (`DB_*`), clés TOML à plat.
+    #[serde(flatten)]
+    pub db: DbPoolConfig,
     /// Adresse d'écoute de la vue SCIM (défaut `0.0.0.0:8888`).
     pub scim_bind: String,
     /// Adresse d'écoute de la vue LDAP PLAIN (défaut `0.0.0.0:1389`).
@@ -79,6 +408,9 @@ pub struct Config {
     /// retiré au redémarrage suivant).
     #[serde(skip_serializing)]
     pub scim_bearer_token: String,
+    /// Limites HTTP de la vue SCIM (`SCIM_*` numériques), clés à plat.
+    #[serde(flatten)]
+    pub scim_http: ScimHttpConfig,
     /// Nombre d'échecs de bind qui déclenchent le lockout (A3).
     pub ldap_bind_lockout_max: u32,
     /// Fenêtre glissante (secondes) dans laquelle les échecs comptent (A3).
@@ -108,6 +440,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             database_url: String::new(),
+            db: DbPoolConfig::default(),
             scim_bind: "0.0.0.0:8888".to_string(),
             ldap_bind: "0.0.0.0:1389".to_string(),
             ldap_tls_bind: "0.0.0.0:1636".to_string(),
@@ -115,6 +448,7 @@ impl Default for Config {
             ldap_readonly_dn: "cn=readonly,dc=example,dc=org".to_string(),
             ldap_readonly_password: String::new(),
             scim_bearer_token: String::new(),
+            scim_http: ScimHttpConfig::default(),
             ldap_bind_lockout_max: 5,
             ldap_bind_lockout_window_secs: 60,
             ldap_bind_lockout_seconds: 300,
@@ -164,6 +498,9 @@ impl Config {
         set("LDAP_READONLY_DN", &mut self.ldap_readonly_dn);
         set("LDAP_READONLY_PASSWORD", &mut self.ldap_readonly_password);
         set("SCIM_BEARER_TOKEN", &mut self.scim_bearer_token);
+        // Exploitation : pool PostgreSQL et limites HTTP SCIM.
+        self.db.apply_env(&get, &mut self.config_errors);
+        self.scim_http.apply_env(&get, &mut self.config_errors);
         if let Some(v) = get("LDAP_TLS_CERT") {
             self.ldap_tls_cert = Some(v);
         }
@@ -209,20 +546,29 @@ impl Config {
     /// Chargement complet : défauts, puis fichier `LDAP_SCIM_CONFIG`
     /// s'il est défini, puis variables d'environnement, puis validation.
     pub fn load() -> Result<Self, ConfigError> {
+        let config = Config::load_unvalidated()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Défauts, fichier puis environnement, SANS validation : chaque
+    /// sous-commande du binaire valide ce dont elle a besoin (`migrate`
+    /// n'exige pas les secrets des vues, `healthcheck` ne lit que
+    /// `SCIM_BIND`).
+    pub fn load_unvalidated() -> Result<Self, ConfigError> {
         let mut config = Config::default();
         match std::env::var("LDAP_SCIM_CONFIG") {
             Ok(path) if !path.is_empty() => config = Config::from_toml_file(&path)?,
             _ => {}
         }
         config.apply_env_overrides(|key| std::env::var(key).ok().filter(|v| !v.is_empty()));
-        config.validate()?;
         Ok(config)
     }
 
-    /// Invariants de démarrage : secrets obligatoires (comportement
-    /// conservé depuis M3/M4), cohérence du couple TLS. Les messages
-    /// sont rédigés pour l'opérateur.
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    /// Invariants d'un accès à la base (sous-commande `migrate`, et
+    /// premier volet de [`Config::validate`]) : variables numériques bien
+    /// formées, `DATABASE_URL` défini, pool cohérent.
+    pub fn validate_database(&self) -> Result<(), ConfigError> {
         // A3 : une variable numérique mal formée (LDAP_BIND_LOCKOUT_MAX=cinq)
         // est arrivée jusqu'ici : refus net, sans repli silencieux.
         if !self.config_errors.is_empty() {
@@ -235,6 +581,17 @@ impl Config {
                     .to_string(),
             ));
         }
+        self.db.validate()
+    }
+
+    /// Invariants de démarrage : secrets obligatoires (comportement
+    /// conservé depuis M3/M4), cohérence du couple TLS. Les messages
+    /// sont rédigés pour l'opérateur.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        // Variables mal formées, DATABASE_URL et pool PostgreSQL.
+        self.validate_database()?;
+        // Exploitation : limites HTTP SCIM.
+        self.scim_http.validate()?;
         // A3 : SCIM_BEARER_TOKEN est une LISTE (rotation) — elle doit
         // contenir au moins un token exploitable.
         if self

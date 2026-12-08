@@ -9,7 +9,13 @@ members = [
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.85"
+# Version réellement exigée : le Cargo.lock verrouillé ne compile pas sur
+# une chaîne plus ancienne (let-chains via cc -> ar_archive_writer) ; la
+# chaîne figée est celle de rust-toolchain.toml, de la CI et de l'image.
+rust-version = "1.99"
+# Crates internes du binaire, jamais publiées sur crates.io (cargo-deny :
+# pas de licence à contrôler pour elles).
+publish = false
 
 [workspace.dependencies]
 ldap_scim_core = { path = "crates/core" }

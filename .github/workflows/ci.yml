@@ -1,0 +1,98 @@
+# Intégration continue : format, lint, tests (PostgreSQL 17) et contrôle
+# des dépendances (licences, vulnérabilités, sources).
+#
+# La chaîne d'outils vient de rust-toolchain.toml (installée par rustup au
+# premier appel de cargo) : la CI compile avec la même version que l'image
+# Docker et que les postes de développement.
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pas de compilation incrémentale en CI : inutile pour un build unique,
+  # et le cache reste plus petit.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    name: cargo fmt --check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne d'outils (rust-toolchain.toml)
+        run: rustup toolchain install
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: cargo clippy -D warnings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne d'outils (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Les tests lisent LDAP_SCIM_TEST_PG à la compilation : la valeur par
+      # défaut de .cargo/config.toml suffit pour compiler sans base.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: cargo test (PostgreSQL 17)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ldap_scim
+          POSTGRES_PASSWORD: ldap_scim
+          POSTGRES_DB: ldap_scim
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ldap_scim -d ldap_scim"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      # Adresse du PostgreSQL de test, lue à la compilation par env!().
+      LDAP_SCIM_TEST_PG: localhost:5432
+      # Base de dev seedée, utilisée par une partie des tests.
+      DATABASE_URL: postgresql://ldap_scim:ldap_scim@localhost:5432/ldap_scim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne d'outils (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Compilation des tests
+        run: cargo test --workspace --locked --no-run
+      - name: Migration et seed de la base ldap_scim
+        run: cargo run --locked -p ldap_scim_server -- migrate
+      - name: Tests
+        run: cargo test --workspace --locked --no-fail-fast
+
+  deny:
+    name: cargo deny (licences, advisories, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne d'outils (rust-toolchain.toml)
+        run: rustup toolchain install
+      # Dernière version : la base RustSec évolue (formats CVSS...), un
+      # cargo-deny figé finit par ne plus savoir la lire.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check

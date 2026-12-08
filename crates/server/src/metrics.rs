@@ -10,17 +10,24 @@
 //!   LDAP ;
 //! - `process_uptime_seconds` : uptime du processus (gauge).
 //!
+//! Exploitation :
+//! - `http_request_duration_seconds{route,method,status_class}` :
+//!   histogramme de latence par gabarit de route
+//!   ([`crate::http_metrics`]) ;
+//! - métriques du processus (`/proc/self`, Linux) et du runtime tokio
+//!   ([`crate::process_metrics`]).
+//!
 //! Choix M6 documenté : `/metrics` n'est PAS protégé par le Bearer —
 //! c'est un endpoint d'infrastructure, hors `/scim/v2`, destiné au
 //! scraper Prometheus du réseau de supervision (l'exposer sur Internet
 //! ne divulguerait que des compteurs, mais il ne doit quand même être
 //! joignable que du réseau interne).
-//!
-//! Les métriques de process plus fines (mémoire, CPU) sont hors du
-//! périmètre M6 : elles exigent des sondes système spécifiques par OS.
 
+use crate::config::ScimHttpConfig;
+use crate::health::Readiness;
+use crate::http_metrics::{HttpLatency, UNMATCHED_ROUTE, method_label};
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -45,6 +52,8 @@ pub struct Metrics {
     http: Mutex<BTreeMap<(String, u16), u64>>,
     /// Incrémentation totale : exposée même avant tout rendu.
     total: AtomicU64,
+    /// Latence par gabarit de route (histogramme).
+    http_latency: HttpLatency,
 }
 
 impl Metrics {
@@ -54,7 +63,21 @@ impl Metrics {
             started: Instant::now(),
             http: Mutex::new(BTreeMap::new()),
             total: AtomicU64::new(0),
+            http_latency: HttpLatency::new(),
         }
+    }
+
+    /// Enregistre la latence d'une requête de la vue SCIM (`route` : le
+    /// gabarit, jamais le chemin brut).
+    pub fn observe_http(
+        &self,
+        route: &str,
+        method: &'static str,
+        status_code: u16,
+        elapsed: std::time::Duration,
+    ) {
+        self.http_latency
+            .observe(route, method, status_code, elapsed);
     }
 
     /// Compte une requête HTTP de la vue SCIM.
@@ -82,6 +105,7 @@ impl Metrics {
                 "http_requests_total{{view=\"scim\",method=\"{method}\",status_code=\"{status}\"}} {count}\n"
             ));
         }
+        self.http_latency.render(&mut out);
         out.push_str("# HELP ldap_binds_total Binds LDAP (readonly et utilisateurs).\n");
         out.push_str("# TYPE ldap_binds_total counter\n");
         out.push_str(&format!(
@@ -104,6 +128,7 @@ impl Metrics {
             "process_uptime_seconds {}\n",
             self.uptime_seconds()
         ));
+        crate::process_metrics::render(&mut out);
         out
     }
 }
@@ -142,48 +167,203 @@ async fn healthz(State(metrics): State<Arc<Metrics>>) -> axum::Json<Health> {
 }
 
 /// Endpoints d'infrastructure : servis SANS Bearer et exclus du compteur
-/// applicatif `http_requests_total` (une probe toutes les 5 s ne doit pas
-/// polluer les métriques de la vue SCIM).
-const INFRA_ENDPOINTS: [&str; 2] = ["/metrics", "/healthz"];
+/// applicatif `http_requests_total` comme de l'histogramme de latence
+/// (une probe toutes les 5 s ne doit pas polluer les métriques de la vue
+/// SCIM).
+const INFRA_ENDPOINTS: [&str; 3] = ["/metrics", "/healthz", "/readyz"];
 
-/// Middleware compteur : toute requête traitée par la vue SCIM incrémente
-/// `http_requests_total`. Les endpoints d'infrastructure
-/// ([`INFRA_ENDPOINTS`]) sont exclus.
-async fn count_http_requests(
+/// Middleware d'observation : toute requête traitée par la vue SCIM
+/// incrémente `http_requests_total` et alimente l'histogramme de latence
+/// sous le gabarit de sa route ([`MatchedPath`], posé par axum avant les
+/// couches de route). Les endpoints d'infrastructure
+/// ([`INFRA_ENDPOINTS`]) sont exclus. La méthode est ramenée à un
+/// ensemble fermé (cardinalité bornée).
+async fn observe_http_requests(
     State(metrics): State<Arc<Metrics>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let is_infra = INFRA_ENDPOINTS.contains(&req.uri().path());
-    let method = req.method().as_str().to_string();
-    let response = next.run(req).await;
-    if !is_infra {
-        metrics.record_http(&method, response.status().as_u16());
+    if INFRA_ENDPOINTS.contains(&req.uri().path()) {
+        return next.run(req).await;
     }
+    let method = method_label(req.method());
+    let route = req.extensions().get::<MatchedPath>().cloned();
+    let started = Instant::now();
+    let response = next.run(req).await;
+    let status = response.status().as_u16();
+    metrics.record_http(method, status);
+    metrics.observe_http(
+        route.as_ref().map_or(UNMATCHED_ROUTE, MatchedPath::as_str),
+        method,
+        status,
+        started.elapsed(),
+    );
     response
 }
 
+/// Options de l'application HTTP du binaire (exploitation).
+#[derive(Clone, Default)]
+pub struct HttpOptions {
+    /// Limites de la vue SCIM (délestage, taille de corps, timeout).
+    pub limits: ScimHttpConfig,
+    /// Vérifications de `/readyz` (aucune par défaut : toujours prête).
+    pub readiness: Readiness,
+}
+
 /// Application HTTP complète du binaire : vue SCIM (protégée par le
-/// Bearer, préfixe `/scim/v2`) + endpoint `/metrics`.
-///
-/// Le middleware compteur englobe le tout mais ne compte que la vue
-/// SCIM ; le contrôle Bearer reste celui de la vue SCIM (`/metrics` en
-/// est exclu par construction, il vit hors de son router).
+/// Bearer, préfixe `/scim/v2`) + endpoints d'infrastructure, avec les
+/// options par défaut ([`HttpOptions`]).
 pub fn http_app<D: Directory + 'static>(
     dir: D,
     bearer_token: &str,
     metrics: Arc<Metrics>,
 ) -> Router {
-    let scim = ldap_scim_scim::router(dir, bearer_token);
+    http_app_with(dir, bearer_token, metrics, HttpOptions::default())
+}
+
+/// [`http_app`] avec des options explicites : le binaire y passe les
+/// limites de sa configuration et la readiness branchée sur son pool.
+pub fn http_app_with<D: Directory + 'static>(
+    dir: D,
+    bearer_token: &str,
+    metrics: Arc<Metrics>,
+    options: HttpOptions,
+) -> Router {
+    let scim = crate::hardening::harden(ldap_scim_scim::router(dir, bearer_token), &options.limits);
+    assemble(scim, metrics, options.readiness)
+}
+
+/// Assemble la vue SCIM (déjà durcie) et les endpoints d'infrastructure
+/// (`/metrics`, `/healthz`, `/readyz`, hors durcissement : une instance
+/// saturée répond encore à ses sondes).
+///
+/// Le middleware d'observation englobe le tout mais n'observe que la vue
+/// SCIM ; il est posé EN DEHORS du durcissement, pour compter aussi les
+/// 413, 503 et 504 qu'il produit. Le contrôle Bearer reste celui de la
+/// vue SCIM (les endpoints d'infrastructure en sont exclus par
+/// construction, ils vivent hors de son router).
+pub(crate) fn assemble(scim: Router, metrics: Arc<Metrics>, readiness: Readiness) -> Router {
     let infra_routes = Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/healthz", get(healthz))
-        .with_state(Arc::clone(&metrics));
+        .with_state(Arc::clone(&metrics))
+        .merge(crate::health::routes(readiness));
     scim.merge(infra_routes)
         .layer(axum::middleware::from_fn_with_state(
             metrics,
-            count_http_requests,
+            observe_http_requests,
         ))
+}
+
+#[cfg(test)]
+mod exploitation_tests {
+    use super::*;
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use ldap_scim_core::memory::InMemoryDirectory;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "token-de-test-exploitation";
+
+    fn request(method: &str, uri: &str) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn scrape(app: &Router) -> String {
+        let res = app
+            .clone()
+            .oneshot(request("GET", "/metrics"))
+            .await
+            .unwrap();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn metrics_expose_histogramme_http_processus_et_runtime() {
+        let metrics = Arc::new(Metrics::new(Arc::new(LdapMetrics::new())));
+        let app = http_app(InMemoryDirectory::new(), TOKEN, Arc::clone(&metrics));
+
+        // Deux ids différents : UNE série (le gabarit), jamais le chemin.
+        for id in [
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(request("GET", &format!("/scim/v2/Users/{id}")))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 404);
+        }
+        let res = app
+            .clone()
+            .oneshot(request("GET", "/scim/v2/Users"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        // Route inconnue et méthode exotique : libellés bornés.
+        let res = app
+            .clone()
+            .oneshot(request("PROPFIND", "/nimporte/quoi/42"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+        // Les sondes ne sont pas observées.
+        for probe in ["/healthz", "/readyz"] {
+            app.clone().oneshot(request("GET", probe)).await.unwrap();
+        }
+
+        let body = scrape(&app).await;
+        assert!(body.contains("# TYPE http_request_duration_seconds histogram\n"));
+        assert!(body.contains(
+            "http_request_duration_seconds_count{route=\"/scim/v2/Users/{id}\",\
+             method=\"GET\",status_class=\"4xx\"} 2\n"
+        ));
+        assert!(body.contains(
+            "http_request_duration_seconds_bucket{route=\"/scim/v2/Users\",\
+             method=\"GET\",status_class=\"2xx\",le=\"+Inf\"} 1\n"
+        ));
+        assert!(body.contains(
+            "http_request_duration_seconds_count{route=\"unmatched\",\
+             method=\"OTHER\",status_class=\"4xx\"} 1\n"
+        ));
+        assert!(
+            !body.contains("1111-1111"),
+            "aucun chemin brut dans les labels"
+        );
+        assert!(!body.contains("route=\"/healthz\"") && !body.contains("route=\"/readyz\""));
+        assert!(
+            body.contains(
+                "http_requests_total{view=\"scim\",method=\"OTHER\",status_code=\"404\"} 1"
+            ),
+            "le compteur borne aussi la méthode : {body}"
+        );
+
+        // Runtime tokio (toutes plateformes) et processus (Linux).
+        assert!(body.contains("# TYPE tokio_runtime_workers gauge\n"));
+        assert!(body.contains("tokio_runtime_alive_tasks "));
+        assert!(body.contains("tokio_runtime_global_queue_depth "));
+        #[cfg(target_os = "linux")]
+        for name in [
+            "process_resident_memory_bytes",
+            "process_virtual_memory_bytes",
+            "process_open_fds",
+            "process_max_fds",
+            "process_cpu_seconds_total",
+            "process_threads",
+        ] {
+            assert!(
+                body.contains(&format!("\n{name} ")),
+                "{name} absent :\n{body}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

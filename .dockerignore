@@ -1,8 +1,13 @@
 # Contexte de build Docker : le minimum requis pour compiler et rien d'autre.
 .git
+.github
+# Worktrees et réglages locaux des agents (contiennent des target/ entiers).
+.claude
 target
 backups
+deploy
 docs
+scripts
 *.md
 .env*
 docker-compose.yml

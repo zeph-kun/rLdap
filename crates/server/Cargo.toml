@@ -3,10 +3,18 @@ name = "ldap_scim_server"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "ldap_scim_server"
 path = "src/main.rs"
+
+[features]
+default = ["mimalloc"]
+# Allocateur global mimalloc (binaire uniquement, mesuré dans
+# README.md) ; `--no-default-features` revient à l'allocateur système
+# (outils mémoire type heaptrack/valgrind, plateformes exotiques).
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 ldap_scim_core = { workspace = true }
@@ -24,9 +32,23 @@ toml = "0.9"
 serde = { workspace = true }
 # A3 : tâche de rétention d'audit (cutoff chrono::DateTime).
 chrono = { workspace = true }
+# Exploitation : corps d'erreur SCIM du durcissement HTTP, /readyz.
+serde_json = { workspace = true }
+# Exploitation : READY=1 / STOPPING=1 pour systemd (Type=notify) ; no-op
+# hors systemd (NOTIFY_SOCKET absent).
+sd-notify = "0.5"
+# Allocateur global du binaire (feature « mimalloc », active par défaut).
+mimalloc = { version = "0.1", optional = true, default-features = false }
+
+# Exploitation : métriques du processus (sysconf : tics d'horloge, taille
+# de page) — Linux uniquement, ailleurs le rendu est un no-op.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
-serde_json = { workspace = true }
+# Exploitation : corps de requête qui n'arrive jamais (tests de délestage
+# et de timeout).
+http-body = "1"
 tower = { workspace = true, features = ["util"] }
 http-body-util = { workspace = true }
 uuid = { workspace = true }

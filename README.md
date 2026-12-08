@@ -48,8 +48,10 @@ Prometheus ──────► GET /metrics (M6)
 
 ## Installation
 
-Prérequis : Rust ≥ 1.85 (`rustup`), Docker (pour PostgreSQL), et les
-outils OpenLDAP (`ldap-utils`) pour tester la vue LDAP.
+Prérequis : `rustup` (la chaîne Rust 1.99 figée par
+`rust-toolchain.toml` s'installe au premier `cargo`), Docker (pour
+PostgreSQL), et les outils OpenLDAP (`ldap-utils`) pour tester la vue
+LDAP.
 
 ```bash
 git clone <le-dépôt> && cd ldap_scim
@@ -112,15 +114,98 @@ scim_bearer_token = "…"          # secret : fichier hors du dépôt
 
 ## Exploitation (production)
 
-### Santé : `GET /healthz`
+### Sous-commandes du binaire
 
-Probe liveness/readiness **sans authentification** (contrat figé), côté
-SCIM : 200 + `{"status":"ok","uptime_secs":N,"version":"..."}`. Prêt
-pour les probes Docker/Kubernetes et `systemd` :
+```bash
+ldap_scim_server              # = serve : sert SCIM + LDAP (migrations au démarrage)
+ldap_scim_server migrate      # applique les migrations puis sort (job d'init, CI)
+ldap_scim_server healthcheck  # sonde /healthz en local : code 0 si 200, 1 sinon
+ldap_scim_server healthcheck --addr 10.0.0.5:8888 --path /readyz
+ldap_scim_server help
+```
+
+`migrate` n'exige que `DATABASE_URL` (ni token SCIM ni mot de passe
+LDAP) et reste idempotent : un job d'initialisation Kubernetes ou une
+étape de CI prépare la base avant les instances. Les migrations passent
+par une connexion dédiée, hors pool et sans `statement_timeout`.
+`healthcheck` lit `SCIM_BIND` comme le serveur (`0.0.0.0` devient
+`127.0.0.1`) et parle HTTP/1.1 sans dépendance externe : c'est la sonde
+de l'image Docker. Codes de sortie : 0 succès, 1 échec, 2 usage invalide.
+
+### Variables d'exploitation
+
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `DB_MAX_CONNECTIONS` | taille maximale du pool PostgreSQL | `32` |
+| `DB_MIN_CONNECTIONS` | connexions gardées ouvertes | `2` |
+| `DB_ACQUIRE_TIMEOUT_SECS` | attente maximale d'une connexion libre | `5` |
+| `DB_STATEMENT_TIMEOUT_MS` | `statement_timeout` posé sur chaque connexion (`0` : désactivé) | `30000` |
+| `SCIM_REQUEST_TIMEOUT_SECS` | durée maximale d'une requête SCIM, corps compris (→ 504) | `30` |
+| `SCIM_MAX_BODY_BYTES` | taille maximale d'un corps de requête SCIM (→ 413), au moins 1024 | `1048576` |
+| `SCIM_MAX_CONCURRENCY` | requêtes SCIM simultanées, délestage au-delà (→ 503) | `512` |
+
+Mêmes règles que les autres variables : le fichier TOML les accepte en
+minuscules (`db_max_connections = 64`), une valeur mal formée ou hors
+bornes refuse le démarrage avec un message qui la nomme.
+
+Le pool ne sert qu'aux écritures, à l'audit et à la synchro : les
+lectures sont servies depuis l'index RAM. Le timeout d'acquisition court
+fait échouer vite une requête quand la base est saturée ou injoignable,
+au lieu de l'empiler 30 s.
+
+### Durcissement HTTP de la vue SCIM
+
+Trois limites, toutes au format d'erreur SCIM
+(`urn:ietf:params:scim:api:messages:2.0:Error`) :
+
+- **délestage** : au-delà de `SCIM_MAX_CONCURRENCY` requêtes en vol,
+  `503` immédiat avec `Retry-After: 1`, sans file d'attente ;
+- **taille de corps** : `Content-Length` trop grand refusé en `413` sans
+  lire le corps ; un corps chunked est coupé à la lecture, même `413`.
+  Les IdP ajoutent les membres par `PATCH` en lots, bien sous 1 Mio ; un
+  `PUT` qui remplace un groupe entier pèse environ 50 octets par membre
+  (≈ 5 Mio pour 100 000 membres) : relever `SCIM_MAX_BODY_BYTES` si un
+  client procède ainsi ;
+- **timeout** : `504` au-delà de `SCIM_REQUEST_TIMEOUT_SECS`. Une
+  écriture abandonnée avant son `COMMIT` est annulée par PostgreSQL ;
+  une écriture commitée mais pas encore reflétée en RAM est rattrapée
+  par la synchro `NOTIFY`.
+
+`/healthz`, `/readyz` et `/metrics` échappent à ces limites : une
+instance saturée répond encore à ses sondes.
+
+### Santé : `GET /healthz` (liveness) et `GET /readyz` (readiness)
+
+Les deux **sans authentification**, côté SCIM.
+
+`/healthz` (contrat figé) : 200 + `{"status":"ok","uptime_secs":N,"version":"..."}`
+dès que le processus sert HTTP, sans toucher la base. C'est la sonde de
+liveness : un échec justifie un redémarrage.
+
+`/readyz` : 200 seulement si PostgreSQL répond à `SELECT 1` en moins
+d'une seconde **et** si la source de fraîcheur du cache le dit à jour ;
+503 sinon. C'est la sonde de readiness : un échec retire l'instance de
+la rotation du load-balancer sans la redémarrer. Conséquence assumée :
+PostgreSQL injoignable rend toutes les instances non prêtes, même si
+l'index RAM pourrait encore servir les lectures.
 
 ```bash
 curl -s http://localhost:8888/healthz
 # {"status":"ok","uptime_secs":42,"version":"0.1.0"}
+curl -s http://localhost:8888/readyz
+# {"status":"ready","checks":{"postgres":"ok","cache":"ok"}}
+# 503 : {"status":"unavailable","checks":{"postgres":"timeout","cache":"ok"}}
+```
+
+La source de fraîcheur est un seam (`health::FreshnessSource`, trait
+ou fermeture fournie au câblage) : aujourd'hui `AlwaysFresh`, demain
+l'âge de la dernière synchro du cache.
+
+Kubernetes :
+
+```yaml
+livenessProbe:  { httpGet: { path: /healthz, port: 8888 }, periodSeconds: 10 }
+readinessProbe: { httpGet: { path: /readyz,  port: 8888 }, periodSeconds: 5 }
 ```
 
 ### Arrêt gracieux
@@ -145,7 +230,8 @@ reste `RUST_LOG` (ex. `RUST_LOG=ldap_scim=info,tower_http=warn`).
 ### Image Docker
 
 ```bash
-docker build -t ldap_scim:latest .
+docker build -t ldap_scim:latest .             # --build-arg BUILD_JOBS=4 pour borner la compilation
+docker run --rm -e DATABASE_URL=... ldap_scim:latest migrate   # job d'init (optionnel)
 docker run -d --name ldap_scim \
   -e DATABASE_URL=postgresql://ldap_scim:*****@db:5432/ldap_scim \
   -e SCIM_BEARER_TOKEN=***** -e LDAP_READONLY_PASSWORD=***** \
@@ -153,23 +239,66 @@ docker run -d --name ldap_scim \
   ldap_scim:latest
 ```
 
-Multi-stage (builder `rust:1.99-slim-bookworm` — le Cargo.lock verrouillé
-ne compile plus sur 1.85, voir SPEC.md ; runtime `debian:bookworm-slim`),
-compte non-root dédié, `HEALTHCHECK` sur `/healthz`, migrations
-embarquées dans le binaire, ports 8888 (SCIM) / 1389 (LDAP) / 1636
-(LDAPS). `SIGTERM` (docker stop) déclenche l'arrêt gracieux ci-dessus.
+Multi-stage : builder `rust:1.99-slim-trixie` (la chaîne de
+`rust-toolchain.toml`), runtime **distroless** `gcr.io/distroless/cc-debian13:nonroot`
+— glibc, libgcc et certificats racine, ni shell, ni gestionnaire de
+paquets, ni `curl` (le binaire ne dépend que de libc, libm et libgcc_s).
+Utilisateur non-root (65532), `HEALTHCHECK` par
+`ldap_scim_server healthcheck`, migrations embarquées dans le binaire,
+ports 8888 (SCIM) / 1389 (LDAP) / 1636 (LDAPS). `SIGTERM` (docker stop)
+déclenche l'arrêt gracieux ci-dessus. Pour un build reproductible,
+épingler les images de base par digest (`FROM …@sha256:…`).
 
 ### systemd
 
-`deploy/ldap-scim.service` : `EnvironmentFile` pour les secrets,
-`Restart=on-failure`, `NoNewPrivileges=true`, durcissement standard,
-arrêt gracieux par SIGTERM (`TimeoutStopSec=20` > drain 10 s).
+`deploy/ldap-scim.service` :
+
+- `Type=notify` : `READY=1` part (sd_notify) une fois les migrations
+  appliquées, le cache chargé et **tous** les listeners ouverts ;
+  `systemctl start` rend la main à ce moment-là, et `systemctl status`
+  affiche les adresses effectives (`STATUS=SCIM …, LDAP …`). À l'arrêt :
+  `STOPPING=1`, drain, sortie 0 (`TimeoutStopSec=20` > drain 10 s).
+  Hors systemd (Docker, terminal), la notification est sans effet.
+- `LimitNOFILE=1048576` : une connexion = un descripteur.
+- Durcissement : compte dédié, `UMask=0077`, aucune capacité,
+  `ProtectSystem=strict`, `PrivateDevices`, `ProtectKernel*`,
+  `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`,
+  `RestrictRealtime`, `LockPersonality`, `MemoryDenyWriteExecute`,
+  `SystemCallArchitectures=native`, `SystemCallFilter=@system-service`
+  (moins `@privileged @resources`). `systemd-analyze security` : 1,2
+  (« OK »).
+- Watchdog optionnel : décommenter `WatchdogSec=30s`, le binaire bat
+  `WATCHDOG=1` depuis son runtime.
 
 ```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin ldap-scim
+sudo install -D -m 0755 target/release/ldap_scim_server /opt/ldap_scim/bin/ldap_scim_server
 sudo cp deploy/ldap-scim.service /etc/systemd/system/
 sudo $EDITOR /etc/ldap-scim/env        # secrets, chmod 600
 sudo systemctl daemon-reload && sudo systemctl enable --now ldap-scim
 ```
+
+### Métriques d'exploitation
+
+En plus des compteurs M6 (voir « Audit et métriques »), `/metrics`
+expose :
+
+| Famille | Contenu |
+|---|---|
+| `http_request_duration_seconds{route,method,status_class}` | histogramme de latence SCIM, par **gabarit** de route (`/scim/v2/Users/{id}`, jamais le chemin brut ; `unmatched` hors routes), méthode bornée (`OTHER` pour une méthode exotique), classe `2xx`…`5xx` |
+| `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_open_fds`, `process_max_fds`, `process_cpu_seconds_total`, `process_threads`, `process_start_time_seconds` | processus, lus dans `/proc/self` (Linux ; ailleurs, rien) |
+| `tokio_runtime_workers`, `tokio_runtime_alive_tasks`, `tokio_runtime_global_queue_depth`, `tokio_runtime_busy_seconds_total` | runtime tokio (API stable) : une file globale qui grossit signale un runtime saturé |
+
+Les sondes (`/healthz`, `/readyz`, `/metrics`) ne sont pas comptées.
+
+### Intégration continue
+
+`.github/workflows/ci.yml` : `cargo fmt --check`, `cargo clippy
+-D warnings`, tests contre un service `postgres:17` (base `ldap_scim`
+migrée et seedée par `ldap_scim_server migrate` avant les tests), et
+`cargo deny check` (`deny.toml` : licences autorisées, vulnérabilités
+RustSec, crates retirées, sources crates.io uniquement). La chaîne Rust
+vient de `rust-toolchain.toml`.
 
 ### Sauvegardes et PRA
 
@@ -322,6 +451,9 @@ ldap_connections_total 9
 process_uptime_seconds 123
 ```
 
+Plus l'histogramme de latence HTTP et les métriques du processus et du
+runtime tokio : voir « Métriques d'exploitation ».
+
 `/metrics` n'est **pas** protégé par le Bearer : c'est un endpoint
 d'infrastructure, hors `/scim/v2`, destiné au scraper du réseau de
 supervision — il ne doit être joignable que du réseau interne.
@@ -395,6 +527,5 @@ migrations/    Schéma SQL appliqué par sqlx au démarrage
 ## Limites (hors périmètre SPEC)
 
 `/Bulk`, `/Me`, tri, ETag, écritures LDAP, SASL, StartTLS, groupes
-imbriqués, multi-tenant. Métriques de process fines (mémoire, CPU) non
-exposées — seul l'uptime l'est. Le LDAPS requiert un certificat fourni
+imbriqués, multi-tenant. Le LDAPS requiert un certificat fourni
 par l'opérateur (aucune génération automatique en production).

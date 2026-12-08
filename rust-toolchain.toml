@@ -1,0 +1,6 @@
+# Chaîne d'outils figée : celle qui compile Cargo.lock (rust-version du
+# workspace), utilisée aussi par la CI et l'image de build Docker.
+[toolchain]
+channel = "1.99"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

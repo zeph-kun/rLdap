@@ -1,8 +1,9 @@
-# ldap-scim.service — unité systemd du binaire unique (A4).
+# ldap-scim.service — unité systemd du binaire unique.
 #
 # Installation :
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin ldap-scim
+#   sudo install -D -m 0755 target/release/ldap_scim_server /opt/ldap_scim/bin/ldap_scim_server
 #   sudo cp deploy/ldap-scim.service /etc/systemd/system/
-#   sudo EDITOR=vi systemctl edit ldap-scim   # ou créer l'EnvironmentFile
 #   # /etc/ldap-scim/env : secrets + configuration (chmod 600, root:root),
 #   #   DATABASE_URL=postgresql://ldap_scim:*****@db.internal:5432/ldap_scim
 #   #   SCIM_BEARER_TOKEN=*****
@@ -11,10 +12,16 @@
 #   #   LOG_JSON=1
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now ldap-scim
+#   systemctl status ldap-scim   # STATUS= : adresses SCIM/LDAP effectives
 #
-# Type=exec (et non notify) : le binaire n'intègre pas sd_notify ; exec
-# suffit — systemd considère l'unité partie dès que execve a réussi, la
-# sonde applicative est /healthz (et HEALTHCHECK côté Docker).
+# Type=notify : le binaire envoie READY=1 (sd_notify) une fois les
+# migrations appliquées, le cache chargé et TOUS les listeners ouverts.
+# `systemctl start` rend la main à ce moment-là, et les unités ordonnées
+# After=ldap-scim.service démarrent sur un annuaire qui répond vraiment.
+# À l'arrêt : STOPPING=1 puis drain (deadline 10 s), sortie 0.
+#
+# Vérification : systemd-analyze verify deploy/ldap-scim.service
+#                systemd-analyze security ldap-scim.service
 [Unit]
 Description=ldap_scim : annuaire SCIM 2.0 + LDAP v3
 Documentation=file:///opt/ldap_scim/docs/PRA.md
@@ -22,30 +29,69 @@ After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 # Secrets et configuration via fichier d'environnement (jamais du dépôt).
 EnvironmentFile=/etc/ldap-scim/env
-ExecStart=/opt/ldap_scim/bin/ldap_scim_server
+ExecStart=/opt/ldap_scim/bin/ldap_scim_server serve
+# Démarrage : migrations + chargement complet de l'index RAM. Une seconde
+# pour 10 000 entrées ; la marge couvre un annuaire d'un million.
+TimeoutStartSec=300
 # Arrêt gracieux : SIGTERM -> drain SCIM (deadline 10 s) + fermeture des
 # listeners LDAP, sortie 0 ; délai de marge avant SIGKILL.
 KillSignal=SIGTERM
 TimeoutStopSec=20
 Restart=on-failure
 RestartSec=2
-# Durcissement minimal exigé (A4) : le binaire ne fait aucun exec.
+# Watchdog optionnel : le binaire bat WATCHDOG=1 à mi-intervalle depuis
+# le runtime tokio ; un runtime bloqué est redémarré par systemd.
+#WatchdogSec=30s
+
+# Une connexion LDAP ou HTTP = un descripteur : plafond relevé pour les
+# annuaires très sollicités (le défaut de 1024 sature vite).
+LimitNOFILE=1048576
+
+# Compte dédié non privilégié, fichiers créés illisibles des autres.
+User=ldap-scim
+Group=ldap-scim
+UMask=0077
+
+# --- Durcissement ----------------------------------------------------
+# Aucun privilège : ni capacité, ni setuid, ni exec d'autre programme.
 NoNewPrivileges=true
-# Durcissement standard : ne lit que sa conf, n'écrit rien.
+AmbientCapabilities=
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+# Système de fichiers : lecture seule partout, rien n'est écrit (logs sur
+# stdout -> journald) ; /home invisible, /tmp et /dev privés.
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+# Noyau, horloge, nom d'hôte, cgroups : intouchables.
 ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+# /proc : seuls nos processus sont visibles.
+ProtectProc=invisible
+# Réseau : IPv4/IPv6, et AF_UNIX pour sd_notify.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-# Compte dédié non privilégié.
-User=ldap-scim
-Group=ldap-scim
-AmbientCapabilities=
-CapabilityBoundingSet=
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+# Aucun code généré à l'exécution (pas de JIT) : W^X strict.
+MemoryDenyWriteExecute=true
+# Appels système : ceux d'un service ordinaire, architecture native ; un
+# appel hors liste échoue en EPERM au lieu de tuer le processus.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# Aucun objet IPC System V laissé derrière le compte de service.
+RemoveIPC=true
 # Fichier de configuration TOML éventuel (lecture seule) :
 # LDAP_SCIM_CONFIG est passé dans l'EnvironmentFile.
 
