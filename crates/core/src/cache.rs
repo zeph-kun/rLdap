@@ -1,72 +1,91 @@
 //! Décorateur [`Directory`] : index de l'annuaire en RAM, write-through.
 //!
 //! Troisième adapter du seam, inspiré de l'import OpenDJ : au démarrage,
-//! [`CachedDirectory::load`] charge TOUT l'annuaire en RAM (quelques
-//! dizaines de milliers d'entrées au plus — chargées en quatre requêtes),
-//! puis les lectures non filtrées sont servies depuis des index en
-//! mémoire, sans aller-retour SQL. Les écritures traversent le
-//! [`PgDirectory`] interne (source de vérité) et l'état RAM est mis à
-//! jour depuis la valeur RENVOYÉE par l'écriture : jamais re-lue, donc
-//! cohérente par construction.
+//! [`CachedDirectory::load`] charge TOUT l'annuaire en RAM (un snapshot
+//! PostgreSQL, deux requêtes lues en flux), puis les lectures non filtrées
+//! et les binds sont servis depuis des index en mémoire, sans aller-retour
+//! SQL. Les écritures traversent le [`PgDirectory`] interne (source de
+//! vérité), puis l'état RAM est mis à jour depuis la valeur écrite.
 //!
 //! # Pourquoi eager et pas lazy
 //!
-//! La base est petite (dizaines de milliers d'entrées max, invariant de
-//! taille du projet) : tout charger coûte quelques centaines de
-//! millisecondes au démarrage et supprime TOUT premier défaut de cache.
-//! Un chargement paresseux ajouterait un chemin SQL par lecture et des
-//! états « à moitié chauds » difficiles à tester — mauvais compromis à
-//! cette échelle. `reload()` reste le mécanisme de rafraîchissement
-//! complet (tests, re-import).
+//! Tout charger supprime tout premier défaut de cache et les états « à
+//! moitié chauds » difficiles à tester. Le coût en mémoire est mesuré dans
+//! BENCH.md (cible R2 : un million d'utilisateurs).
 //!
 //! # Ce que le cache ne fait PAS
 //!
 //! - `list_users_filtered` / `list_groups_filtered` : déléguées à
-//!   PostgreSQL. Le planner gère les index composés mieux que nous ne le
-//!   ferions en RAM ; le cache n'a pas vocation à rivaliser avec lui.
-//! - `verify_bind` / `audit_service_bind` : déléguées. Le hash du mot de
-//!   passe ne quitte jamais la base (aucun secret en RAM, invariant de
-//!   sécurité SPEC.md) et argon2 domine le coût d'un bind : rien à
-//!   gagner à le servir en RAM.
+//!   PostgreSQL, sauf le préfixe `sw` sur `userName` et `displayName`.
 //!
-//! # Concurrence
+//! # Bind servi depuis la RAM (décision R1)
 //!
-//! Un seul `tokio::sync::RwLock<State>` partagé : les lectures (qui
-//! dominent très largement) prennent un verrou lecture (~nanoseconde) et
-//! restent concurrentes entre elles. Les écritures prennent le verrou
-//! écriture PENDANT la délégation à PostgreSQL : elles sont sérialisées
-//! entre elles, ce qui garantit que l'ordre des mises à jour RAM est
-//! l'ordre de commit en base. Aucune imbrication de verrous : pas de
-//! deadlock possible.
+//! L'entrée d'un utilisateur garde le hash de son mot de passe.
+//! [`Directory::verify_bind`] le lit sous le verrou lecture, le vérifie sur
+//! le pool du KDF, puis audite par l'écrivain asynchrone : aucun
+//! aller-retour PostgreSQL, et l'authentification survit à une panne de la
+//! base. Les règles de `pg::bind` sont reprises à l'identique : un seul
+//! calcul KDF quel que soit le cas, `active` testé après la vérification.
+//! Le re-hachage d'un hash hérité part en tâche de fond. Le hash ne sort
+//! ni par une lecture, ni par la [`CacheView`].
 //!
-//! # Synchronisation multi-instances (A2)
+//! # Concurrence : écritures sans verrou, garde de version
+//!
+//! Un seul `tokio::sync::RwLock<State>`. Aucun `.await` réseau n'est fait
+//! sous le verrou écriture : une écriture locale passe d'abord par
+//! PostgreSQL sans verrou, puis applique le résultat (relu, ou renvoyé par
+//! l'écriture) sous le verrou, par le même chemin que la synchronisation.
+//! Une écriture lente, ou une base qui ne répond plus, ne retarde donc
+//! aucune lecture.
+//!
+//! L'ordre n'est plus garanti par le verrou mais par `meta.version`
+//! (strictement croissante sous le verrou de ligne PostgreSQL) : une
+//! valeur dont la version n'est pas plus grande que celle de l'index est
+//! ignorée. Deux écritures concurrentes, un NOTIFY et un resync convergent
+//! donc vers la version la plus récente, dans n'importe quel ordre.
+//!
+//! Une suppression n'a pas de version. Une lecture faite avant la
+//! suppression et appliquée après la ressusciterait : chaque lecture prend
+//! un ticket de l'horloge logique ([`Clock`]) avant d'interroger
+//! PostgreSQL, chaque suppression laisse une pierre tombale tamponnée, et
+//! une valeur lue avant la pierre tombale de son id est ignorée. La pierre
+//! tombale est purgée dès qu'aucune lecture en vol ne la précède.
+//!
+//! Lecture de ses propres écritures : l'écriture rend la main après
+//! application dans l'index. Si cette application échoue (relecture
+//! impossible après le commit), l'écriture réussit quand même et l'index
+//! suit au NOTIFY ou au resync suivant.
+//!
+//! # Synchronisation multi-instances
 //!
 //! L'annuaire cible remplace un IBM SDS multi-serveurs : N instances
 //! derrière un load-balancer, chacune avec son index RAM. Chaque écriture
 //! (de N'IMPORTE QUELLE instance) émet `pg_notify('ldap_scim_cache', …)`
 //! DANS sa transaction (voir `pg::write::notify`, contrat figé :
 //! `{"kind":"user"|"group","id":"<uuid>","op":"upsert"|"delete"}`).
-//! [`CachedDirectory::watch`] écoute ce canal et met à jour l'index de
-//! manière CIBLÉE : upsert = relire la ligne par id et remplacer dans
-//! les index ; delete = retirer. Jamais un reload par événement.
+//! [`CachedDirectory::watch`] écoute ce canal : upsert = relire la ligne
+//! par id (une requête) et l'appliquer avec la garde de version ; delete =
+//! retirer. L'événement est un pointeur d'invalidation, pas un diff : le
+//! rejeu, la perte d'ordre ou le coalescing convergent.
 //!
-//! Sémantique : l'événement est un POINTEUR D'INVALIDATION, pas un diff —
-//! l'application relit l'état courant de la ligne, donc le rejeu, la
-//! perte d'ordre inter-sessions ou le coalescing NOTIFY convergent
-//! toujours vers l'état de la base. `watch()` écoute D'ABORD puis
-//! resynchronise (LISTEN avant snapshot) : aucun trou au branchement.
-//! Une instance qui était down rattrape tout à son démarrage (eager
-//! load) puis vit en temps réel.
+//! Resynchronisation incrémentale (décision R2) : le chargement est un
+//! snapshot PostgreSQL qui rend un filigrane, et chaque resync
+//! ([`CachedDirectory::resync`]) ne relit que les lignes écrites et les
+//! pierres tombales depuis ce filigrane (`PgDirectory::changes_since`).
+//! Elle sert au branchement de `watch()` (LISTEN d'abord, puis resync :
+//! aucun trou), après une perte de la connexion LISTEN (PostgreSQL ne file
+//! pas les NOTIFY), et périodiquement
+//! ([`CachedDirectory::DEFAULT_RESYNC_INTERVAL`]). Seul un filigrane
+//! expiré (pierres tombales purgées) déclenche un snapshot complet
+//! ([`CachedDirectory::reload`]). Une écriture SQL directe est donc
+//! rattrapée si elle met à jour `change_xid` (un `INSERT` le fait par
+//! défaut) ; un `DELETE` direct, qui ne laisse pas de pierre tombale,
+//! n'est vu que par `reload()`.
 //!
-//! Filets de sécurité contre les NOTIFY perdus (PostgreSQL ne les file
-//! pas si la connexion LISTEN tombe) : `try_recv()` signale la perte de
-//! connexion (`Ok(None)`) → `reload()` complet avant de reprendre, et un
-//! `reload()` périodique de sécurité ([`CachedDirectory::DEFAULT_RESYNC_INTERVAL`],
-//! 5 min par défaut, paramétrable via `watch_with` pour les tests).
-//! Le reload ne prend le verrou écriture que pour l'échange de l'état
-//! (le snapshot se fait HORS verrou) : les lectures ne sont bloquées que
-//! pendant un swap de pointeurs, et un resync toutes les 5 minutes est
-//! invisible dans un bench de 10 s.
+//! Le snapshot complet est construit hors verrou, puis échangé. Les
+//! écritures appliquées pendant sa lecture sont notées dans un journal et
+//! reportées dans le nouvel état si elles sont plus récentes : l'échange
+//! ne fait jamais reculer une entrée.
 //!
 //! # Observateurs (index dérivés des vues)
 //!
@@ -96,17 +115,23 @@
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
 use crate::filter::{ScimFilter, ScimValue};
-use crate::model::{Group, GroupInput, GroupRef, PatchOp, PosixAccount, User, UserInput};
-use crate::pg::PgDirectory;
+use crate::model::{
+    Group, GroupInput, GroupRef, MemberRef, PatchOp, PosixAccount, User, UserInput,
+};
+use crate::pg::{
+    Changes, ChangesSince, GroupRecord, PgDirectory, ResourceKind, Snapshot, UserRecord, Watermark,
+};
 use serde::Deserialize;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// Utilisateur en RAM. Le champ `User.groups` est laissé vide en stockage :
 /// il est DÉRIVÉ à la lecture de l'index inverse d'appartenance (seule
@@ -115,6 +140,9 @@ use uuid::Uuid;
 struct CachedUser {
     user: User,
     posix: Option<PosixAccount>,
+    /// Hash du mot de passe (décision R1) : ne sort que vers le KDF du
+    /// bind, jamais par une lecture ni par la [`CacheView`].
+    password_hash: Option<String>,
 }
 
 /// Groupe en RAM. `Group.members` est stocké tel que renvoyé par pg (ordre
@@ -127,9 +155,8 @@ struct CachedGroup {
 
 /// État indexé de l'annuaire.
 ///
-/// Deux familles d'index, un seul `RwLock` : les lectures dominent, une
-/// acquisition lecture coûte une nanoseconde, et un verrou unique exclut
-/// les deadlocks.
+/// Un seul `RwLock` : les lectures dominent, une acquisition lecture coûte
+/// une nanoseconde, et un verrou unique exclut les deadlocks.
 #[derive(Default)]
 struct State {
     users: HashMap<Uuid, CachedUser>,
@@ -155,6 +182,12 @@ struct State {
     /// Index inverse d'encadrement : manager → personnes encadrées (leur
     /// apparence dépend de son nom).
     reports: HashMap<Uuid, HashSet<Uuid>>,
+    /// Pierres tombales : id supprimé → tampon de l'horloge logique à
+    /// l'application de la suppression (voir [`Clock`]).
+    user_tombstones: HashMap<Uuid, u64>,
+    group_tombstones: HashMap<Uuid, u64>,
+    /// Filigrane de la dernière lecture appliquée (snapshot ou resync).
+    watermark: Option<Watermark>,
     /// Ressources touchées par la mutation en cours, pour les
     /// observateurs ; vidé à la fin de chaque mutation.
     dirty: Dirty,
@@ -172,6 +205,57 @@ impl Dirty {
     fn is_empty(&self) -> bool {
         self.users.is_empty() && self.groups.is_empty()
     }
+}
+
+/// Horloge logique des lectures et des suppressions (voir l'en-tête du
+/// module, « Concurrence »).
+///
+/// Une lecture PostgreSQL prend un [`Ticket`] AVANT d'interroger la base ;
+/// une suppression appliquée reçoit un tampon ([`Clock::stamp`]). Un
+/// ticket antérieur au tampon de la pierre tombale d'un id a pu lire la
+/// ligne avant sa suppression. Un ticket postérieur l'a lue après : le
+/// tampon n'est pris qu'une fois la suppression commitée.
+#[derive(Default)]
+struct Clock {
+    now: AtomicU64,
+    /// Début des lectures en vol.
+    inflight: Mutex<BTreeSet<u64>>,
+}
+
+impl Clock {
+    fn ticket(&self) -> Ticket<'_> {
+        // Tirage et inscription sous le même verrou : une purge ne peut
+        // pas voir le tirage sans l'inscription.
+        let mut inflight = lock(&self.inflight);
+        let start = self.now.fetch_add(1, Ordering::SeqCst);
+        inflight.insert(start);
+        Ticket { clock: self, start }
+    }
+
+    fn stamp(&self) -> u64 {
+        self.now.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Début de la plus ancienne lecture en vol, `u64::MAX` si aucune.
+    fn oldest(&self) -> u64 {
+        lock(&self.inflight).first().copied().unwrap_or(u64::MAX)
+    }
+}
+
+/// Lecture en vol : se désinscrit en se relâchant.
+struct Ticket<'a> {
+    clock: &'a Clock,
+    start: u64,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        lock(&self.clock.inflight).remove(&self.start);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Lecture seule du cache, offerte aux observateurs.
@@ -241,7 +325,6 @@ pub trait CacheObserver: Any + Send + Sync {
 struct GroupSnapshot {
     member_ids: Vec<Uuid>,
     display_name: String,
-    gid: Option<i64>,
 }
 
 /// Bornes d'une page en RAM, sémantique IDENTIQUE à `pg::page_bounds` :
@@ -278,18 +361,25 @@ impl State {
         keyed.into_iter().map(|(_, r)| r).collect()
     }
 
-    /// Utilisateur servi depuis la RAM, `groups` dérivés.
+    /// Utilisateur servi depuis la RAM, `groups` dérivés, nom du manager
+    /// résolu depuis l'index : renommer le manager n'écrit pas la ligne de
+    /// ses subordonnés, leur entrée stockée garde l'ancien nom.
     fn user_with_groups(&self, id: Uuid) -> Option<User> {
         let cached = self.users.get(&id)?;
         let mut user = cached.user.clone();
         user.groups = self.groups_of(id);
+        if let Some(manager) = user.enterprise.as_mut().and_then(|e| e.manager.as_mut())
+            && let Some(current) = self.users.get(&manager.value)
+        {
+            manager.display = Some(current.user.user_name.clone());
+        }
         Some(user)
     }
 
     /// Stocke/remplace une entrée utilisateur : les index suivent le nom
     /// courant (le retrait des anciennes clés en cas de renommage
     /// incombe à l'appelant, qui connaît l'ancien nom).
-    fn put_user(&mut self, mut user: User, posix: Option<PosixAccount>) {
+    fn put_user(&mut self, mut user: User, posix: Option<PosixAccount>, hash: Option<String>) {
         if let Some(manager) = manager_of(&user) {
             self.reports.entry(manager).or_default().insert(user.id);
         }
@@ -297,14 +387,21 @@ impl State {
             .insert(user.user_name.to_lowercase(), user.id);
         self.user_order.insert(user.user_name.clone(), user.id);
         user.groups = Vec::new();
-        self.users.insert(user.id, CachedUser { user, posix });
+        self.users.insert(
+            user.id,
+            CachedUser {
+                user,
+                posix,
+                password_hash: hash,
+            },
+        );
     }
 
     /// Écriture ciblée d'une entrée utilisateur : remplace l'entrée et
     /// suit un éventuel renommage (index lower + ordre, MemberRef des
     /// groupes contenant l'utilisateur). UN code path partagé par le
     /// write-through local et la synchronisation inter-instances.
-    fn upsert_user(&mut self, user: User, posix: Option<PosixAccount>) {
+    fn upsert_user(&mut self, user: User, posix: Option<PosixAccount>, hash: Option<String>) {
         let id = user.id;
         let old = self
             .users
@@ -314,15 +411,19 @@ impl State {
         if let Some((name, manager)) = old {
             if renamed {
                 self.drop_user_name(&name);
-                self.refresh_member(id, &user.user_name);
             }
             self.drop_report(manager, id);
+        }
+        // Aussi pour une entrée nouvelle : un groupe appliqué avant elle a
+        // pu la référencer sans connaître son nom.
+        if renamed {
+            self.refresh_member(id, &user.user_name);
         }
         self.dirty.users.insert(id);
         if renamed {
             self.mark_neighbours(id);
         }
-        self.put_user(user, posix);
+        self.put_user(user, posix, hash);
     }
 
     /// Les entrées qui affichent le nom de cet utilisateur : ses groupes
@@ -348,10 +449,16 @@ impl State {
         }
     }
 
+    /// Retire un utilisateur supprimé et pose sa pierre tombale.
+    fn remove_user(&mut self, id: Uuid, stamp: u64) {
+        self.user_tombstones.insert(id, stamp);
+        self.forget_user(id);
+    }
+
     /// Retire un utilisateur de TOUT l'état : entrée, index userName,
     /// index inverse, et `MemberRef` dans chaque groupe le contenant
     /// (l'ordre des membres restants est préservé).
-    fn remove_user(&mut self, id: Uuid) {
+    fn forget_user(&mut self, id: Uuid) {
         self.dirty.users.insert(id);
         self.mark_neighbours(id);
         if let Some(cached) = self.users.remove(&id) {
@@ -417,7 +524,6 @@ impl State {
         self.groups.get(&id).map(|cg| GroupSnapshot {
             member_ids: cg.group.members.iter().map(|m| m.value).collect(),
             display_name: cg.group.display_name.clone(),
-            gid: cg.gid,
         })
     }
 
@@ -470,9 +576,16 @@ impl State {
         self.groups.insert(group.id, CachedGroup { group, gid });
     }
 
-    /// Retire un groupe supprimé : entrée, index d'ordre, index inverse
-    /// de tous les anciens membres.
-    fn remove_group(&mut self, id: Uuid, old: Option<GroupSnapshot>) {
+    /// Retire un groupe supprimé et pose sa pierre tombale.
+    fn remove_group(&mut self, id: Uuid, stamp: u64) {
+        self.group_tombstones.insert(id, stamp);
+        self.forget_group(id);
+    }
+
+    /// Retire un groupe : entrée, index d'ordre, index inverse de tous les
+    /// anciens membres.
+    fn forget_group(&mut self, id: Uuid) {
+        let old = self.snapshot_group(id);
         self.dirty.groups.insert(id);
         if let Some(s) = old {
             self.dirty.users.extend(s.member_ids.iter().copied());
@@ -484,6 +597,177 @@ impl State {
                 .remove(&s.display_name.to_lowercase());
         }
         self.groups.remove(&id);
+    }
+
+    // ------------------------------------------- application des lectures
+
+    /// Vrai si l'utilisateur a été supprimé après le début de la lecture
+    /// `start` : la valeur lue peut précéder la suppression.
+    fn user_deleted_after(&self, id: Uuid, start: u64) -> bool {
+        self.user_tombstones
+            .get(&id)
+            .is_some_and(|stamp| *stamp > start)
+    }
+
+    fn group_deleted_after(&self, id: Uuid, start: u64) -> bool {
+        self.group_tombstones
+            .get(&id)
+            .is_some_and(|stamp| *stamp > start)
+    }
+
+    /// Vrai si une valeur de groupe lue à `start` n'apporte rien : groupe
+    /// supprimé depuis, ou version déjà en RAM au moins aussi récente.
+    fn group_is_stale(&self, id: Uuid, version: i64, start: u64) -> bool {
+        self.group_deleted_after(id, start)
+            || self
+                .groups
+                .get(&id)
+                .is_some_and(|c| c.group.meta.version >= version)
+    }
+
+    /// Applique un utilisateur lu dans PostgreSQL par une lecture commencée
+    /// à `start`, avec la garde de version (voir l'en-tête du module).
+    fn apply_user(&mut self, record: UserRecord, start: u64) {
+        let id = record.user.id;
+        let stale = self.user_deleted_after(id, start)
+            || self
+                .users
+                .get(&id)
+                .is_some_and(|c| c.user.meta.version >= record.user.meta.version);
+        if !stale {
+            self.upsert_user(record.user, record.posix, record.password_hash);
+        }
+    }
+
+    /// Applique un groupe lu à `start`, membres déjà résolus (valeur rendue
+    /// par une écriture), avec la garde de version. Les membres supprimés
+    /// depuis la lecture sont écartés.
+    fn apply_group(&mut self, mut group: Group, gid: Option<i64>, start: u64) {
+        if self.group_is_stale(group.id, group.meta.version, start) {
+            return;
+        }
+        group
+            .members
+            .retain(|m| !self.user_deleted_after(m.value, start));
+        let old = self.snapshot_group(group.id);
+        self.swap_group(old, group, gid);
+    }
+
+    /// Applique un groupe lu par le resync (ids des membres seuls).
+    fn apply_group_record(&mut self, record: GroupRecord, start: u64) {
+        if self.group_is_stale(record.group.id, record.group.meta.version, start) {
+            return;
+        }
+        let mut group = record.group;
+        group.members = self.member_refs(&record.member_ids);
+        self.apply_group(group, record.gid_number, start);
+    }
+
+    /// `MemberRef` d'une liste d'ids : `display` = `userName` courant,
+    /// ordre de `ORDER BY u.user_name` (octet). Un id encore inconnu garde
+    /// `display` vide : son application le renseignera (`upsert_user`).
+    fn member_refs(&self, ids: &[Uuid]) -> Vec<MemberRef> {
+        let mut members: Vec<MemberRef> = ids
+            .iter()
+            .map(|id| MemberRef {
+                value: *id,
+                display: self.users.get(id).map(|c| c.user.user_name.clone()),
+                ref_: None,
+            })
+            .collect();
+        members.sort_by(|a, b| a.display.cmp(&b.display));
+        members
+    }
+
+    /// Applique les changements d'un resync incrémental lus à `start`.
+    /// Les suppressions reçoivent le tampon `stamp`. Utilisateurs d'abord :
+    /// les groupes résolvent le nom de leurs membres.
+    fn apply_changes(&mut self, changes: Changes, start: u64, stamp: u64) {
+        for record in changes.users {
+            self.apply_user(record, start);
+        }
+        for record in changes.groups {
+            self.apply_group_record(record, start);
+        }
+        for tombstone in changes.tombstones {
+            match tombstone.kind {
+                ResourceKind::User => self.remove_user(tombstone.id, stamp),
+                ResourceKind::Group => self.remove_group(tombstone.id, stamp),
+            }
+        }
+        self.watermark = self.watermark.max(Some(changes.watermark));
+    }
+
+    /// Purge les pierres tombales qu'aucune lecture en vol ne précède
+    /// (`oldest` : début de la plus ancienne, voir [`Clock::oldest`]).
+    fn purge_tombstones(&mut self, oldest: u64) {
+        self.user_tombstones.retain(|_, stamp| *stamp > oldest);
+        self.group_tombstones.retain(|_, stamp| *stamp > oldest);
+    }
+
+    /// État complet depuis un snapshot PostgreSQL (hors verrou).
+    fn from_snapshot(snapshot: Snapshot) -> State {
+        let mut state = State::default();
+        for record in snapshot.users {
+            state.put_user(record.user, record.posix, record.password_hash);
+        }
+        for record in snapshot.groups {
+            let mut group = record.group;
+            group.members = state.member_refs(&record.member_ids);
+            state.put_group(group, record.gid_number);
+        }
+        state.watermark = Some(snapshot.watermark);
+        state.dirty = Dirty::default();
+        state
+    }
+
+    /// Reporte dans un état neuf, lu par un snapshot commencé à `start`, ce
+    /// que l'état courant a appris pendant cette lecture : les entrées du
+    /// `journal` plus récentes que le snapshot, et les suppressions
+    /// postérieures à `start`. Les pierres tombales sont toutes reprises.
+    fn carry_over(&mut self, current: &State, journal: &Dirty, start: u64) {
+        self.user_tombstones = current.user_tombstones.clone();
+        self.group_tombstones = current.group_tombstones.clone();
+        for id in &journal.users {
+            let Some(cached) = current.users.get(id) else {
+                continue;
+            };
+            let newer = self
+                .users
+                .get(id)
+                .is_none_or(|c| c.user.meta.version < cached.user.meta.version);
+            if newer {
+                self.upsert_user(
+                    cached.user.clone(),
+                    cached.posix.clone(),
+                    cached.password_hash.clone(),
+                );
+            }
+        }
+        for id in &journal.groups {
+            if let Some(cached) = current.groups.get(id) {
+                self.apply_group(cached.group.clone(), cached.gid, start);
+            }
+        }
+        let deleted_users: Vec<Uuid> = current
+            .user_tombstones
+            .iter()
+            .filter(|(_, stamp)| **stamp > start)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in deleted_users {
+            self.forget_user(id);
+        }
+        let deleted_groups: Vec<Uuid> = current
+            .group_tombstones
+            .iter()
+            .filter(|(_, stamp)| **stamp > start)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in deleted_groups {
+            self.forget_group(id);
+        }
+        self.watermark = self.watermark.max(current.watermark);
     }
 }
 
@@ -502,6 +786,13 @@ struct Inner {
     /// Abonnements : modifiés seulement sous le verrou écriture de
     /// `state`.
     observers: Observers,
+    clock: Clock,
+    /// Sérialise les resynchronisations (incrémentales et complètes) : le
+    /// filigrane n'a qu'un consommateur à la fois.
+    sync: tokio::sync::Mutex<()>,
+    /// Ids mutés pendant la lecture d'un snapshot complet (`Some` le temps
+    /// d'un [`CachedDirectory::reload`]).
+    journal: Mutex<Option<Dirty>>,
 }
 
 impl Inner {
@@ -533,11 +824,29 @@ impl DerefMut for Mutation<'_> {
     }
 }
 
+impl Mutation<'_> {
+    fn delete_user(&mut self, id: Uuid) {
+        let stamp = self.inner.clock.stamp();
+        self.state.remove_user(id, stamp);
+    }
+
+    fn delete_group(&mut self, id: Uuid) {
+        let stamp = self.inner.clock.stamp();
+        self.state.remove_group(id, stamp);
+    }
+}
+
 impl Drop for Mutation<'_> {
     fn drop(&mut self) {
+        let oldest = self.inner.clock.oldest();
+        self.state.purge_tombstones(oldest);
         let dirty = std::mem::take(&mut self.state.dirty);
         if dirty.is_empty() {
             return;
+        }
+        if let Some(journal) = lock(&self.inner.journal).as_mut() {
+            journal.users.extend(dirty.users.iter().copied());
+            journal.groups.extend(dirty.groups.iter().copied());
         }
         for observer in self.inner.observers() {
             observer.apply(CacheView { state: &self.state }, &dirty);
@@ -552,46 +861,66 @@ impl Drop for Mutation<'_> {
 /// pool — un pool `sqlx` est lui-même un handle). Les deux vues du binaire
 /// (SCIM et LDAP) partagent UNE instance de l'annuaire via des clones.
 ///
-/// A2 — l'invariant « un seul processus écrit » est LEVÉ : plusieurs
-/// instances derrière un load-balancer. Les écritures locales restent
-/// write-through (RAM mise à jour depuis la valeur renvoyée) et
-/// ANNONCENT les autres instances par `pg_notify`, dans la même
-/// transaction. Pour voir les écritures des AUTRES instances, appeler
-/// [`CachedDirectory::watch`] une fois après le chargement. Une écriture
-/// SQL directe derrière le dos du cache n'est visible qu'au
-/// branchement de `watch` (resynchronisation) ou après
-/// [`CachedDirectory::reload`].
+/// Plusieurs instances peuvent servir derrière un load-balancer : les
+/// écritures locales ANNONCENT les autres instances par `pg_notify`, dans
+/// la même transaction. Pour voir les écritures des AUTRES instances,
+/// appeler [`CachedDirectory::watch`] une fois après le chargement. Une
+/// écriture SQL directe n'est visible qu'au resync suivant (si elle met à
+/// jour `change_xid`) ou après [`CachedDirectory::reload`].
 #[derive(Clone)]
 pub struct CachedDirectory {
     inner: Arc<Inner>,
 }
 
 impl CachedDirectory {
-    /// Intervalle par défaut du resync périodique de sécurité
-    /// (filet anti-NOTIFY perdus) : 5 minutes. Paramétrable via
+    /// Intervalle par défaut du resync incrémental périodique (filet
+    /// anti-NOTIFY perdus) : 5 minutes. Paramétrable via
     /// [`CachedDirectory::watch_with`] (les tests passent ex. 50 ms).
     pub const DEFAULT_RESYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
-    /// Eager load de tout l'annuaire (voir l'en-tête du module) : tous
-    /// les groupes avec leurs membres, tous les utilisateurs avec leurs
-    /// attributs POSIX, l'index inverse d'appartenance. Quatre requêtes.
+    /// Eager load de tout l'annuaire (voir l'en-tête du module) : un
+    /// snapshot PostgreSQL (utilisateurs avec POSIX, hash et version,
+    /// groupes avec les ids de leurs membres) et son filigrane.
     pub async fn load(pg: PgDirectory) -> Result<Self, DirectoryError> {
-        let state = Self::load_state(&pg).await?;
+        let state = State::from_snapshot(pg.snapshot().await?);
         Ok(Self {
             inner: Arc::new(Inner {
                 pg,
                 state: tokio::sync::RwLock::new(state),
                 observers: Observers::default(),
+                clock: Clock::default(),
+                sync: tokio::sync::Mutex::new(()),
+                journal: Mutex::new(None),
             }),
         })
     }
 
-    /// Recharge TOUT l'annuaire depuis PostgreSQL et remplace l'état RAM
-    /// d'un bloc (les lecteurs concurrents voient l'ancien ou le nouveau,
-    /// jamais un mélange). Utilisé par les tests pour prouver le
-    /// rafraîchissement après une modification SQL directe.
+    /// Recharge TOUT l'annuaire depuis un snapshot PostgreSQL et remplace
+    /// l'état RAM d'un bloc (les lecteurs concurrents voient l'ancien ou le
+    /// nouveau, jamais un mélange). L'état neuf est construit hors verrou ;
+    /// les écritures appliquées pendant la lecture y sont reportées (voir
+    /// [`State::carry_over`]) : l'échange ne fait reculer aucune entrée.
+    ///
+    /// Sert quand le filigrane a expiré, et aux tests (écriture SQL directe
+    /// sans pierre tombale).
     pub async fn reload(&self) -> Result<(), DirectoryError> {
-        let state = Self::load_state(&self.inner.pg).await?;
+        let _sync = self.inner.sync.lock().await;
+        self.reload_serialized().await
+    }
+
+    /// [`Self::reload`], le verrou `sync` déjà pris.
+    async fn reload_serialized(&self) -> Result<(), DirectoryError> {
+        *lock(&self.inner.journal) = Some(Dirty::default());
+        let result = self.swap_in_snapshot().await;
+        *lock(&self.inner.journal) = None;
+        result
+    }
+
+    async fn swap_in_snapshot(&self) -> Result<(), DirectoryError> {
+        // Le journal est ouvert AVANT le ticket : toute écriture appliquée
+        // après le début de la lecture y figure.
+        let ticket = self.inner.clock.ticket();
+        let mut state = State::from_snapshot(self.inner.pg.snapshot().await?);
         // Les index dérivés se construisent HORS verrou, comme l'état.
         let observers = self.inner.observers();
         let late;
@@ -605,13 +934,51 @@ impl CachedDirectory {
         for observer in late.iter().skip(observers.len()) {
             publish.push(observer.prepare(CacheView { state: &state }));
         }
+        // Sous le verrou écriture, aucune mutation n'est en cours : le
+        // journal est complet.
+        let journal = lock(&self.inner.journal).take().unwrap_or_default();
+        state.carry_over(&current, &journal, ticket.start);
         let previous = std::mem::replace(&mut *current, state);
         for commit in publish {
             commit();
         }
+        // Les index publiés précèdent le report : le leur appliquer.
+        let dirty = std::mem::take(&mut current.dirty);
+        if !dirty.is_empty() {
+            for observer in &late {
+                observer.apply(CacheView { state: &current }, &dirty);
+            }
+        }
         drop(current);
         drop(previous);
         Ok(())
+    }
+
+    /// Resynchronisation incrémentale : applique les lignes écrites et les
+    /// suppressions depuis le filigrane courant, avec la garde de version
+    /// (relire une ligne déjà vue ne coûte qu'une comparaison). Bascule sur
+    /// [`Self::reload`] si le filigrane a expiré. Le verrou écriture n'est
+    /// pris que pour appliquer, jamais pendant la lecture PostgreSQL.
+    pub async fn resync(&self) -> Result<(), DirectoryError> {
+        let _sync = self.inner.sync.lock().await;
+        let since = self.inner.state.read().await.watermark;
+        let Some(since) = since else {
+            return self.reload_serialized().await;
+        };
+        let ticket = self.inner.clock.ticket();
+        match self.inner.pg.changes_since(since).await? {
+            ChangesSince::Expired => {
+                drop(ticket);
+                tracing::info!(watermark = %since, "filigrane expiré : snapshot complet");
+                self.reload_serialized().await
+            }
+            ChangesSince::Changes(changes) => {
+                let mut state = self.mutate().await;
+                let stamp = self.inner.clock.stamp();
+                state.apply_changes(changes, ticket.start, stamp);
+                Ok(())
+            }
+        }
     }
 
     async fn mutate(&self) -> Mutation<'_> {
@@ -621,28 +988,78 @@ impl CachedDirectory {
         }
     }
 
-    /// Snapshot complet de la base vers un `State` frais : groupes d'abord
-    /// (leurs membres remplissent l'index inverse), puis utilisateurs.
-    async fn load_state(pg: &PgDirectory) -> Result<State, DirectoryError> {
-        let mut state = State::default();
-
-        let groups = pg.list_groups(PageReq::new(1, i64::MAX)).await?;
-        let ids: Vec<Uuid> = groups.items.iter().map(|g| g.id).collect();
-        let gids = pg.get_group_gid_numbers(&ids).await?;
-        for group in groups.items {
-            let gid = gids.get(&group.id).copied();
-            state.put_group(group, gid);
+    /// Relit un utilisateur et l'applique (garde de version) ; le retire
+    /// s'il n'existe plus. Chemin commun des écritures locales, des NOTIFY
+    /// et du re-hachage.
+    async fn refresh_user(&self, id: Uuid) -> Result<(), DirectoryError> {
+        let ticket = self.inner.clock.ticket();
+        let record = self.inner.pg.user_record(id).await?;
+        let mut state = self.mutate().await;
+        match record {
+            Some(record) => state.apply_user(record, ticket.start),
+            None => state.delete_user(id),
         }
+        Ok(())
+    }
 
-        let users = pg.list_users(PageReq::new(1, i64::MAX)).await?;
-        let ids: Vec<Uuid> = users.items.iter().map(|u| u.id).collect();
-        let posix = pg.get_posix_accounts(&ids).await?;
-        for user in users.items {
-            let cached_posix = posix.get(&user.id).cloned();
-            state.put_user(user, cached_posix);
+    /// Relit un groupe et l'applique (garde de version) ; le retire s'il
+    /// n'existe plus.
+    async fn refresh_group(&self, id: Uuid) -> Result<(), DirectoryError> {
+        let ticket = self.inner.clock.ticket();
+        let record = self.inner.pg.group_record(id).await?;
+        let mut state = self.mutate().await;
+        match record {
+            Some(record) => state.apply_group_record(record, ticket.start),
+            None => state.delete_group(id),
         }
-        state.dirty = Dirty::default();
-        Ok(state)
+        Ok(())
+    }
+
+    /// Après une écriture utilisateur commitée : l'appliquer dans l'index.
+    /// Un échec ne fait pas échouer l'écriture (déjà commitée) : l'index
+    /// suivra au NOTIFY ou au resync.
+    async fn after_user_write(&self, id: Uuid) {
+        if let Err(err) = self.refresh_user(id).await {
+            tracing::warn!(id = %id, error = %err, "écriture commitée, index RAM en retard");
+        }
+    }
+
+    /// Après une écriture de groupe commitée : applique la valeur rendue
+    /// par l'écriture (membres résolus), lue sous le ticket `start`. Le
+    /// `gidNumber`, stable, vient de la RAM, ou de la base pour un groupe
+    /// nouveau.
+    async fn after_group_write(&self, group: &Group, start: u64) {
+        let cached = self
+            .inner
+            .state
+            .read()
+            .await
+            .groups
+            .get(&group.id)
+            .map(|c| c.gid);
+        let gid = match cached {
+            Some(gid) => Ok(gid),
+            None => self.inner.pg.get_group_gid_number(group.id).await,
+        };
+        match gid {
+            Ok(gid) => self.mutate().await.apply_group(group.clone(), gid, start),
+            Err(err) => {
+                tracing::warn!(id = %group.id, error = %err, "écriture commitée, index RAM en retard");
+            }
+        }
+    }
+
+    /// Re-hachage d'un hash hérité après un bind réussi, en tâche de fond :
+    /// le bind ne dépend pas de PostgreSQL. L'index suit par relecture.
+    fn spawn_rehash(&self, id: Uuid, old_hash: String, password: &str) {
+        let directory = self.clone();
+        let password = Zeroizing::new(password.to_owned());
+        tokio::spawn(async move {
+            directory.inner.pg.rehash(id, &old_hash, &password).await;
+            if let Err(err) = directory.refresh_user(id).await {
+                tracing::debug!(id = %id, error = %err, "relecture après re-hachage");
+            }
+        });
     }
 }
 
@@ -774,10 +1191,8 @@ impl Directory for CachedDirectory {
         Some(observer)
     }
 
-    // -------------------------------------------------- délégations pures
-    // Filtrage composé : le planner PostgreSQL garde l'avantage (index
-    // composites) ; binds : le hash reste en base et argon2 domine le
-    // coût. Aucun de ces chemins ne touche l'état RAM.
+    // ------------------------------------------------------------ filtres
+    // Filtrage composé délégué à PostgreSQL, sauf les préfixes `sw`.
 
     async fn list_users_filtered(
         &self,
@@ -855,12 +1270,51 @@ impl Directory for CachedDirectory {
         self.inner.pg.list_groups_filtered(filter, page).await
     }
 
+    /// Bind servi depuis la RAM (voir l'en-tête du module) : mêmes issues
+    /// et même coût que `pg::bind`, sans aller-retour PostgreSQL. Chaque
+    /// tentative est auditée par l'écrivain asynchrone.
     async fn verify_bind(
         &self,
         user_name: &str,
         password: &str,
     ) -> Result<Option<User>, DirectoryError> {
-        self.inner.pg.verify_bind(user_name, password).await
+        let pg = &self.inner.pg;
+        // Mot de passe vide : refusé sans consulter de compte ni le KDF
+        // (RFC 4513 §5.1.2), comme `pg::bind`.
+        if password.is_empty() {
+            pg.audit_bind(user_name, false, None).await?;
+            return Ok(None);
+        }
+        let account = {
+            let state = self.inner.state.read().await;
+            state
+                .uid_index
+                .get(&user_name.to_lowercase())
+                .and_then(|id| state.users.get(id))
+                .map(|c| (c.user.id, c.user.active, c.password_hash.clone()))
+        };
+        let stored = account.as_ref().and_then(|(_, _, hash)| hash.as_deref());
+        // TOUJOURS un calcul : compte inconnu ou sans hash => vérification
+        // factice aux paramètres courants.
+        let verdict = pg.kdf().verify(stored, password).await;
+        let Some((id, active, hash)) = account else {
+            pg.audit_bind(user_name, false, None).await?;
+            return Ok(None);
+        };
+        // `active` APRÈS la vérification : même coût pour un compte inactif.
+        if !(verdict.ok && active) {
+            pg.audit_bind(user_name, false, Some(id)).await?;
+            return Ok(None);
+        }
+        if verdict.needs_rehash
+            && let Some(old) = hash
+        {
+            self.spawn_rehash(id, old, password);
+        }
+        // Supprimé pendant la vérification : échec.
+        let user = self.inner.state.read().await.user_with_groups(id);
+        pg.audit_bind(user_name, user.is_some(), Some(id)).await?;
+        Ok(user)
     }
 
     async fn audit_bind_attempt(
@@ -877,84 +1331,59 @@ impl Directory for CachedDirectory {
     }
 
     // --------------------------------------------------------- écritures
-    // Chaque écriture délègue à PostgreSQL (source de vérité, audit,
-    // transactions, argon2) PUIS met à jour la RAM depuis la valeur
-    // renvoyée. Le verrou écriture est pris AVANT la délégation : les
-    // écritures sont sérialisées et l'ordre des mises à jour RAM est
-    // l'ordre de commit. En cas d'erreur pg, la RAM est intacte.
+    // Chaque écriture passe par PostgreSQL (source de vérité, audit,
+    // transactions, KDF) SANS verrou, puis applique le résultat sous le
+    // verrou écriture, avec la garde de version (voir l'en-tête du module).
+    // En cas d'erreur PostgreSQL, la RAM est intacte.
 
     async fn create_user(&self, input: UserInput) -> Result<User, DirectoryError> {
-        let mut state = self.mutate().await;
         let user = self.inner.pg.create_user(input).await?;
-        let posix = self.inner.pg.get_posix_account(user.id).await?;
-        state.upsert_user(user.clone(), posix);
+        self.after_user_write(user.id).await;
         Ok(user)
     }
 
     async fn replace_user(&self, id: Uuid, input: UserInput) -> Result<User, DirectoryError> {
-        let mut state = self.mutate().await;
         let user = self.inner.pg.replace_user(id, input).await?;
-        let posix = self.inner.pg.get_posix_account(id).await?;
-        // Renommage, index et MemberRef : code path unique d'upsert.
-        state.upsert_user(user.clone(), posix);
+        self.after_user_write(id).await;
         Ok(user)
     }
 
     async fn patch_user(&self, id: Uuid, ops: Vec<PatchOp>) -> Result<User, DirectoryError> {
-        let mut state = self.mutate().await;
         let user = self.inner.pg.patch_user(id, ops).await?;
-        let posix = self.inner.pg.get_posix_account(id).await?;
-        state.upsert_user(user.clone(), posix);
+        self.after_user_write(id).await;
         Ok(user)
     }
 
     async fn delete_user(&self, id: Uuid) -> Result<(), DirectoryError> {
-        let mut state = self.mutate().await;
         self.inner.pg.delete_user(id).await?;
-        state.remove_user(id);
+        self.mutate().await.delete_user(id);
         Ok(())
     }
 
     async fn create_group(&self, input: GroupInput) -> Result<Group, DirectoryError> {
-        let mut state = self.mutate().await;
+        let ticket = self.inner.clock.ticket();
         let group = self.inner.pg.create_group(input).await?;
-        let gid = self.inner.pg.get_group_gid_number(group.id).await?;
-        state.put_group(group.clone(), gid);
+        self.after_group_write(&group, ticket.start).await;
         Ok(group)
     }
 
     async fn replace_group(&self, id: Uuid, input: GroupInput) -> Result<Group, DirectoryError> {
-        let mut state = self.mutate().await;
-        let old = state.snapshot_group(id);
+        let ticket = self.inner.clock.ticket();
         let group = self.inner.pg.replace_group(id, input).await?;
-        // gidNumber : attribué à la création et stable (invariant) — on
-        // garde la valeur déjà en RAM, et on ne va le chercher que si le
-        // groupe n'y était pas.
-        let gid = match &old {
-            Some(snapshot) => snapshot.gid,
-            None => self.inner.pg.get_group_gid_number(id).await?,
-        };
-        state.swap_group(old, group.clone(), gid);
+        self.after_group_write(&group, ticket.start).await;
         Ok(group)
     }
 
     async fn patch_group(&self, id: Uuid, ops: Vec<PatchOp>) -> Result<Group, DirectoryError> {
-        let mut state = self.mutate().await;
-        let old = state.snapshot_group(id);
+        let ticket = self.inner.clock.ticket();
         let group = self.inner.pg.patch_group(id, ops).await?;
-        let gid = match &old {
-            Some(snapshot) => snapshot.gid,
-            None => self.inner.pg.get_group_gid_number(id).await?,
-        };
-        state.swap_group(old, group.clone(), gid);
+        self.after_group_write(&group, ticket.start).await;
         Ok(group)
     }
 
     async fn delete_group(&self, id: Uuid) -> Result<(), DirectoryError> {
-        let mut state = self.mutate().await;
-        let old = state.snapshot_group(id);
         self.inner.pg.delete_group(id).await?;
-        state.remove_group(id, old);
+        self.mutate().await.delete_group(id);
         Ok(())
     }
 }
@@ -994,19 +1423,6 @@ impl WatchHandle {
 }
 
 impl CachedDirectory {
-    /// Écoute `ldap_scim_cache` et maintient l'index à jour en temps
-    /// réel (A2). À appeler UNE fois après [`CachedDirectory::load`].
-    ///
-    /// LISTEN d'abord, PUIS resynchronisation (snapshot complet via
-    /// [`CachedDirectory::reload`]) : les événements émis avant le
-    /// branchement n'existent pas pour cette instance, le snapshot les
-    /// rattrape tous ; ceux qui arrivent PENDANT le snapshot sont en
-    /// file et appliqués après. L'application est idempotente (elle
-    /// relit la ligne), donc ce recouvrement ne peut rien corrompre :
-    /// aucun trou au branchement.
-    ///
-    /// Chaque événement coûte une mise à jour CIBLÉE (une relecture par
-    /// id + remplacement dans les index), jamais un reload complet.
     /// Écoute `ldap_scim_cache` avec l'intervalle de resync périodique
     /// par défaut ([`CachedDirectory::DEFAULT_RESYNC_INTERVAL`]).
     pub async fn watch(&self, pool: PgPool) -> Result<WatchHandle, DirectoryError> {
@@ -1014,52 +1430,48 @@ impl CachedDirectory {
     }
 
     /// Écoute `ldap_scim_cache` et maintient l'index à jour en temps
-    /// réel (A2). À appeler UNE fois après [`CachedDirectory::load`].
+    /// réel. À appeler UNE fois après [`CachedDirectory::load`].
     ///
-    /// LISTEN d'abord, PUIS resynchronisation (snapshot complet via
-    /// [`CachedDirectory::reload`]) : les événements émis avant le
-    /// branchement n'existent pas pour cette instance, le snapshot les
-    /// rattrape tous ; ceux émis pendant le snapshot sont en file et
-    /// appliqués après — l'application est idempotente (elle relit la
-    /// ligne), donc ce recouvrement ne peut rien corrompre : aucun trou
-    /// au branchement.
+    /// LISTEN d'abord, PUIS resync incrémental depuis le filigrane du
+    /// chargement : ce qui a été commité avant le branchement est relu, ce
+    /// qui arrive pendant est en file. L'application est idempotente (garde
+    /// de version), ce recouvrement ne corrompt rien : aucun trou.
     ///
     /// Filets de sécurité contre les NOTIFY perdus (PostgreSQL ne les
     /// file pas en cas de coupure de la connexion LISTEN) :
     /// - `try_recv()` renvoie `Ok(None)` quand la connexion est morte
-    ///   (sqlx reconnecte alors tout seul) : on fait un `reload()`
-    ///   complet AVANT de reprendre le traitement des événements ;
-    /// - un `reload()` périodique toutes les `resync` (défaut 5 min ;
+    ///   (sqlx reconnecte alors tout seul) : resync AVANT de reprendre ;
+    /// - un resync périodique toutes les `resync` (défaut 5 min ;
     ///   `watch_with(pool, 50ms)` dans les tests).
     ///
-    /// Chaque événement coûte une mise à jour CIBLÉE (relecture par id),
-    /// jamais un reload ; le reload ne sert qu'aux filets de sécurité.
+    /// Chaque événement coûte une relecture par id ; un resync ne relit que
+    /// ce qui a changé depuis le filigrane.
     pub async fn watch_with(
         &self,
         pool: PgPool,
         resync: Duration,
     ) -> Result<WatchHandle, DirectoryError> {
-        // LISTEN actif AVANT le snapshot : les événements émis pendant
-        // la resynchronisation sont en file, aucun trou.
+        // LISTEN actif AVANT le resync : les événements émis pendant la
+        // resynchronisation sont en file, aucun trou.
         let mut listener = PgListener::connect_with(&pool).await?;
         listener.listen(NOTIFY_CHANNEL).await?;
-        self.reload().await?;
+        self.resync().await?;
 
         let directory = self.clone();
         let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
             let mut ticks = tokio::time::interval(resync);
             // Le premier tick d'un interval tokio est immédiat : on le
-            // consomme (le snapshot de branchement vient d'être fait).
+            // consomme (le resync de branchement vient d'être fait).
             ticks.tick().await;
             loop {
                 tokio::select! {
                     // stop() ou drop du handle : sortie propre.
                     _ = shutdown_rx.changed() => return,
                     // Filet de sécurité périodique : rattrape les NOTIFY
-                    // perdus (coupure LISTEN, événement jamais émis…).
+                    // perdus et les écritures SQL directes.
                     _ = ticks.tick() => {
-                        if let Err(e) = directory.reload().await {
+                        if let Err(e) = directory.resync().await {
                             tracing::warn!(error = %e, "resync périodique échoué");
                         }
                     }
@@ -1075,11 +1487,10 @@ impl CachedDirectory {
                         }
                         Ok(None) => {
                             // Connexion LISTEN perdue : les NOTIFY de
-                            // l'intervalle sont perdus (PostgreSQL ne les
-                            // file pas) => reload complet AVANT de
+                            // l'intervalle sont perdus => resync AVANT de
                             // reprendre. sqlx a déjà reconnecté + re-LISTEN.
-                            tracing::warn!("connexion LISTEN perdue : resync complet");
-                            if let Err(e) = directory.reload().await {
+                            tracing::warn!("connexion LISTEN perdue : resync");
+                            if let Err(e) = directory.resync().await {
                                 tracing::warn!(error = %e, "resync post-coupure échoué");
                             }
                         }
@@ -1117,7 +1528,7 @@ impl CachedDirectory {
                         kind = %event.kind, id = %event.id, error = %e,
                         "événement non appliqué : l'entrée restera périmée \
                          jusqu'au prochain événement la concernant ou au \
-                         prochain branchement de watch()"
+                         prochain resync"
                     );
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
@@ -1125,76 +1536,21 @@ impl CachedDirectory {
         }
     }
 
-    /// Mise à jour CIBLÉE de l'index pour un événement. L'application
-    /// RELIT l'état courant de la ligne : rejouer un événement ou
-    /// l'appliquer hors ordre converge toujours vers l'état de la base.
-    ///
-    /// DISCIPLINE DE VERROU (perf, invariant absolu) : TOUTES les
-    /// lectures PostgreSQL (get_user, get_posix_account, get_group,
-    /// get_group_gid_number) sont faites AVANT de prendre le verrou
-    /// écriture. Le write lock ne couvre QUE la mutation d'index en
-    /// mémoire — jamais un `.await` réseau — donc une relecture en
-    /// cours ne bloque aucune lecture RAM.
+    /// Mise à jour CIBLÉE de l'index pour un événement : relecture de la
+    /// ligne par id (verrou écriture pris APRÈS la lecture), application
+    /// avec la garde de version. Rejouer un événement ou l'appliquer hors
+    /// ordre converge toujours vers l'état de la base.
     async fn apply_event(&self, event: &CacheEvent) -> Result<(), DirectoryError> {
         match (event.kind.as_str(), event.op.as_str()) {
-            ("user", "upsert") => {
-                // Relectures pg AVANT le verrou.
-                let user = self.inner.pg.get_user(event.id).await?;
-                let posix = self.inner.pg.get_posix_account(event.id).await?;
-                // Verrou seulement pour la mutation en mémoire.
-                let mut state = self.mutate().await;
-                match user {
-                    Some(user) => {
-                        // Garde anti-régression : si une version plus
-                        // récente est déjà dans l'index (écriture locale
-                        // commitée entre la relecture et le verrou), elle
-                        // gagne — on n'écrase pas avec une lecture périmée.
-                        if let Some(cached) = state.users.get(&user.id)
-                            && cached.user.meta.last_modified >= user.meta.last_modified
-                        {
-                            return Ok(());
-                        }
-                        state.upsert_user(user, posix);
-                    }
-                    None => {
-                        // Ligne déjà supprimée (événement périmé) : retirer.
-                        state.remove_user(event.id);
-                    }
-                }
-                Ok(())
-            }
+            ("user", "upsert") => self.refresh_user(event.id).await,
+            ("group", "upsert") => self.refresh_group(event.id).await,
+            // Pas de lecture : la suppression est idempotente.
             ("user", "delete") => {
-                // Pas de lecture pg : la suppression est idempotente.
-                let mut state = self.mutate().await;
-                state.remove_user(event.id);
-                Ok(())
-            }
-            ("group", "upsert") => {
-                // Relectures pg AVANT le verrou.
-                let group = self.inner.pg.get_group(event.id).await?;
-                let gid = self.inner.pg.get_group_gid_number(event.id).await?;
-                let mut state = self.mutate().await;
-                match group {
-                    Some(group) => {
-                        if let Some(cached) = state.groups.get(&group.id)
-                            && cached.group.meta.last_modified >= group.meta.last_modified
-                        {
-                            return Ok(());
-                        }
-                        let old = state.snapshot_group(event.id);
-                        state.swap_group(old, group, gid);
-                    }
-                    None => {
-                        let old = state.snapshot_group(event.id);
-                        state.remove_group(event.id, old);
-                    }
-                }
+                self.mutate().await.delete_user(event.id);
                 Ok(())
             }
             ("group", "delete") => {
-                let mut state = self.mutate().await;
-                let old = state.snapshot_group(event.id);
-                state.remove_group(event.id, old);
+                self.mutate().await.delete_group(event.id);
                 Ok(())
             }
             _ => {
@@ -1206,5 +1562,188 @@ impl CachedDirectory {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Garde de version, pierres tombales et report du journal, sur l'état
+    //! seul (sans PostgreSQL). Les tests d'intégration sont dans
+    //! `tests/cache*.rs`.
+
+    use super::*;
+    use crate::model::Meta;
+    use chrono::{TimeZone, Utc};
+
+    fn meta(kind: &str, version: i64, second: u32) -> Meta {
+        let at = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, second).unwrap();
+        Meta {
+            resource_type: kind.into(),
+            created: at,
+            last_modified: at,
+            location: None,
+            version,
+        }
+    }
+
+    fn user(id: Uuid, name: &str, version: i64, second: u32) -> UserRecord {
+        UserRecord {
+            user: User {
+                id,
+                external_id: None,
+                user_name: name.into(),
+                name: None,
+                display_name: None,
+                emails: Vec::new(),
+                active: true,
+                groups: Vec::new(),
+                enterprise: None,
+                meta: meta("User", version, second),
+            },
+            posix: None,
+            password_hash: Some(format!("hash-{version}")),
+        }
+    }
+
+    fn group(id: Uuid, name: &str, version: i64, members: &[Uuid]) -> GroupRecord {
+        GroupRecord {
+            group: Group {
+                id,
+                external_id: None,
+                display_name: name.into(),
+                members: Vec::new(),
+                meta: meta("Group", version, 0),
+            },
+            member_ids: members.to_vec(),
+            gid_number: Some(5000),
+        }
+    }
+
+    fn name_of(state: &State, id: Uuid) -> Option<&str> {
+        state.users.get(&id).map(|c| c.user.user_name.as_str())
+    }
+
+    #[test]
+    fn la_version_decide_et_pas_last_modified() {
+        let mut state = State::default();
+        let id = Uuid::new_v4();
+        // v3 a commencé plus tôt (last_modified plus ancien) mais a commité
+        // après v2 : c'est le scénario qui trompait la garde `last_modified`.
+        state.apply_user(user(id, "v3", 3, 0), 0);
+        state.apply_user(user(id, "v2", 2, 30), 0);
+        assert_eq!(name_of(&state, id), Some("v3"));
+        assert_eq!(
+            state.users[&id].password_hash.as_deref(),
+            Some("hash-3"),
+            "le hash suit la version retenue"
+        );
+        // Rejouer la même version ne change rien ; une plus récente gagne.
+        state.apply_user(user(id, "v3-bis", 3, 0), 0);
+        assert_eq!(name_of(&state, id), Some("v3"));
+        state.apply_user(user(id, "v4", 4, 1), 0);
+        assert_eq!(name_of(&state, id), Some("v4"));
+        assert_eq!(state.uid_index.get("v4"), Some(&id));
+        assert!(!state.uid_index.contains_key("v3"), "ancien nom désindexé");
+    }
+
+    #[test]
+    fn une_lecture_anterieure_a_la_suppression_ne_ressuscite_rien() {
+        let clock = Clock::default();
+        let mut state = State::default();
+        let id = Uuid::new_v4();
+        state.apply_user(user(id, "alice", 1, 0), 0);
+
+        let before = clock.ticket();
+        state.remove_user(id, clock.stamp());
+        // La lecture a commencé avant la suppression : ignorée.
+        state.apply_user(user(id, "alice", 2, 1), before.start);
+        assert!(name_of(&state, id).is_none());
+        // Une lecture commencée après la suppression fait foi.
+        let after = clock.ticket();
+        state.apply_user(user(id, "alice", 1, 2), after.start);
+        assert_eq!(name_of(&state, id), Some("alice"));
+    }
+
+    #[test]
+    fn un_groupe_lu_avant_la_suppression_d_un_membre_ne_le_reference_plus() {
+        let clock = Clock::default();
+        let mut state = State::default();
+        let (kept, gone, gid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        state.apply_user(user(kept, "kept", 1, 0), 0);
+        state.apply_user(user(gone, "gone", 1, 0), 0);
+        let read = clock.ticket();
+        state.remove_user(gone, clock.stamp());
+        state.apply_group_record(group(gid, "team", 1, &[gone, kept]), read.start);
+        let members: Vec<Uuid> = state.groups[&gid]
+            .group
+            .members
+            .iter()
+            .map(|m| m.value)
+            .collect();
+        assert_eq!(members, vec![kept]);
+        assert!(!state.memberships.contains_key(&gone));
+    }
+
+    #[test]
+    fn un_membre_inconnu_recoit_son_nom_a_son_arrivee() {
+        let mut state = State::default();
+        let (early, late, gid) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        state.apply_user(user(early, "zed", 1, 0), 0);
+        state.apply_group_record(group(gid, "team", 1, &[early, late]), 0);
+        state.apply_user(user(late, "amy", 1, 0), 0);
+        let members: Vec<(Uuid, Option<&str>)> = state.groups[&gid]
+            .group
+            .members
+            .iter()
+            .map(|m| (m.value, m.display.as_deref()))
+            .collect();
+        assert_eq!(members, vec![(late, Some("amy")), (early, Some("zed"))]);
+    }
+
+    #[test]
+    fn une_pierre_tombale_vit_tant_qu_une_lecture_la_precede() {
+        let clock = Clock::default();
+        let mut state = State::default();
+        let id = Uuid::new_v4();
+        let reading = clock.ticket();
+        state.remove_user(id, clock.stamp());
+        state.purge_tombstones(clock.oldest());
+        assert!(state.user_tombstones.contains_key(&id), "lecture en vol");
+        drop(reading);
+        state.purge_tombstones(clock.oldest());
+        assert!(state.user_tombstones.is_empty());
+    }
+
+    #[test]
+    fn le_report_du_journal_ne_fait_reculer_aucune_entree() {
+        let clock = Clock::default();
+        let (fresh, deleted, untouched) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut current = State::default();
+        current.apply_user(user(fresh, "fresh", 1, 0), 0);
+        current.apply_user(user(deleted, "deleted", 1, 0), 0);
+        current.apply_user(user(untouched, "old-name", 1, 0), 0);
+
+        // Snapshot commencé ici : il lit v1 de `fresh`, `deleted` encore
+        // présent, et une version de `untouched` plus récente que la RAM.
+        let read = clock.ticket();
+        let mut journal = Dirty::default();
+        current.apply_user(user(fresh, "fresh-v2", 2, 1), read.start);
+        current.remove_user(deleted, clock.stamp());
+        journal.users.extend([fresh, deleted]);
+
+        let mut next = State::from_snapshot(Snapshot {
+            users: vec![
+                user(fresh, "fresh", 1, 0),
+                user(deleted, "deleted", 1, 0),
+                user(untouched, "new-name", 2, 0),
+            ],
+            groups: Vec::new(),
+            watermark: Watermark(10),
+        });
+        next.carry_over(&current, &journal, read.start);
+        assert_eq!(name_of(&next, fresh), Some("fresh-v2"));
+        assert!(name_of(&next, deleted).is_none());
+        assert_eq!(name_of(&next, untouched), Some("new-name"));
+        assert!(next.user_tombstones.contains_key(&deleted));
     }
 }

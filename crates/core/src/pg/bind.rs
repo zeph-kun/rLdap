@@ -80,7 +80,7 @@ impl PgDirectory {
     /// [`notify`]) : les autres instances relisent l'utilisateur. Pas
     /// d'entrée d'audit d'écriture ni de changement d'`updated_at` : le
     /// mot de passe n'a pas changé, seul son stockage.
-    async fn rehash(&self, id: Uuid, old_hash: &str, password: &str) {
+    pub(crate) async fn rehash(&self, id: Uuid, old_hash: &str, password: &str) {
         let new_hash = match self.kdf.hash(password).await {
             Ok(hash) => hash,
             Err(err) => {

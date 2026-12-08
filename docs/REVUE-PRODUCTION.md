@@ -29,11 +29,10 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 
 > **État au 2026-12-08 :** les deux critères « Terminé quand » sont vérifiés
 > (chiffres dans BENCH.md, test dans `crates/ldap/src/index.rs`). Reste le
-> filtrage SCIM depuis la RAM, à faire **après** les écritures sans verrou :
-> sinon les requêtes des IdP attendraient derrière les écritures en vol.
-> Ces écritures sans verrou (P1) ne sont pas encore faites dans le cache,
-> ni la garde par `version`, ni le resync par `changes_since`, ni le bind
-> depuis la RAM (R1).
+> filtrage SCIM depuis la RAM, désormais possible : les écritures sans
+> verrou, la garde par `version`, le resync par `changes_since` et le bind
+> depuis la RAM (R1) sont faits dans le cache (2026-12-08, voir P1
+> ci-dessous).
 
 **Causes :**
 - Les chemins rapides ne reconnaissent qu'un filtre **de premier niveau** : `(uid=X)`, `(entryUUID=X)`, `(uid=X*)` et, pour les groupes, `(cn=X)`. Tout `&`, `|` ou `!` déclenche un parcours complet : pages de 500 utilisateurs, construction de chaque `LdapEntry`, puis évaluation du filtre (`crates/ldap/src/server.rs:1112-1243`).
@@ -85,6 +84,14 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 
 **Correctif :** écrire dans PostgreSQL sans verrou, puis appliquer le résultat sous verrou par le même chemin que `apply_event`, avec la garde de version (chantier suivant). L'ordre est garanti par la version, plus par le verrou.
 
+> **État au 2026-12-08 :** fait dans `core/src/cache.rs`. Le second critère
+> est vérifié par `crates/core/tests/cache_ram.rs` : une ligne verrouillée
+> par une autre transaction bloque le `PUT`, alors que `get_user`,
+> `list_users` et `verify_bind` répondent tous en moins de 50 ms. Pour
+> une base fermée, le test ferme le pool au lieu de lancer `docker pause`.
+> Le premier critère (banc mixte, −10 % au plus, latence max sous 5 ms)
+> reste à mesurer.
+
 **Terminé quand :**
 - le même test mixte perd moins de 10 % de débit en lecture, avec une latence max sous 5 ms ;
 - un test met PostgreSQL en pause (`docker pause`) pendant une écriture et vérifie que les lectures continuent d'être servies.
@@ -101,6 +108,13 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 - Bonus : `meta.version` et l'ETag (RFC 7644 §3.14) deviennent gratuits, et `If-Match` donne aux IdP un contrôle de concurrence optimiste.
 
 **Terminé quand :** un test force l'entrelacement de deux transactions (verrou consultatif) et vérifie la convergence sans resync.
+
+> **État au 2026-12-08 :** la garde du cache compare `meta.version`. Le
+> test unitaire `la_version_decide_et_pas_last_modified` (`cache.rs`)
+> rejoue l'entrelacement : la version la plus récente a le `lastModified`
+> le plus ancien. Le test `des_ecritures_concurrentes_de_deux_instances_convergent_sans_resync`
+> fait converger 24 `PUT` concurrents de deux instances sans resync
+> périodique.
 
 ## P1 : argon2 sur les threads du runtime
 

@@ -27,7 +27,7 @@ impl PgDirectory {
     /// le userName depuis le DN avant de l'appeler. `resource_type` est
     /// 'user' quand la cible existe, NULL sinon. Le mot de passe n'y
     /// transite jamais.
-    pub(super) async fn audit_bind(
+    pub(crate) async fn audit_bind(
         &self,
         actor: &str,
         success: bool,

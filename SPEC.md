@@ -232,21 +232,16 @@ un pointeur d'invalidation, pas un transport de valeur).
   au load-balancer (non implémenté, décision d'architecture à prendre).
 - Un échec de relecture (3 essais) laisse l'entrée périmée jusqu'au
   prochain événement la concernant ; loggé en warning.
-- **Filet de sécurité de synchro** (2026-12-07) : la perte de la
-  connexion LISTEN est détectée via `try_recv() == Ok(None)` (`recv()`
-  la masquerait — sqlx reconnecte en silence et les NOTIFY de
-  l'intervalle sont perdus) ; au reconnect, un `reload()` complet est
-  fait avant de reprendre. Un **resync périodique** complète :
-  `DEFAULT_RESYNC_INTERVAL` = 5 min (`watch(pool)`), surchargeable par
-  `watch_with(pool, durée)` — un resync ne bloque les lectures que le
-  temps d'un swap de pointeur (~100 ms pour 10k entrées, hors
-  verrou pendant le snapshot).
-- **Discipline de verrou** : aucun `.await` réseau sous le write lock
-  dans le chemin de synchro (relecture PG d'abord, mutation ensuite,
-  avec garde `meta.last_modified` contre une écriture locale plus
-  récente). Le write-through local garde volontairement son verrou
-  pendant la délégation PG (sérialise les écritures, ordre RAM =
-  ordre de commit).
+- **Filet de sécurité de synchro** : la perte de la connexion LISTEN est
+  détectée via `try_recv() == Ok(None)` (`recv()` la masquerait — sqlx
+  reconnecte en silence et les NOTIFY de l'intervalle sont perdus) ; au
+  reconnect, un resync est fait avant de reprendre. Un **resync
+  périodique** complète : `DEFAULT_RESYNC_INTERVAL` = 5 min
+  (`watch(pool)`), surchargeable par `watch_with(pool, durée)`. Depuis le
+  2026-12-08, ce resync est incrémental (voir « Cache » plus bas).
+- **Discipline de verrou** : aucun `.await` réseau sous le write lock, ni
+  dans la synchro ni, depuis le 2026-12-08, dans les écritures locales
+  (voir « Cache » plus bas).
 
 ### Pagination LDAP (RFC 2696) et schéma
 
@@ -347,5 +342,41 @@ Plus rapide qu'OpenDJ sur **tous** les chemins de lecture réalistes, mesurés a
   `cn`, `member`, `entryUUID`, `gidNumber` (groupes). `objectClass` écarte
   une branche entière. Tout autre filtre parcourt les entrées.
 - Une écriture en attente de PostgreSQL ne retarde aucune recherche LDAP
-  (les lectures SCIM, elles, attendent encore).
+  ni aucune lecture SCIM (voir « Cache » ci-dessous).
 - Coût : environ 3,4 Kio de plus par utilisateur (BENCH.md).
+
+### Cache : écritures sans verrou, resync incrémental, bind en RAM (2026-12-08)
+
+- **Écritures sans verrou** : une écriture SCIM passe par PostgreSQL sans
+  verrou du cache, puis applique la ligne écrite sous le verrou, le temps
+  d'une mise à jour d'index. Une écriture lente ou une base qui ne répond
+  plus ne retarde ni les lectures ni les binds (testé : ligne verrouillée
+  par une autre transaction pendant un `PUT`).
+- **Garde de version** : une valeur n'est appliquée que si sa
+  `meta.version` dépasse celle de l'index (au lieu de `meta.lastModified`,
+  qui n'est pas monotone). Écritures locales, NOTIFY et resync convergent
+  dans n'importe quel ordre.
+- **Suppressions** : l'index garde une pierre tombale par id supprimé, tant
+  qu'une lecture PostgreSQL commencée avant la suppression est en vol :
+  une valeur lue avant la suppression ne ressuscite pas l'entrée.
+- **Lecture de ses écritures** : l'écriture rend la main une fois l'index à
+  jour. Si la relecture échoue après le commit, l'écriture réussit quand
+  même ; l'index suit au NOTIFY ou au resync suivant (warning
+  « index RAM en retard »).
+- **Resync incrémental (R2)** : le chargement est un snapshot PostgreSQL
+  avec son filigrane, chaque resync relit seulement les lignes et pierres
+  tombales écrites depuis (`changes_since`). Le snapshot complet ne sert
+  plus que si le filigrane a expiré (pierres tombales purgées) ou sur
+  appel explicite de `reload()`. Il est construit hors verrou, et les
+  écritures appliquées pendant sa lecture y sont reportées : l'échange ne
+  fait reculer aucune entrée.
+- **Écritures SQL directes** : rattrapées par le resync si elles avancent
+  `change_xid` (un `INSERT` le fait par défaut). Un `DELETE` direct, sans
+  pierre tombale, n'est vu que par `reload()`.
+- **Bind en RAM (R1)** : l'index garde le hash du mot de passe ; le bind ne
+  fait aucun aller-retour PostgreSQL et survit à une base injoignable
+  (testé : pool fermé). Mêmes règles que le bind PostgreSQL : un seul
+  calcul KDF par tentative, `active` testé après. Le re-hachage d'un hash
+  hérité part en tâche de fond. Le hash ne sort par aucune lecture.
+- Reste à faire : le filtrage SCIM composé est encore délégué à
+  PostgreSQL.

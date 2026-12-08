@@ -198,8 +198,8 @@ liveness : un échec justifie un redémarrage.
 d'une seconde **et** si la source de fraîcheur du cache le dit à jour ;
 503 sinon. C'est la sonde de readiness : un échec retire l'instance de
 la rotation du load-balancer sans la redémarrer. Conséquence assumée :
-PostgreSQL injoignable rend toutes les instances non prêtes, même si
-l'index RAM pourrait encore servir les lectures.
+PostgreSQL injoignable rend toutes les instances non prêtes, alors que
+l'index RAM sert encore les lectures et les binds.
 
 ```bash
 curl -s http://localhost:8888/healthz
@@ -451,7 +451,9 @@ de passe, ni hash — seulement qui (`actor`), quoi (`action`,
 `resource_type`, `resource_id`), quand (`occurred_at`) et depuis quelle
 source (`scim` / `ldap`).
 
-Les lignes de bind sont écrites par lots, en tâche de fond : elles
+Le mot de passe est vérifié depuis l'index RAM, sans aller-retour
+PostgreSQL : une base injoignable n'empêche pas l'authentification. Les
+lignes de bind sont écrites par lots, en tâche de fond : elles
 apparaissent en base environ 50 ms après le bind. Si le journal n'est
 pas inscriptible, elles attendent en mémoire et sont rejouées ; file
 pleine (65 536 lignes), les binds attendent. Un arrêt brutal (`SIGKILL`,

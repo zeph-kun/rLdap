@@ -160,34 +160,44 @@ fn bad_xid(raw: &str) -> DirectoryError {
     ))
 }
 
-/// Requête des utilisateurs : colonnes du modèle, POSIX, hash ; filtrée
-/// par filigrane (`$1`) quand `since`.
-fn users_sql(since: bool) -> String {
+/// Portée d'une lecture du resync : tout l'annuaire, les lignes écrites
+/// depuis un filigrane (`$1`), ou une ligne par id (`$1`).
+#[derive(Clone, Copy)]
+enum Scope {
+    All,
+    Since,
+    Id,
+}
+
+impl Scope {
+    fn clause(self, alias: &str) -> String {
+        match self {
+            Scope::All => String::new(),
+            Scope::Since => format!(" WHERE {alias}.change_xid >= $1::text::xid8"),
+            Scope::Id => format!(" WHERE {alias}.id = $1"),
+        }
+    }
+}
+
+/// Requête des utilisateurs : colonnes du modèle, POSIX, hash.
+fn users_sql(scope: Scope) -> String {
     format!(
         "SELECT {USER_COLUMNS}, u.password_hash, u.uid_number, u.gid_number, \
              u.home_directory \
          FROM users u LEFT JOIN users m ON m.id = u.manager_id{}",
-        if since {
-            " WHERE u.change_xid >= $1::text::xid8"
-        } else {
-            ""
-        }
+        scope.clause("u")
     )
 }
 
 /// Requête des groupes : colonnes du modèle, gidNumber, ids des membres
 /// agrégés en tableau par groupe (une ligne par groupe, sous-requête sur
-/// la clé primaire de `memberships`) ; filtrée par filigrane quand `since`.
-fn groups_sql(since: bool) -> String {
+/// la clé primaire de `memberships`).
+fn groups_sql(scope: Scope) -> String {
     format!(
         "SELECT {GROUP_COLUMNS}, g.gid_number, \
              ARRAY(SELECT m.user_id FROM memberships m WHERE m.group_id = g.id) AS member_ids \
          FROM groups g{}",
-        if since {
-            " WHERE g.change_xid >= $1::text::xid8"
-        } else {
-            ""
-        }
+        scope.clause("g")
     )
 }
 
@@ -215,7 +225,11 @@ async fn read_users(
     conn: &mut PgConnection,
     since: Option<Watermark>,
 ) -> Result<Vec<UserRecord>, DirectoryError> {
-    let sql = users_sql(since.is_some());
+    let sql = users_sql(if since.is_some() {
+        Scope::Since
+    } else {
+        Scope::All
+    });
     let mut query = sqlx::query(&sql);
     if let Some(w) = since {
         query = query.bind(w.to_string());
@@ -233,7 +247,11 @@ async fn read_groups(
     conn: &mut PgConnection,
     since: Option<Watermark>,
 ) -> Result<Vec<GroupRecord>, DirectoryError> {
-    let sql = groups_sql(since.is_some());
+    let sql = groups_sql(if since.is_some() {
+        Scope::Since
+    } else {
+        Scope::All
+    });
     let mut query = sqlx::query(&sql);
     if let Some(w) = since {
         query = query.bind(w.to_string());
@@ -335,6 +353,26 @@ impl PgDirectory {
             tombstones,
             watermark: next,
         }))
+    }
+
+    /// Un utilisateur tel que le cache le charge (POSIX, hash, version),
+    /// lu par id en une requête. `None` : la ligne n'existe pas (ou plus).
+    pub async fn user_record(&self, id: Uuid) -> Result<Option<UserRecord>, DirectoryError> {
+        let row = sqlx::query(&users_sql(Scope::Id))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(user_record_from_row))
+    }
+
+    /// Un groupe tel que le cache le charge (ids des membres, gidNumber,
+    /// version), lu par id en une requête.
+    pub async fn group_record(&self, id: Uuid) -> Result<Option<GroupRecord>, DirectoryError> {
+        let row = sqlx::query(&groups_sql(Scope::Id))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(group_record_from_row))
     }
 
     /// Purge les pierres tombales plus vieilles que `retention`

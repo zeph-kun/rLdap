@@ -234,10 +234,15 @@ Reproduire une ligne :
 ## Limites
 
 - L'index RAM vit dans le processus : un redémarrage recharge tout
-  (eager, ~100 ms pour 10 000 entrées) ; la cohérence suppose que
-  TOUTES les écritures passent par ce processus (vrai pour ce produit :
-  LDAP est en lecture seule, SCIM est la seule voie d'écriture).
+  (snapshot eager, ~100 ms pour 10 000 entrées). Les écritures des
+  autres instances arrivent par NOTIFY, puis par un resync incrémental ;
+  un `DELETE` SQL direct n'est vu qu'après un `reload()` (SPEC.md,
+  « Cache »).
 - Vue SCIM : `list_users_filtered` délègue au SQL sauf le préfixe
   `userName sw` (plage B-tree). La vue LDAP, elle, répond depuis son
   index d'entrées.
-- Le bind délègue (le hash argon2 reste en base ; aucun secret en RAM).
+- Le bind est servi depuis la RAM (décision R1, 2026-12-08) : l'index
+  garde le hash, le coût d'un bind est celui du KDF seul. Contrepartie :
+  un dump mémoire du processus expose les hash, déjà présents dans les
+  sauvegardes. Les chiffres de bind ci-dessus datent d'avant ce
+  changement ; argon2 les dominait déjà.
