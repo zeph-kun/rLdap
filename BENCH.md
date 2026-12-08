@@ -231,6 +231,39 @@ coûte leur encodage (1 060/s). OpenDJ n'a pas été rejoué sur ce jeu.
 Reproduire une ligne :
 `ldap_bench --mode search --workers 8 --duration 5 --warmup 2 --users benchuser:10000 --base dc=example,dc=org --filter '(&(objectClass=inetOrgPerson)(uid={u}))' …`
 
+## Filtrage SCIM depuis la RAM (2026-12-08, P0)
+
+Même jeu (10 000 utilisateurs, 200 équipes de 50, `all-staff` de 10 000
+membres), client `scim_bench` (HTTP/1.1 keep-alive), 8 clients, 5 s après
+2 s de chauffe, `count=10`, client sur la machine du serveur (load 1,5 à
+6). Avant : binaire de `8edf2cb` (filtres délégués à PostgreSQL, sauf
+`userName sw`) ; après : `570f4a4`. Débit en op/s.
+
+| # | Filtre | Chemin RAM | Résultats | Avant | Après | p99 après |
+|---|---|---|---|---|---|---|
+| A | `userName eq "{u}"` | index | 1 | 5 155 | **106 378** | 0,16 ms |
+| B | `userName eq "{u}" and active eq true` | index puis eval | 1 | 3 601 | **100 359** | 0,17 ms |
+| C | `emails.value eq "{u}@example.org"` | parcours | 1 | 172 | **1 901** | 6,6 ms |
+| D | `department eq "Dept7" and active eq true` | parcours | 200 | 542 | **2 650** | 4,8 ms |
+| E | `userName sw "benchuser402"` | index (déjà en RAM avant) | 11 | 55 585 | 53 556 | 0,27 ms |
+| F | `name.familyName co "{u}" or displayName eq "{u}"` | parcours | 0 | 429 | **1 117** | 10,8 ms |
+| G | Groups, `displayName eq "{u}"` (50 membres) | index | 1 | 3 131 | **88 023** | 0,18 ms |
+
+Un filtre sans attribut indexé parcourt tout l'annuaire : 3 à 8 ms par
+requête à 10 000 utilisateurs, donc linéaire avec la taille (de l'ordre
+de 0,5 s à un million). `emails.value`, `externalId` ou `department`
+fréquents justifieraient un index d'égalité de plus.
+
+Reproduire (serveur lancé sur la base du jeu, token SCIM dans
+`SCIM_BEARER_TOKEN`) :
+
+```bash
+cargo run --release -p ldap_scim_scim --example scim_bench -- \
+  --addr 127.0.0.1:8888 --resource Users --users benchuser:10000 \
+  --filter 'userName eq "{u}" and active eq true' \
+  --count 10 --workers 8 --duration 5 --warmup 2
+```
+
 ## Limites
 
 - L'index RAM vit dans le processus : un redémarrage recharge tout
@@ -238,9 +271,10 @@ Reproduire une ligne :
   autres instances arrivent par NOTIFY, puis par un resync incrémental ;
   un `DELETE` SQL direct n'est vu qu'après un `reload()` (SPEC.md,
   « Cache »).
-- Vue SCIM : `list_users_filtered` délègue au SQL sauf le préfixe
-  `userName sw` (plage B-tree). La vue LDAP, elle, répond depuis son
-  index d'entrées.
+- Vue SCIM : les filtres sont servis depuis la RAM, mais seuls `id`,
+  `userName`, `displayName`, `groups.value`, `members.value` et
+  `manager.value` sont indexés ; les autres attributs parcourent
+  l'annuaire (section précédente).
 - Le bind est servi depuis la RAM (décision R1, 2026-12-08) : l'index
   garde le hash, le coût d'un bind est celui du KDF seul. Contrepartie :
   un dump mémoire du processus expose les hash, déjà présents dans les

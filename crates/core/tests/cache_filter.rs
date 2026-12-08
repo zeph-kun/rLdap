@@ -61,7 +61,14 @@ const STEMS: &[&str] = &[
     "alice", "Bob", "CAROL", "élise", "Émile", "zoé", "mike", "Zulu",
 ];
 const DEPARTMENTS: &[&str] = &["Engineering", "engineering", "Équipe", "Sales"];
-const TEAMS: &[&str] = &["Team-Eng", "team-ops", "Équipe-t", "team-sales", "Support-t", "zeta-t"];
+const TEAMS: &[&str] = &[
+    "Team-Eng",
+    "team-ops",
+    "Équipe-t",
+    "team-sales",
+    "Support-t",
+    "zeta-t",
+];
 
 fn pick<'a>(rng: &mut StdRng, items: &[&'a str]) -> &'a str {
     items[rng.random_range(0..items.len())]

@@ -6,7 +6,7 @@ Annuaire d'identités : une vue SCIM 2.0 (HTTP) et une vue LDAP v3 (TCP) sur un 
 
 - `SPEC.md` : règles de travail, invariants, mapping SCIM ↔ LDAP, décisions D1 à D5. Lis-le avant de toucher au comportement d'une vue.
 - `docs/REVUE-PRODUCTION.md` : chantiers P0 à P2 et ordre recommandé (les IDs A1, A2, B, C des commits en viennent).
-- `BENCH.md` : méthode et chiffres des benchs ; `crates/ldap/examples/ldap_bench.rs` est le client de charge.
+- `BENCH.md` : méthode et chiffres des benchs ; les clients de charge sont `crates/ldap/examples/ldap_bench.rs` (LDAP) et `crates/scim/examples/scim_bench.rs` (SCIM).
 - `README.md` : exploitation (sous-commandes, config, santé, métriques). Lis seulement la section utile (`grep -n '^#' README.md`).
 
 ## Architecture
