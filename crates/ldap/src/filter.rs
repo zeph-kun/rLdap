@@ -140,10 +140,10 @@ fn substring_ci(val: &[u8], initial: Option<&str>, any: &[String], final_: Optio
 /// leurs clés de filtre pré-minusculeées une bonne fois pour toutes.
 /// Construit UNE FOIS par recherche via [`prepare`].
 pub struct PreparedFilter {
-    node: Node,
+    pub(crate) node: Node,
 }
 
-enum Node {
+pub(crate) enum Node {
     And(Vec<PreparedFilter>),
     Or(Vec<PreparedFilter>),
     Not(Box<PreparedFilter>),

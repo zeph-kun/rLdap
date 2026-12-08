@@ -335,3 +335,17 @@ Décisions tranchées par l'utilisateur le 2026-12-07 (« l'annuaire le plus opt
 ### Objectif de performance (2026-12-07)
 
 Plus rapide qu'OpenDJ sur **tous** les chemins de lecture réalistes, mesurés avec groupes réalistes et filtres composés depuis le suffixe (tableau de docs/REVUE-PRODUCTION.md) ; aucune lecture LDAP/SCIM ne dépend de PostgreSQL ; une écriture ne bloque jamais les lectures.
+
+### Index d'entrées LDAP (P0, 2026-12-08)
+
+- La vue LDAP sert les utilisateurs et les groupes depuis des entrées
+  précalculées, tenues par le cache du Core (`CacheObserver`). Un adapter
+  sans index RAM (`PgDirectory`) est parcouru comme avant, avec le même
+  résultat.
+- Indexés en égalité et en préfixe : `uid`, `cn`, `mail`, `memberOf`,
+  `entryUUID`, `uidNumber`, `gidNumber`, `employeeNumber` (utilisateurs) ;
+  `cn`, `member`, `entryUUID`, `gidNumber` (groupes). `objectClass` écarte
+  une branche entière. Tout autre filtre parcourt les entrées.
+- Une écriture en attente de PostgreSQL ne retarde aucune recherche LDAP
+  (les lectures SCIM, elles, attendent encore).
+- Coût : environ 3,4 Kio de plus par utilisateur (BENCH.md).

@@ -4,7 +4,7 @@
 //! Aucun secret ne sort jamais : ni `userPassword`, ni un hash, ni rien
 //! qui ne figure dans le mapping (invariant sécurité SPEC.md).
 
-use crate::dn::Dn;
+use crate::dn::{Dn, escape_rdn_value};
 use ldap_scim_core::directory::Directory;
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::model::{Group, PosixAccount, User};
@@ -256,6 +256,49 @@ pub async fn user_entry_with_posix(
     user: &User,
     posix: Option<PosixAccount>,
 ) -> Result<LdapEntry, DirectoryError> {
+    // manager = DN de l'utilisateur référencé (résolu via le Core).
+    let manager = match user.enterprise.as_ref().and_then(|e| e.manager.as_ref()) {
+        Some(manager) => dir.get_user(manager.value).await?.map(|m| m.user_name),
+        None => None,
+    };
+    let groups: Vec<&str> = user
+        .groups
+        .iter()
+        .filter_map(|g| g.display.as_deref())
+        .collect();
+    Ok(build_user_entry(
+        base,
+        user,
+        posix.as_ref(),
+        &groups,
+        manager.as_deref(),
+    ))
+}
+
+/// DN rendus des enfants d'une OU : le suffixe n'est rendu qu'une fois
+/// pour les milliers de `member` / `memberOf` d'une entrée.
+fn child_dns<'a>(
+    base: &Dn,
+    ou: &str,
+    attr: &str,
+    names: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let suffix = base.child("ou", ou).to_string();
+    names
+        .map(|name| format!("{attr}={},{suffix}", escape_rdn_value(name)))
+        .collect()
+}
+
+/// Mapping SPEC.md d'un utilisateur, tout étant déjà résolu : les noms de
+/// ses groupes (dans l'ordre de `memberOf`) et celui de son manager
+/// (`None` s'il n'existe pas). `user.groups` n'est pas lu.
+pub(crate) fn build_user_entry(
+    base: &Dn,
+    user: &User,
+    posix: Option<&PosixAccount>,
+    group_names: &[&str],
+    manager_name: Option<&str>,
+) -> LdapEntry {
     let mut attrs = vec![
         user_attr("objectClass", ["inetOrgPerson", "posixAccount"]),
         user_attr("uid", [user.user_name.clone()]),
@@ -296,30 +339,19 @@ pub async fn user_entry_with_posix(
         if let Some(department) = &enterprise.department {
             attrs.push(user_attr("departmentNumber", [department.clone()]));
         }
-        if let Some(manager) = &enterprise.manager {
-            // manager = DN de l'utilisateur référencé (résolu via le Core).
-            if let Some(mgr) = dir.get_user(manager.value).await? {
-                attrs.push(user_attr(
-                    "manager",
-                    [Dn::user(&mgr.user_name, base).to_string()],
-                ));
-            }
+        if let Some(manager) = manager_name {
+            attrs.push(user_attr("manager", [Dn::user(manager, base).to_string()]));
         }
     }
 
     // memberOf : DN des groupes (affiliation dérivée, lecture seule).
-    let member_of: Vec<String> = user
-        .groups
-        .iter()
-        .filter_map(|g| g.display.as_ref())
-        .map(|display| Dn::group(display, base).to_string())
-        .collect();
-    if !member_of.is_empty() {
-        attrs.push(user_attr("memberOf", member_of));
+    if !group_names.is_empty() {
+        let dns = child_dns(base, "groups", "cn", group_names.iter().copied());
+        attrs.push(user_attr("memberOf", dns));
     }
 
     // Attributs POSIX persistés (attribués par le Core, stables).
-    if let Some(posix) = &posix {
+    if let Some(posix) = posix {
         attrs.push(user_attr("uidNumber", [posix.uid_number.to_string()]));
         attrs.push(user_attr("gidNumber", [posix.gid_number.to_string()]));
         if let Some(home) = &posix.home_directory {
@@ -334,10 +366,10 @@ pub async fn user_entry_with_posix(
         attrs.push(op_attr("pwdAccountLockedTime", [LOCKED_TIME]));
     }
 
-    Ok(LdapEntry {
+    LdapEntry {
         dn: Dn::user(&user.user_name, base),
         attrs,
-    })
+    }
 }
 
 /// Entrée d'un groupe : `groupOfNames` + `posixGroup` auxiliaire (D3,
@@ -360,6 +392,34 @@ pub async fn group_entry_with_gid(
     group: &Group,
     gid: Option<i64>,
 ) -> Result<LdapEntry, DirectoryError> {
+    // Group.members[].display porte le userName attribué par le Core ;
+    // résolution par id en secours.
+    let mut names: Vec<String> = Vec::with_capacity(group.members.len());
+    for member in &group.members {
+        match &member.display {
+            Some(name) => names.push(name.clone()),
+            None => {
+                if let Some(user) = dir.get_user(member.value).await? {
+                    names.push(user.user_name);
+                }
+            }
+        }
+    }
+    Ok(build_group_entry(
+        base,
+        group,
+        gid,
+        names.iter().map(String::as_str),
+    ))
+}
+
+/// Mapping SPEC.md d'un groupe, les `userName` des membres étant résolus.
+pub(crate) fn build_group_entry<'a>(
+    base: &Dn,
+    group: &Group,
+    gid: Option<i64>,
+    member_names: impl Iterator<Item = &'a str>,
+) -> LdapEntry {
     let mut attrs = vec![
         user_attr("objectClass", ["groupOfNames", "posixGroup"]),
         user_attr("cn", [group.display_name.clone()]),
@@ -368,32 +428,23 @@ pub async fn group_entry_with_gid(
         attrs.push(user_attr("gidNumber", [gid.to_string()]));
     }
 
-    // member = DN complets des membres (Group.members[].display porte le
-    // userName attribué par le Core ; résolution par id en secours).
-    let mut members: Vec<String> = Vec::new();
-    for member in &group.members {
-        let name = match &member.display {
-            Some(name) => name.clone(),
-            None => dir
-                .get_user(member.value)
-                .await?
-                .map(|u| u.user_name)
-                .unwrap_or_default(),
-        };
-        if !name.is_empty() {
-            members.push(Dn::user(&name, base).to_string());
-        }
-    }
+    // member = DN complets des membres.
+    let members = child_dns(
+        base,
+        "people",
+        "uid",
+        member_names.filter(|n| !n.is_empty()),
+    );
     if !members.is_empty() {
         attrs.push(user_attr("member", members));
     }
 
     attrs.push(op_attr("entryUUID", [group.id.to_string()]));
 
-    Ok(LdapEntry {
+    LdapEntry {
         dn: Dn::group(&group.display_name, base),
         attrs,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +464,31 @@ mod tests {
 
     fn names(attrs: &[LdapPartialAttribute]) -> Vec<String> {
         attrs.iter().map(|a| a.atype.clone()).collect()
+    }
+
+    /// Les DN rendus en lot sont ceux du newtype [`Dn`], échappements
+    /// compris.
+    #[test]
+    fn child_dns_rend_comme_dn() {
+        let base = Dn::parse("dc=example,dc=org").unwrap();
+        for name in [
+            "alice",
+            "a,b+c",
+            " espace ",
+            "#diese",
+            "q\"uote\\",
+            "<x>;",
+            "é",
+        ] {
+            assert_eq!(
+                child_dns(&base, "people", "uid", [name].into_iter()),
+                [Dn::user(name, &base).to_string()]
+            );
+            assert_eq!(
+                child_dns(&base, "groups", "cn", [name].into_iter()),
+                [Dn::group(name, &base).to_string()]
+            );
+        }
     }
 
     /// Sélection d'attributs : sémantique épinglée (la réécriture sans

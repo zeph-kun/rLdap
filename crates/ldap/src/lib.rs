@@ -29,6 +29,8 @@ pub mod config;
 pub mod dn;
 pub mod entry;
 pub mod filter;
+// P0 : entrées précalculées, index et planificateur de recherche.
+mod index;
 // A3/P1 : verrouillage du bind — état RAM par compte normalisé et par
 // source (le chemin search n'en dépend pas).
 mod bind_lockout;

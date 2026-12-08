@@ -1095,6 +1095,7 @@ dependencies = [
  "ldap3",
  "ldap3_proto",
  "ldap_scim_core",
+ "rand 0.9.5",
  "rcgen",
  "rustls",
  "serde_json",

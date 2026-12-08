@@ -4,10 +4,12 @@
 //! ni SQL, ni PostgreSQL, ni le hachage des mots de passe. Deux adapters
 //! l'implémentent : PostgreSQL (production) et en mémoire (tests).
 
+use crate::cache::CacheObserver;
 use crate::error::DirectoryError;
 use crate::filter::ScimFilter;
 use crate::model::{Group, GroupInput, PatchOp, PosixAccount, User, UserInput};
 use async_trait::async_trait;
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub use crate::pg::PgDirectory;
@@ -173,6 +175,15 @@ pub trait Directory: Send + Sync {
         _password: &str,
     ) -> Result<Option<User>, DirectoryError> {
         Err(DirectoryError::Invalid("non implémenté".into()))
+    }
+
+    // --- P0 : index dérivés des vues ----------------------------------------
+
+    /// Abonne un index dérivé à l'index RAM de l'adapter et renvoie
+    /// l'observateur effectivement abonné sous sa clé. `None` : l'adapter
+    /// n'a pas d'index RAM, la vue parcourt alors l'annuaire.
+    async fn observe(&self, _observer: Arc<dyn CacheObserver>) -> Option<Arc<dyn CacheObserver>> {
+        None
     }
 
     // --- M6 : audit -------------------------------------------------------

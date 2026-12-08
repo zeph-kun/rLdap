@@ -68,6 +68,15 @@
 //! pendant un swap de pointeurs, et un resync toutes les 5 minutes est
 //! invisible dans un bench de 10 s.
 //!
+//! # Observateurs (index dérivés des vues)
+//!
+//! Une vue peut tenir un index dérivé du cache ([`CacheObserver`], par
+//! exemple les entrées LDAP précalculées). Chaque mutation note les
+//! ressources dont l'APPARENCE a pu changer ([`Dirty`]) — l'entrée écrite
+//! et ses voisines (renommer un utilisateur change le `member` de ses
+//! groupes) — et l'observateur les relit dans la [`CacheView`], sous le
+//! même verrou d'écriture : l'index suit le cache sans fenêtre.
+//!
 //! # Ordre des listes (équivalence pg exacte)
 //!
 //! Les listes non filtrées doivent être EXACTEMENT équivalentes à celles
@@ -92,7 +101,9 @@ use crate::pg::PgDirectory;
 use serde::Deserialize;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
-use std::collections::{BTreeMap, HashMap};
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -141,6 +152,89 @@ struct State {
     /// Index inverse d'appartenance : user → groupes dont il est membre.
     /// Source de vérité des `User.groups` dérivés.
     memberships: HashMap<Uuid, Vec<Uuid>>,
+    /// Index inverse d'encadrement : manager → personnes encadrées (leur
+    /// apparence dépend de son nom).
+    reports: HashMap<Uuid, HashSet<Uuid>>,
+    /// Ressources touchées par la mutation en cours, pour les
+    /// observateurs ; vidé à la fin de chaque mutation.
+    dirty: Dirty,
+}
+
+/// Ressources dont l'apparence a pu changer lors d'une mutation : à relire
+/// dans la [`CacheView`] (absente de la vue = supprimée).
+#[derive(Debug, Default)]
+pub struct Dirty {
+    pub users: HashSet<Uuid>,
+    pub groups: HashSet<Uuid>,
+}
+
+impl Dirty {
+    fn is_empty(&self) -> bool {
+        self.users.is_empty() && self.groups.is_empty()
+    }
+}
+
+/// Lecture seule du cache, offerte aux observateurs.
+#[derive(Clone, Copy)]
+pub struct CacheView<'a> {
+    state: &'a State,
+}
+
+impl<'a> CacheView<'a> {
+    pub fn user_ids(self) -> impl Iterator<Item = Uuid> + 'a {
+        self.state.users.keys().copied()
+    }
+
+    pub fn group_ids(self) -> impl Iterator<Item = Uuid> + 'a {
+        self.state.groups.keys().copied()
+    }
+
+    /// Utilisateur et attributs POSIX. `User.groups` est VIDE : voir
+    /// [`CacheView::group_names_of`].
+    pub fn user(self, id: Uuid) -> Option<(&'a User, Option<&'a PosixAccount>)> {
+        self.state
+            .users
+            .get(&id)
+            .map(|c| (&c.user, c.posix.as_ref()))
+    }
+
+    /// Groupe (membres compris) et `gidNumber`.
+    pub fn group(self, id: Uuid) -> Option<(&'a Group, Option<i64>)> {
+        self.state.groups.get(&id).map(|c| (&c.group, c.gid))
+    }
+
+    /// `displayName` des groupes d'un utilisateur, dans l'ordre de
+    /// `User.groups`.
+    pub fn group_names_of(self, user: Uuid) -> Vec<&'a str> {
+        let mut names: Vec<&str> = self
+            .state
+            .memberships
+            .get(&user)
+            .into_iter()
+            .flatten()
+            .filter_map(|gid| self.state.groups.get(gid))
+            .map(|c| c.group.display_name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+}
+
+/// Index dérivé du cache, tenu par une vue (voir l'en-tête du module).
+///
+/// Les deux méthodes sont appelées sans qu'aucune écriture du cache puisse
+/// s'intercaler. Elles ne doivent ni bloquer ni rappeler l'annuaire.
+pub trait CacheObserver: Any + Send + Sync {
+    /// Identité de l'index : deux abonnements de même clé partagent le
+    /// premier observateur (deux listeners, un seul index).
+    fn key(&self) -> String;
+
+    /// État complet (abonnement, rechargement) : construit sans publier ;
+    /// la fermeture renvoyée publie.
+    fn prepare(&self, view: CacheView<'_>) -> Box<dyn FnOnce() + Send + '_>;
+
+    /// Mise à jour ciblée après une mutation.
+    fn apply(&self, view: CacheView<'_>, dirty: &Dirty);
 }
 
 /// Aperçu d'un groupe avant une écriture (delta des membres, renommage).
@@ -196,6 +290,9 @@ impl State {
     /// courant (le retrait des anciennes clés en cas de renommage
     /// incombe à l'appelant, qui connaît l'ancien nom).
     fn put_user(&mut self, mut user: User, posix: Option<PosixAccount>) {
+        if let Some(manager) = manager_of(&user) {
+            self.reports.entry(manager).or_default().insert(user.id);
+        }
         self.uid_index
             .insert(user.user_name.to_lowercase(), user.id);
         self.user_order.insert(user.user_name.clone(), user.id);
@@ -208,21 +305,57 @@ impl State {
     /// groupes contenant l'utilisateur). UN code path partagé par le
     /// write-through local et la synchronisation inter-instances.
     fn upsert_user(&mut self, user: User, posix: Option<PosixAccount>) {
-        if let Some(cached) = self.users.get(&user.id) {
-            let old = cached.user.user_name.clone();
-            if old != user.user_name {
-                self.drop_user_name(&old);
-                self.refresh_member(user.id, &user.user_name);
+        let id = user.id;
+        let old = self
+            .users
+            .get(&id)
+            .map(|c| (c.user.user_name.clone(), manager_of(&c.user)));
+        let renamed = old.as_ref().is_none_or(|(name, _)| *name != user.user_name);
+        if let Some((name, manager)) = old {
+            if renamed {
+                self.drop_user_name(&name);
+                self.refresh_member(id, &user.user_name);
             }
+            self.drop_report(manager, id);
+        }
+        self.dirty.users.insert(id);
+        if renamed {
+            self.mark_neighbours(id);
         }
         self.put_user(user, posix);
+    }
+
+    /// Les entrées qui affichent le nom de cet utilisateur : ses groupes
+    /// et les personnes qu'il encadre.
+    fn mark_neighbours(&mut self, id: Uuid) {
+        if let Some(gids) = self.memberships.get(&id) {
+            self.dirty.groups.extend(gids.iter().copied());
+        }
+        if let Some(ids) = self.reports.get(&id) {
+            self.dirty.users.extend(ids.iter().copied());
+        }
+    }
+
+    fn drop_report(&mut self, manager: Option<Uuid>, report: Uuid) {
+        let Some(manager) = manager else {
+            return;
+        };
+        if let Some(ids) = self.reports.get_mut(&manager) {
+            ids.remove(&report);
+            if ids.is_empty() {
+                self.reports.remove(&manager);
+            }
+        }
     }
 
     /// Retire un utilisateur de TOUT l'état : entrée, index userName,
     /// index inverse, et `MemberRef` dans chaque groupe le contenant
     /// (l'ordre des membres restants est préservé).
     fn remove_user(&mut self, id: Uuid) {
+        self.dirty.users.insert(id);
+        self.mark_neighbours(id);
         if let Some(cached) = self.users.remove(&id) {
+            self.drop_report(manager_of(&cached.user), id);
             let name = cached.user.user_name.clone();
             self.uid_index.remove(&name.to_lowercase());
             self.user_order.remove(&name);
@@ -265,6 +398,10 @@ impl State {
 
     /// Stocke un groupe créé : index d'ordre + index inverse.
     fn put_group(&mut self, group: Group, gid: Option<i64>) {
+        self.dirty.groups.insert(group.id);
+        self.dirty
+            .users
+            .extend(group.members.iter().map(|m| m.value));
         for m in &group.members {
             self.memberships.entry(m.value).or_default().push(group.id);
         }
@@ -299,20 +436,25 @@ impl State {
     /// des membres (ajouts, retraits), l'index d'ordre suit le renommage.
     /// `old` vaut `None` si le groupe n'était pas en RAM.
     fn swap_group(&mut self, old: Option<GroupSnapshot>, group: Group, gid: Option<i64>) {
-        let old_members: Vec<Uuid> = old
+        // Ensembles : un `Vec::contains` en boucle coûterait O(n × m)
+        // sous le verrou pour un groupe de 100 000 membres.
+        let old_members: HashSet<Uuid> = old
             .as_ref()
-            .map(|s| s.member_ids.clone())
+            .map(|s| s.member_ids.iter().copied().collect())
             .unwrap_or_default();
-        let new_members: Vec<Uuid> = group.members.iter().map(|m| m.value).collect();
-        for uid in &old_members {
-            if !new_members.contains(uid) {
-                self.remove_membership(*uid, group.id);
-            }
+        let new_members: HashSet<Uuid> = group.members.iter().map(|m| m.value).collect();
+        for uid in old_members.difference(&new_members) {
+            self.remove_membership(*uid, group.id);
+            self.dirty.users.insert(*uid);
         }
-        for uid in &new_members {
-            if !old_members.contains(uid) {
-                self.memberships.entry(*uid).or_default().push(group.id);
-            }
+        for uid in new_members.difference(&old_members) {
+            self.memberships.entry(*uid).or_default().push(group.id);
+            self.dirty.users.insert(*uid);
+        }
+        self.dirty.groups.insert(group.id);
+        // Renommage : le `memberOf` de TOUS les membres change.
+        if old.as_ref().map(|s| s.display_name.as_str()) != Some(group.display_name.as_str()) {
+            self.dirty.users.extend(new_members.iter().copied());
         }
         if old.as_ref().map(|s| s.display_name.as_str()) != Some(group.display_name.as_str()) {
             if let Some(s) = &old {
@@ -331,7 +473,9 @@ impl State {
     /// Retire un groupe supprimé : entrée, index d'ordre, index inverse
     /// de tous les anciens membres.
     fn remove_group(&mut self, id: Uuid, old: Option<GroupSnapshot>) {
+        self.dirty.groups.insert(id);
         if let Some(s) = old {
+            self.dirty.users.extend(s.member_ids.iter().copied());
             for uid in &s.member_ids {
                 self.remove_membership(*uid, id);
             }
@@ -343,9 +487,62 @@ impl State {
     }
 }
 
+fn manager_of(user: &User) -> Option<Uuid> {
+    user.enterprise
+        .as_ref()
+        .and_then(|e| e.manager.as_ref())
+        .map(|m| m.value)
+}
+
+type Observers = std::sync::RwLock<Vec<Arc<dyn CacheObserver>>>;
+
 struct Inner {
     pg: PgDirectory,
     state: tokio::sync::RwLock<State>,
+    /// Abonnements : modifiés seulement sous le verrou écriture de
+    /// `state`.
+    observers: Observers,
+}
+
+impl Inner {
+    fn observers(&self) -> Vec<Arc<dyn CacheObserver>> {
+        self.observers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Verrou écriture qui prévient les observateurs en se relâchant : aucune
+/// mutation ne peut l'oublier.
+struct Mutation<'a> {
+    state: tokio::sync::RwLockWriteGuard<'a, State>,
+    inner: &'a Inner,
+}
+
+impl Deref for Mutation<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for Mutation<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Mutation<'_> {
+    fn drop(&mut self) {
+        let dirty = std::mem::take(&mut self.state.dirty);
+        if dirty.is_empty() {
+            return;
+        }
+        for observer in self.inner.observers() {
+            observer.apply(CacheView { state: &self.state }, &dirty);
+        }
+    }
 }
 
 /// [`Directory`] avec index RAM : lectures servies depuis la mémoire,
@@ -384,6 +581,7 @@ impl CachedDirectory {
             inner: Arc::new(Inner {
                 pg,
                 state: tokio::sync::RwLock::new(state),
+                observers: Observers::default(),
             }),
         })
     }
@@ -394,8 +592,33 @@ impl CachedDirectory {
     /// rafraîchissement après une modification SQL directe.
     pub async fn reload(&self) -> Result<(), DirectoryError> {
         let state = Self::load_state(&self.inner.pg).await?;
-        *self.inner.state.write().await = state;
+        // Les index dérivés se construisent HORS verrou, comme l'état.
+        let observers = self.inner.observers();
+        let late;
+        let mut publish: Vec<_> = observers
+            .iter()
+            .map(|o| o.prepare(CacheView { state: &state }))
+            .collect();
+        let mut current = self.inner.state.write().await;
+        // Abonné pendant la construction : le rattraper sous le verrou.
+        late = self.inner.observers();
+        for observer in late.iter().skip(observers.len()) {
+            publish.push(observer.prepare(CacheView { state: &state }));
+        }
+        let previous = std::mem::replace(&mut *current, state);
+        for commit in publish {
+            commit();
+        }
+        drop(current);
+        drop(previous);
         Ok(())
+    }
+
+    async fn mutate(&self) -> Mutation<'_> {
+        Mutation {
+            state: self.inner.state.write().await,
+            inner: &self.inner,
+        }
     }
 
     /// Snapshot complet de la base vers un `State` frais : groupes d'abord
@@ -407,34 +630,18 @@ impl CachedDirectory {
         let ids: Vec<Uuid> = groups.items.iter().map(|g| g.id).collect();
         let gids = pg.get_group_gid_numbers(&ids).await?;
         for group in groups.items {
-            for m in &group.members {
-                state.memberships.entry(m.value).or_default().push(group.id);
-            }
             let gid = gids.get(&group.id).copied();
-            state
-                .group_order
-                .insert(group.display_name.clone(), group.id);
-            state.groups.insert(group.id, CachedGroup { group, gid });
+            state.put_group(group, gid);
         }
 
         let users = pg.list_users(PageReq::new(1, i64::MAX)).await?;
         let ids: Vec<Uuid> = users.items.iter().map(|u| u.id).collect();
         let posix = pg.get_posix_accounts(&ids).await?;
-        for mut user in users.items {
+        for user in users.items {
             let cached_posix = posix.get(&user.id).cloned();
-            user.groups = Vec::new();
-            state
-                .uid_index
-                .insert(user.user_name.to_lowercase(), user.id);
-            state.user_order.insert(user.user_name.clone(), user.id);
-            state.users.insert(
-                user.id,
-                CachedUser {
-                    user,
-                    posix: cached_posix,
-                },
-            );
+            state.put_user(user, cached_posix);
         }
+        state.dirty = Dirty::default();
         Ok(state)
     }
 }
@@ -549,6 +756,24 @@ impl Directory for CachedDirectory {
             .collect())
     }
 
+    /// Abonne un index dérivé (voir [`CacheObserver`]). Il est construit
+    /// ici, sous le verrou écriture : à l'ouverture d'une vue, pas en
+    /// charge.
+    async fn observe(&self, observer: Arc<dyn CacheObserver>) -> Option<Arc<dyn CacheObserver>> {
+        let state = self.inner.state.write().await;
+        let key = observer.key();
+        if let Some(known) = self.inner.observers().into_iter().find(|o| o.key() == key) {
+            return Some(known);
+        }
+        observer.prepare(CacheView { state: &state })();
+        self.inner
+            .observers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::clone(&observer));
+        Some(observer)
+    }
+
     // -------------------------------------------------- délégations pures
     // Filtrage composé : le planner PostgreSQL garde l'avantage (index
     // composites) ; binds : le hash reste en base et argon2 domine le
@@ -659,15 +884,15 @@ impl Directory for CachedDirectory {
     // l'ordre de commit. En cas d'erreur pg, la RAM est intacte.
 
     async fn create_user(&self, input: UserInput) -> Result<User, DirectoryError> {
-        let mut state = self.inner.state.write().await;
+        let mut state = self.mutate().await;
         let user = self.inner.pg.create_user(input).await?;
         let posix = self.inner.pg.get_posix_account(user.id).await?;
-        state.put_user(user.clone(), posix);
+        state.upsert_user(user.clone(), posix);
         Ok(user)
     }
 
     async fn replace_user(&self, id: Uuid, input: UserInput) -> Result<User, DirectoryError> {
-        let mut state = self.inner.state.write().await;
+        let mut state = self.mutate().await;
         let user = self.inner.pg.replace_user(id, input).await?;
         let posix = self.inner.pg.get_posix_account(id).await?;
         // Renommage, index et MemberRef : code path unique d'upsert.
@@ -676,7 +901,7 @@ impl Directory for CachedDirectory {
     }
 
     async fn patch_user(&self, id: Uuid, ops: Vec<PatchOp>) -> Result<User, DirectoryError> {
-        let mut state = self.inner.state.write().await;
+        let mut state = self.mutate().await;
         let user = self.inner.pg.patch_user(id, ops).await?;
         let posix = self.inner.pg.get_posix_account(id).await?;
         state.upsert_user(user.clone(), posix);
@@ -684,14 +909,14 @@ impl Directory for CachedDirectory {
     }
 
     async fn delete_user(&self, id: Uuid) -> Result<(), DirectoryError> {
-        let mut state = self.inner.state.write().await;
+        let mut state = self.mutate().await;
         self.inner.pg.delete_user(id).await?;
         state.remove_user(id);
         Ok(())
     }
 
     async fn create_group(&self, input: GroupInput) -> Result<Group, DirectoryError> {
-        let mut state = self.inner.state.write().await;
+        let mut state = self.mutate().await;
         let group = self.inner.pg.create_group(input).await?;
         let gid = self.inner.pg.get_group_gid_number(group.id).await?;
         state.put_group(group.clone(), gid);
@@ -699,7 +924,7 @@ impl Directory for CachedDirectory {
     }
 
     async fn replace_group(&self, id: Uuid, input: GroupInput) -> Result<Group, DirectoryError> {
-        let mut state = self.inner.state.write().await;
+        let mut state = self.mutate().await;
         let old = state.snapshot_group(id);
         let group = self.inner.pg.replace_group(id, input).await?;
         // gidNumber : attribué à la création et stable (invariant) — on
@@ -714,7 +939,7 @@ impl Directory for CachedDirectory {
     }
 
     async fn patch_group(&self, id: Uuid, ops: Vec<PatchOp>) -> Result<Group, DirectoryError> {
-        let mut state = self.inner.state.write().await;
+        let mut state = self.mutate().await;
         let old = state.snapshot_group(id);
         let group = self.inner.pg.patch_group(id, ops).await?;
         let gid = match &old {
@@ -726,7 +951,7 @@ impl Directory for CachedDirectory {
     }
 
     async fn delete_group(&self, id: Uuid) -> Result<(), DirectoryError> {
-        let mut state = self.inner.state.write().await;
+        let mut state = self.mutate().await;
         let old = state.snapshot_group(id);
         self.inner.pg.delete_group(id).await?;
         state.remove_group(id, old);
@@ -917,7 +1142,7 @@ impl CachedDirectory {
                 let user = self.inner.pg.get_user(event.id).await?;
                 let posix = self.inner.pg.get_posix_account(event.id).await?;
                 // Verrou seulement pour la mutation en mémoire.
-                let mut state = self.inner.state.write().await;
+                let mut state = self.mutate().await;
                 match user {
                     Some(user) => {
                         // Garde anti-régression : si une version plus
@@ -940,7 +1165,7 @@ impl CachedDirectory {
             }
             ("user", "delete") => {
                 // Pas de lecture pg : la suppression est idempotente.
-                let mut state = self.inner.state.write().await;
+                let mut state = self.mutate().await;
                 state.remove_user(event.id);
                 Ok(())
             }
@@ -948,7 +1173,7 @@ impl CachedDirectory {
                 // Relectures pg AVANT le verrou.
                 let group = self.inner.pg.get_group(event.id).await?;
                 let gid = self.inner.pg.get_group_gid_number(event.id).await?;
-                let mut state = self.inner.state.write().await;
+                let mut state = self.mutate().await;
                 match group {
                     Some(group) => {
                         if let Some(cached) = state.groups.get(&group.id)
@@ -967,7 +1192,7 @@ impl CachedDirectory {
                 Ok(())
             }
             ("group", "delete") => {
-                let mut state = self.inner.state.write().await;
+                let mut state = self.mutate().await;
                 let old = state.snapshot_group(event.id);
                 state.remove_group(event.id, old);
                 Ok(())

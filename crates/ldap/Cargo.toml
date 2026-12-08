@@ -35,3 +35,5 @@ serde_json = { workspace = true }
 async-trait = { workspace = true }
 # M6 : certificat auto-signé pour les tests LDAPS (dev uniquement).
 rcgen = "0.13"
+# P0 : tirage des annuaires et filtres du test de propriété.
+rand = { workspace = true }

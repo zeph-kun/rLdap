@@ -196,12 +196,48 @@ de CPU, ~73 ms à 10 en parallèle : la mémoire sature avant les cœurs.
 
 Recherches seules : 60 000/s avant comme après.
 
+## Index d'entrées et planificateur (2026-12-08, P0)
+
+Jeu de docs/REVUE-PRODUCTION.md (10 000 utilisateurs, `all-staff` de 10 000
+membres), 8 clients, 5 s, même machine et même jour, client sur la machine
+du serveur (load 4 à 9). Attribut demandé : `uid` (lignes 1 à 6), `cn`
+(7 et 8).
+
+| # | Recherche | Base | Avant | Après | p99 après |
+|---|---|---|---|---|---|
+| 1 | `(uid=X)` | people | 132 957 | **164 825** | 0,13 ms |
+| 2 | `(uid=X)` | suffixe | 296 | **119 788** | 0,16 ms |
+| 3 | `(uid=nobody)` | suffixe | 308 | **140 084** | 0,14 ms |
+| 4 | `(&(objectClass=inetOrgPerson)(uid=X))` | people | 102 | **99 772** | 0,23 ms |
+| 5 | idem | suffixe | 94 | **110 695** | 0,19 ms |
+| 6 | `(mail=X)` | suffixe | 102 | **116 837** | 0,18 ms |
+| 7 | `(cn=team42)` | suffixe | 126 | **122 132** | 0,16 ms |
+| 8 | `(&(objectClass=groupOfNames)(member=…))` | suffixe | 100 | **106 735** | 0,17 ms |
+
+Ce que l'index ne sert pas : un attribut non indexé parcourt les entrées
+(`(sn=User42)` : 2 400/s) et renvoyer les 10 000 `member` d'`all-staff`
+coûte leur encodage (1 060/s). OpenDJ n'a pas été rejoué sur ce jeu.
+
+À 100 000 utilisateurs, avec `all-staff` de 100 000 membres :
+
+| | Avant | Après |
+|---|---|---|
+| Mémoire résidente au repos | 175 Mio | **513 Mio** |
+| Démarrage jusqu'à l'écoute LDAP | 1,9 s | 2,0 à 2,3 s |
+| `PATCH` d'un membre d'`all-staff` (médiane) | 4 250 ms | 250 ms |
+| Renommage d'un membre d'`all-staff` (médiane) | 9 ms | 65 ms |
+| Latence LDAP max pendant ces écritures | non mesurée | 6 ms |
+
+Reproduire une ligne :
+`ldap_bench --mode search --workers 8 --duration 5 --warmup 2 --users benchuser:10000 --base dc=example,dc=org --filter '(&(objectClass=inetOrgPerson)(uid={u}))' …`
+
 ## Limites
 
 - L'index RAM vit dans le processus : un redémarrage recharge tout
   (eager, ~100 ms pour 10 000 entrées) ; la cohérence suppose que
   TOUTES les écritures passent par ce processus (vrai pour ce produit :
   LDAP est en lecture seule, SCIM est la seule voie d'écriture).
-- `list_users_filtered` délègue au SQL sauf le préfixe `userName sw`
-  (plage B-tree) : les filtres composés gardent le planner PostgreSQL.
+- Vue SCIM : `list_users_filtered` délègue au SQL sauf le préfixe
+  `userName sw` (plage B-tree). La vue LDAP, elle, répond depuis son
+  index d'entrées.
 - Le bind délègue (le hash argon2 reste en base ; aucun secret en RAM).

@@ -25,6 +25,7 @@ use crate::config::{LdapConfig, TlsConfig};
 use crate::dn::{Dn, Target, constant_time_eq};
 use crate::entry::{self, LdapEntry};
 use crate::filter;
+use crate::index::{EntryIndex, Kind};
 use crate::metrics::{LdapMetrics, OpKind};
 use bytes::BytesMut;
 use futures::StreamExt;
@@ -42,6 +43,7 @@ use ldap3_proto::proto::{
     LdapSearchRequest, LdapSearchResultEntry, LdapSearchScope,
 };
 use ldap3_proto::simple::DisconnectionNotice;
+use std::any::Any;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -72,11 +74,11 @@ const PAGE_SIZE: i64 = 500;
 /// Le matching se fait sur la référence, seul un match clone (le clone
 /// part vers le fil, où `select` recopie de toute façon).
 struct StaticEntries {
-    root_dse: LdapEntry,
-    base: LdapEntry,
-    people: LdapEntry,
-    groups: LdapEntry,
-    subschema: LdapEntry,
+    root_dse: Arc<LdapEntry>,
+    base: Arc<LdapEntry>,
+    people: Arc<LdapEntry>,
+    groups: Arc<LdapEntry>,
+    subschema: Arc<LdapEntry>,
 }
 
 /// État partagé : le seam du Core + la configuration. Les DN de la config
@@ -94,6 +96,9 @@ pub struct App {
     /// Root DSE, base, ou=people, ou=groups : immuables, servies par
     /// clone depuis la mémoire (M7).
     entries: StaticEntries,
+    /// P0 : entrées précalculées et indexées, quand l'adapter du Core a un
+    /// index RAM ; sinon la recherche parcourt le [`Directory`].
+    index: Option<Arc<EntryIndex>>,
     /// A3/P1 : compteurs d'échecs par compte normalisé et par source
     /// (fenêtre glissante, verrouillage). Partagé par toutes les
     /// sessions ; protège le CPU (aucun argon2 pendant le verrou) et borne
@@ -154,11 +159,11 @@ impl App {
             );
         }
         let entries = StaticEntries {
-            root_dse: entry::root_dse(&base),
-            base: entry::base_entry(&base),
-            people: entry::ou_entry("people", &base),
-            groups: entry::ou_entry("groups", &base),
-            subschema: entry::subschema_entry(&base),
+            root_dse: Arc::new(entry::root_dse(&base)),
+            base: Arc::new(entry::base_entry(&base)),
+            people: Arc::new(entry::ou_entry("people", &base)),
+            groups: Arc::new(entry::ou_entry("groups", &base)),
+            subschema: Arc::new(entry::subschema_entry(&base)),
         };
         let lockout = BindLockout::new(
             config.bind_lockout_max,
@@ -183,11 +188,23 @@ impl App {
             base,
             readonly,
             entries,
+            index: None,
             lockout,
             limits,
             active: AtomicUsize::new(0),
             busy_notice,
         })
+    }
+
+    /// P0 : abonne l'index d'entrées à l'annuaire, avant d'accepter des
+    /// connexions. Deux listeners sur la même base partagent le même.
+    async fn attach_index(&mut self) {
+        let index = Arc::new(EntryIndex::new(self.base.clone()));
+        self.index = self.directory.observe(index).await.and_then(|observer| {
+            (observer as Arc<dyn Any + Send + Sync>)
+                .downcast::<EntryIndex>()
+                .ok()
+        });
     }
 
     /// Le hook métriques, s'il est branché.
@@ -312,7 +329,9 @@ pub async fn serve_with_shutdown(
     let addr = listener.local_addr()?;
     tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute");
     let (shutdown, rx) = tokio::sync::watch::channel(false);
-    let app = Arc::new(App::new(directory, config)?);
+    let mut app = App::new(directory, config)?;
+    app.attach_index().await;
+    let app = Arc::new(app);
     let done = tokio::spawn(accept_loop(listener, app, rx));
     Ok(LdapServer {
         addr,
@@ -336,7 +355,9 @@ pub async fn serve_tls_with_shutdown(
     let addr = listener.local_addr()?;
     tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute (LDAPS)");
     let (shutdown, rx) = tokio::sync::watch::channel(false);
-    let app = Arc::new(App::new(directory, config)?);
+    let mut app = App::new(directory, config)?;
+    app.attach_index().await;
+    let app = Arc::new(app);
     let done = tokio::spawn(accept_loop_tls(listener, app, acceptor, rx));
     Ok(LdapServer {
         addr,
@@ -1541,29 +1562,18 @@ impl Session {
     /// détecter la troncature sans dépasser la limite).
     ///
     /// M7 : le filtre est PRÉPARÉ une fois ici (clés minusculeées une
-    /// bonne fois) et les entrées statiques sont matchées PAR RÉFÉRENCE
-    /// (clone uniquement si elles matchent).
+    /// bonne fois). Les entrées sont partagées (`Arc`), jamais recopiées.
     async fn collect(
         &self,
         req: &LdapSearchRequest,
         limit: usize,
-    ) -> Result<Vec<LdapEntry>, SearchError> {
+    ) -> Result<Vec<Arc<LdapEntry>>, SearchError> {
         let f = &req.filter;
         let prepared = filter::prepare(f);
-        let base = &self.app.base;
-        let mut out: Vec<LdapEntry> = Vec::new();
-        // Entrée dynamique (utilisateur, groupe) : construite, puis
-        // filtrée ; le filtre préparé ne re-travaille pas ses clés.
-        let push = |e: LdapEntry, out: &mut Vec<LdapEntry>| {
-            if prepared.matches(&e) {
-                out.push(e);
-            }
-        };
-        // Entrée statique : matchée par référence, clonée seulement si
-        // elle part sur le fil.
-        let push_static = |e: &LdapEntry, out: &mut Vec<LdapEntry>| {
+        let mut out: Vec<Arc<LdapEntry>> = Vec::new();
+        let push_static = |e: &Arc<LdapEntry>, out: &mut Vec<Arc<LdapEntry>>| {
             if prepared.matches(e) {
-                out.push(e.clone());
+                out.push(Arc::clone(e));
             }
         };
         let target = self.app.classify_request(&req.base);
@@ -1612,36 +1622,15 @@ impl Session {
                 Base | Subtree | Children => push_static(&self.app.entries.subschema, &mut out),
                 OneLevel => {}
             },
-            Target::User(user_name) => match req.scope {
-                // Un utilisateur n'a pas d'enfant : scope one = rien.
+            // Un utilisateur ou un groupe n'a pas d'enfant : scope one =
+            // rien.
+            Target::User(_) | Target::Group(_) => match req.scope {
                 OneLevel => {}
                 Base | Subtree | Children => {
-                    let Some(user) = self
-                        .app
-                        .directory
-                        .get_user_by_user_name(&user_name)
-                        .await
-                        .map_err(internal)?
-                    else {
+                    let Some(e) = self.entry_for_target(&target).await.map_err(internal)? else {
                         return Err((LdapResultCode::NoSuchObject, "base inexistante"));
                     };
-                    let e = entry::user_entry(&*self.app.directory, base, &user)
-                        .await
-                        .map_err(internal)?;
-                    push(e, &mut out);
-                }
-            },
-            Target::Group(display) => match req.scope {
-                OneLevel => {}
-                Base | Subtree | Children => {
-                    let Some(group) = self.group_by_display(&display).await.map_err(internal)?
-                    else {
-                        return Err((LdapResultCode::NoSuchObject, "base inexistante"));
-                    };
-                    let e = entry::group_entry(&*self.app.directory, base, &group)
-                        .await
-                        .map_err(internal)?;
-                    push(e, &mut out);
+                    push_static(&e, &mut out);
                 }
             },
             Target::Unknown => return Err((LdapResultCode::NoSuchObject, "base inexistante")),
@@ -1656,17 +1645,17 @@ impl Session {
         f: &LdapFilter,
         prepared: &filter::PreparedFilter,
         limit: usize,
-        out: &mut Vec<LdapEntry>,
+        out: &mut Vec<Arc<LdapEntry>>,
     ) -> Result<(), SearchError> {
         if prepared.matches(&self.app.entries.base) {
-            out.push(self.app.entries.base.clone());
+            out.push(Arc::clone(&self.app.entries.base));
         }
         for e in [&self.app.entries.people, &self.app.entries.groups] {
             if out.len() > limit {
                 return Ok(());
             }
             if prepared.matches(e) {
-                out.push(e.clone());
+                out.push(Arc::clone(e));
             }
         }
         if out.len() > limit {
@@ -1680,8 +1669,10 @@ impl Session {
         Ok(())
     }
 
-    /// Utilisateurs (paginés via le Core), entrées construites et filtrées
-    /// au fil de l'eau, arrêt dès `limit + 1` matchs. Le filtre préparé
+    /// Utilisateurs, arrêt dès `limit + 1` matchs. Avec un index (P0), le
+    /// planificateur répond ; le reste de cette fonction sert les adapters
+    /// sans index RAM : entrées construites et filtrées au fil de l'eau,
+    /// paginées via le Core. Le filtre préparé
     /// (clés minusculeées une fois) matche chaque entrée sans allocation
     /// sur le chemin ASCII.
     async fn collect_users(
@@ -1689,8 +1680,12 @@ impl Session {
         f: &LdapFilter,
         prepared: &filter::PreparedFilter,
         limit: usize,
-        out: &mut Vec<LdapEntry>,
+        out: &mut Vec<Arc<LdapEntry>>,
     ) -> Result<(), SearchError> {
+        if let Some(index) = &self.app.index {
+            index.search(Kind::User, prepared, limit, out).await;
+            return Ok(());
+        }
         // Chemin rapide : égalité sur un attribut indexé (`uid` via
         // get_user_by_user_name, `entryUUID` par id) — une requête au lieu
         // d'un parcours complet de l'annuaire.
@@ -1708,7 +1703,7 @@ impl Session {
                             .await
                             .map_err(internal)?;
                         if filter::matches(f, &e) {
-                            out.push(e);
+                            out.push(Arc::new(e));
                         }
                     }
                     return Ok(());
@@ -1722,7 +1717,7 @@ impl Session {
                             .await
                             .map_err(internal)?;
                         if filter::matches(f, &e) {
-                            out.push(e);
+                            out.push(Arc::new(e));
                         }
                     }
                     return Ok(());
@@ -1805,7 +1800,7 @@ impl Session {
                 .await
                 .map_err(internal)?;
                 if prepared.matches(&e) {
-                    out.push(e);
+                    out.push(Arc::new(e));
                     if out.len() > limit {
                         return Ok(());
                     }
@@ -1824,8 +1819,12 @@ impl Session {
         f: &LdapFilter,
         prepared: &filter::PreparedFilter,
         limit: usize,
-        out: &mut Vec<LdapEntry>,
+        out: &mut Vec<Arc<LdapEntry>>,
     ) -> Result<(), SearchError> {
+        if let Some(index) = &self.app.index {
+            index.search(Kind::Group, prepared, limit, out).await;
+            return Ok(());
+        }
         // Chemin rapide : égalité sur `cn` (displayName unique, RDN du
         // groupe) ou `entryUUID` (id) — une requête au lieu d'un parcours.
         if let LdapFilter::Equality(attr, value) = f {
@@ -1836,7 +1835,7 @@ impl Session {
                             .await
                             .map_err(internal)?;
                         if filter::matches(f, &e) {
-                            out.push(e);
+                            out.push(Arc::new(e));
                         }
                     }
                     return Ok(());
@@ -1850,7 +1849,7 @@ impl Session {
                             .await
                             .map_err(internal)?;
                         if filter::matches(f, &e) {
-                            out.push(e);
+                            out.push(Arc::new(e));
                         }
                     }
                     return Ok(());
@@ -1886,7 +1885,7 @@ impl Session {
                 .await
                 .map_err(internal)?;
                 if prepared.matches(&e) {
-                    out.push(e);
+                    out.push(Arc::new(e));
                     if out.len() > limit {
                         return Ok(());
                     }
@@ -1964,31 +1963,39 @@ impl Session {
     }
 
     /// L'entrée (unique) désignée par une cible de DN, ou `None` si elle
-    /// n'existe pas (utilisateur/groupe inconnu). Les entrées statiques
-    /// sont servies par clone depuis celles pré-construites au démarrage.
-    async fn entry_for_target(&self, target: &Target) -> Result<Option<LdapEntry>, DirectoryError> {
+    /// n'existe pas (utilisateur/groupe inconnu).
+    async fn entry_for_target(
+        &self,
+        target: &Target,
+    ) -> Result<Option<Arc<LdapEntry>>, DirectoryError> {
         let base = &self.app.base;
+        let entries = &self.app.entries;
+        let fixed = |e: &Arc<LdapEntry>| Ok(Some(Arc::clone(e)));
         match target {
-            Target::RootDse => Ok(Some(self.app.entries.root_dse.clone())),
-            Target::Base => Ok(Some(self.app.entries.base.clone())),
-            Target::PeopleOu => Ok(Some(self.app.entries.people.clone())),
-            Target::GroupsOu => Ok(Some(self.app.entries.groups.clone())),
-            Target::Subschema => Ok(Some(self.app.entries.subschema.clone())),
+            Target::RootDse => fixed(&entries.root_dse),
+            Target::Base => fixed(&entries.base),
+            Target::PeopleOu => fixed(&entries.people),
+            Target::GroupsOu => fixed(&entries.groups),
+            Target::Subschema => fixed(&entries.subschema),
             Target::User(user_name) => {
+                if let Some(index) = &self.app.index {
+                    return Ok(index.by_name(Kind::User, user_name));
+                }
                 let Some(user) = self.app.directory.get_user_by_user_name(user_name).await? else {
                     return Ok(None);
                 };
-                Ok(Some(
-                    entry::user_entry(&*self.app.directory, base, &user).await?,
-                ))
+                let entry = entry::user_entry(&*self.app.directory, base, &user).await?;
+                Ok(Some(Arc::new(entry)))
             }
             Target::Group(display) => {
+                if let Some(index) = &self.app.index {
+                    return Ok(index.by_name(Kind::Group, display));
+                }
                 let Some(group) = self.group_by_display(display).await? else {
                     return Ok(None);
                 };
-                Ok(Some(
-                    entry::group_entry(&*self.app.directory, base, &group).await?,
-                ))
+                let entry = entry::group_entry(&*self.app.directory, base, &group).await?;
+                Ok(Some(Arc::new(entry)))
             }
             Target::Unknown => Ok(None),
         }

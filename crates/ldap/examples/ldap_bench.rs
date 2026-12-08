@@ -23,6 +23,13 @@
 //!   cycle sur `--users` (`--users benchuser42:1` => (uid=benchuser42*)) ;
 //!   un préfixe sans aucun match isole le coût du parcours lui-même.
 //!
+//! `--filter` (modes search et substring) remplace le filtre : `{u}` y vaut
+//! le nom courant de `--users`, ex.
+//! `--filter '(&(objectClass=inetOrgPerson)(uid={u}))'`. `--attrs a,b`
+//! choisit les attributs demandés (défaut : celui de `--attr`).
+//!
+//! La latence (p50, p99, max) est celle de la fenêtre de mesure.
+//!
 //! `--warmup N` (secondes) : les N premières secondes sont ignorées du
 //! débit — lisse le JIT/chauffe des comparatifs (le dénominateur est la
 //! fenêtre de mesure, pas le temps total).
@@ -55,6 +62,10 @@ struct Args {
     /// préfixes cyclés en mode substring (`benchuser42:1` => (uid=benchuser42*)).
     users: Vec<String>,
     attr: String,
+    /// Modèle de filtre (`{u}` = nom courant) ; `None` : filtre du mode.
+    filter: Option<String>,
+    /// Attributs demandés ; vide : `attr`.
+    attrs: Vec<String>,
 }
 
 fn parse_args() -> Args {
@@ -69,6 +80,8 @@ fn parse_args() -> Args {
         base: "dc=example,dc=org".into(),
         users: vec![],
         attr: "uid".into(),
+        filter: None,
+        attrs: vec![],
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -101,13 +114,32 @@ fn parse_args() -> Args {
                     .collect();
             }
             "--attr" => args.attr = it.next().expect("--attr"),
+            "--filter" => args.filter = Some(it.next().expect("--filter")),
+            "--attrs" => {
+                args.attrs = it
+                    .next()
+                    .expect("--attrs")
+                    .split(',')
+                    .map(String::from)
+                    .collect()
+            }
             _ => panic!("argument inconnu : {a}"),
         }
     }
     if args.users.is_empty() {
         args.users.push("benchuser0".into());
     }
+    if args.attrs.is_empty() {
+        args.attrs.push(args.attr.clone());
+    }
     args
+}
+
+fn percentile(sorted: &[u32], p: f64) -> f64 {
+    let rank = (sorted.len() as f64 * p).ceil() as usize;
+    sorted
+        .get(rank.saturating_sub(1))
+        .map_or(0.0, |&us| f64::from(us) / 1000.0)
 }
 
 fn main() {
@@ -119,7 +151,11 @@ fn main() {
     let counter = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(AtomicU64::new(0));
 
+    // Latences en microsecondes, une liste par worker puis fusionnées.
+    let latencies = std::sync::Mutex::new(Vec::<u32>::new());
+
     std::thread::scope(|scope| {
+        let latencies = &latencies;
         for w in 0..args.workers {
             let args = args.clone();
             let counter = counter.clone();
@@ -145,10 +181,12 @@ fn main() {
                 };
 
                 let mut i: usize = w;
+                let mut mine = Vec::new();
                 loop {
                     if Instant::now() >= deadline {
                         break;
                     }
+                    let sent = Instant::now();
                     let ok = match args.mode {
                         Mode::Bind => match LdapConn::new(&args.host) {
                             Ok(mut ldap) => {
@@ -166,13 +204,15 @@ fn main() {
                                 break; // bind initial raté : stop.
                             };
                             let user = &args.users[i % args.users.len()];
-                            let filter = match args.mode {
-                                Mode::Search => format!("({}={})", args.attr, user),
-                                Mode::Presence => "(objectClass=inetOrgPerson)".to_string(),
-                                Mode::Substring => format!("({}={}*)", args.attr, user),
-                                Mode::Bind => unreachable!(),
+                            let filter = match (&args.filter, args.mode) {
+                                (Some(model), _) => model.replace("{u}", user),
+                                (None, Mode::Search) => format!("({}={})", args.attr, user),
+                                (None, Mode::Presence) => "(objectClass=inetOrgPerson)".to_string(),
+                                (None, Mode::Substring) => format!("({}={}*)", args.attr, user),
+                                (None, Mode::Bind) => unreachable!(),
                             };
-                            match ldap.search(&args.base, Scope::Subtree, &filter, [&args.attr]) {
+                            let attrs = args.attrs.clone();
+                            match ldap.search(&args.base, Scope::Subtree, &filter, attrs) {
                                 Ok(res) => {
                                     // rc 0 ou 4 (sizeLimitExceeded : troncature
                                     // légitime au max_results) = opération servie.
@@ -184,6 +224,7 @@ fn main() {
                     };
                     // Fenêtre de mesure : la chauffe ne compte pas.
                     if Instant::now() >= measure_from {
+                        mine.push(u32::try_from(sent.elapsed().as_micros()).unwrap_or(u32::MAX));
                         if ok {
                             counter.fetch_add(1, Ordering::Relaxed);
                         } else {
@@ -192,6 +233,7 @@ fn main() {
                     }
                     i = i.wrapping_add(1);
                 }
+                latencies.lock().expect("latences").append(&mut mine);
             });
         }
     });
@@ -199,6 +241,14 @@ fn main() {
     let elapsed = measure_from.elapsed();
     let ops = counter.load(Ordering::Relaxed);
     let errs = errors.load(Ordering::Relaxed);
+    let mut sorted = latencies.into_inner().expect("latences");
+    sorted.sort_unstable();
+    println!(
+        "latence ms\tp50={:.2}\tp99={:.2}\tmax={:.2}",
+        percentile(&sorted, 0.5),
+        percentile(&sorted, 0.99),
+        percentile(&sorted, 1.0)
+    );
     println!(
         "{:?}\tworkers={}\twarmup={:.0}s\tsecondes={:.1}\topérations={}\terleurs={}\tdébit={:.0} op/s",
         args.mode,

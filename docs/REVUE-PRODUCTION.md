@@ -27,6 +27,14 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 
 ## P0 : index d'entrées LDAP et planificateur de requêtes
 
+> **État au 2026-12-08 :** les deux critères « Terminé quand » sont vérifiés
+> (chiffres dans BENCH.md, test dans `crates/ldap/src/index.rs`). Reste le
+> filtrage SCIM depuis la RAM, à faire **après** les écritures sans verrou :
+> sinon les requêtes des IdP attendraient derrière les écritures en vol.
+> Ces écritures sans verrou (P1) ne sont pas encore faites dans le cache,
+> ni la garde par `version`, ni le resync par `changes_since`, ni le bind
+> depuis la RAM (R1).
+
 **Causes :**
 - Les chemins rapides ne reconnaissent qu'un filtre **de premier niveau** : `(uid=X)`, `(entryUUID=X)`, `(uid=X*)` et, pour les groupes, `(cn=X)`. Tout `&`, `|` ou `!` déclenche un parcours complet : pages de 500 utilisateurs, construction de chaque `LdapEntry`, puis évaluation du filtre (`crates/ldap/src/server.rs:1112-1243`).
 - Une recherche en sous-arbre depuis le suffixe parcourt **toujours** tous les groupes (`server.rs:1079`, `collect_suffix` appelle `collect_groups`), même quand le filtre ne peut cibler que des utilisateurs. Chaque entrée de groupe résout ses membres un par un par `get_user` (`crates/ldap/src/entry.rs:360`), ce qui clone l'utilisateur et trie ses groupes. Un groupe de 10 000 membres coûte donc 10 000 clones à chaque recherche.

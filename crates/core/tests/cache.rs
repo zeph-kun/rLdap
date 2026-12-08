@@ -1100,6 +1100,27 @@ async fn sw_displayname_insensible_a_la_casse_ram_et_pg_toujours_daccord() {
 
 // ------------------------------- 6. homeDirectory NULL : le chargement ne panique pas
 
+/// Les groupes présents au CHARGEMENT (et non créés à travers le cache)
+/// doivent être trouvés par `displayName sw` servi depuis la RAM.
+#[tokio::test]
+async fn sw_displayname_trouve_les_groupes_charges_au_demarrage() {
+    let _g = locked().await;
+    let (pool, before) = cache().await;
+    let name = unique("Charge");
+    let group = before.create_group(group_input(&name)).await.unwrap();
+
+    let loaded = CachedDirectory::load(PgDirectory::new(pool)).await.unwrap();
+    let filter = ScimFilter::Sw(path("displayname"), ScimValue::Str(name.to_lowercase()));
+    let page = loaded
+        .list_groups_filtered(&filter, PageReq::new(1, 10))
+        .await
+        .unwrap();
+    assert_eq!(page.total_results, 1);
+    assert_eq!(page.items[0].id, group.id);
+
+    loaded.delete_group(group.id).await.unwrap();
+}
+
 /// Régression : une ligne avec uid/gid mais home_directory NULL (écriture
 /// SQL externe) faisait paniquer `row.get::<String>` au chargement du
 /// cache -> panne totale au démarrage. home_directory est Option : le
