@@ -152,6 +152,15 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 
 ## P2 : exploitation et robustesse réseau
 
+> **État au 2026-12-08 :** fait, sauf une partie des métriques. Connexions
+> bornées (`LDAP_MAX_CONNECTIONS`, `LDAP_IDLE_TIMEOUT_SECS`,
+> `LDAP_TLS_HANDSHAKE_TIMEOUT_SECS`, `LDAP_MAX_SEARCH_SECS`), opérations
+> concurrentes par connexion (R3), pool configurable (`DB_*`), `/readyz`,
+> audit asynchrone et partitionné par mois (R1), CI (`.github/workflows/ci.yml`),
+> `rust-version = 1.99` et `rust-toolchain.toml`. Reste : la taille du
+> cache, le retard des NOTIFY, le nombre de resyncs et l'occupation du pool
+> dans `/metrics`.
+
 - **Connexions :** ni maximum, ni timeout d'inactivité, ni timeout de handshake TLS (`server.rs:328-403`). Un client qui ouvre des sockets sans rien dire immobilise une tâche indéfiniment et épuise les descripteurs de fichiers. Ajouter `LDAP_MAX_CONNECTIONS`, `LDAP_IDLE_TIMEOUT`, un timeout de handshake et une limite de temps par recherche.
 - **Une requête à la fois par connexion** (`server.rs:424`) : un bind de 25 ms bloque les recherches en file sur la même connexion. Traiter les opérations hors bind en concurrence (RFC 4511 l'autorise) et garder le bind exclusif.
 - **Pool PostgreSQL :** taille codée en dur à 10, sans `acquire_timeout` ni `statement_timeout` (`crates/server/src/main.rs:53`). Les rendre configurables.
@@ -177,6 +186,10 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 - **Autorisations :** tout utilisateur authentifié peut lire tout l'annuaire, puisque la recherche est permise dès que `bound_dn` est posé. Minimum : une liste de comptes de service autorisés en lecture, et les utilisateurs restreints à leur propre entrée (configurable).
 
 ## Décisions à prendre (utilisateur)
+
+> **État au 2026-12-08 :** R1, R2 et R3 sont tranchées ; la décision
+> retenue est dans SPEC.md (tableau des décisions). Le tableau ci-dessous
+> garde la question telle qu'elle était posée.
 
 | # | Question | Recommandation |
 |---|---|---|

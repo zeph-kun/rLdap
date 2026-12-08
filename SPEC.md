@@ -295,7 +295,9 @@ un pointeur d'invalidation, pas un transport de valeur).
 - **Drain asymétrique** à l'arrêt (SIGTERM) : SCIM drainé (deadline
   10 s), listeners LDAP refermés sans traquer les sessions établies —
   les clients LDAP réessaient ; comportement des annuaires en arrêt.
-- systemd `Type=exec` (pas de sd_notify) ; sonde applicative `/healthz`.
+- systemd `Type=notify` : `READY=1` une fois les migrations, le cache et
+  tous les listeners prêts, `STOPPING=1` au drain, watchdog optionnel ;
+  sondes applicatives `/healthz` (vivant) et `/readyz` (prêt).
 - Image builder Docker `rust:1.99` : le `Cargo.lock` verrouillé ne
   compile plus sur le plancher `rust-version = 1.85` (let-chains,
   `ar_archive_writer`) — le plancher workspace reste 1.85, l'image de
