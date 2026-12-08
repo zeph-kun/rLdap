@@ -112,7 +112,7 @@ pub async fn run() -> CmdResult {
     // processus : LISTEN d'abord, snapshot ensuite (aucun trou au
     // branchement ; une instance démarrée en retard est resynchronisée
     // par son eager load).
-    let _cache_watch = directory.watch(pool.clone()).await?;
+    let cache_watch = directory.watch(pool.clone()).await?;
 
     // Vue SCIM (HTTP) + /metrics + /healthz + /readyz (endpoints
     // d'infrastructure, sans Bearer : voir metrics.rs). A4 : servie par
@@ -249,6 +249,9 @@ pub async fn run() -> CmdResult {
             "audit : PostgreSQL injoignable, lignes d'audit non écrites à l'arrêt"
         ),
     }
+    // L'écouteur NOTIFY s'arrête avant le pool (sinon il signale à tort une
+    // interruption) ; 1 s au plus, pour rester sous `TimeoutStopSec=20`.
+    let _ = tokio::time::timeout(Duration::from_secs(1), cache_watch.stop()).await;
     pool.close().await;
     tracing::info!("arrêt propre (code 0)");
     Ok(())
