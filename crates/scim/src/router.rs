@@ -13,6 +13,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ldap_scim_core::Directory;
+use ldap_scim_core::actor::{self, Actor};
 use subtle::ConstantTimeEq;
 
 use crate::defs;
@@ -42,9 +43,14 @@ impl<D> Clone for ScimState<D> {
 /// est retiré au redémarrage suivant). Chaque élément est comparé en
 /// temps constant ; l'ordre de la liste est public (configuration) et
 /// la comparaison itérative ne révèle donc rien de plus.
+///
+/// Tokens nommés : chacun identifie un client (Okta, outil RH…). Le nom
+/// devient l'acteur du journal d'audit des écritures faites avec lui ; un
+/// token de la liste simple garde l'acteur `scim-client`.
 #[derive(Clone)]
 pub(crate) struct BearerAuth {
     tokens: Arc<[Box<str>]>,
+    named: Arc<[(Box<str>, Box<str>)]>,
 }
 
 impl BearerAuth {
@@ -52,8 +58,13 @@ impl BearerAuth {
     /// ignorés, éléments vides écartés. Une liste sans AUCUN token
     /// valide refuse tout (fail closed) — le démarrage l'ayant déjà
     /// rejeté côté serveur, ce repli ne concerne que l'API de la crate.
-    fn parse(raw: &str) -> Self {
+    fn parse(raw: &str, named: &[(String, String)]) -> Self {
         Self {
+            named: named
+                .iter()
+                .filter(|(_, secret)| !secret.is_empty())
+                .map(|(name, secret)| (Box::from(name.as_str()), Box::from(secret.as_str())))
+                .collect(),
             tokens: raw
                 .split(',')
                 .map(str::trim)
@@ -63,10 +74,20 @@ impl BearerAuth {
         }
     }
 
-    /// Le token présenté correspond-il à un token de la liste ? Chaque
-    /// comparaison est en temps constant ([`token_matches`]).
-    fn accepts(&self, presented: &str) -> bool {
-        self.tokens.iter().any(|t| token_matches(presented, t))
+    /// L'acteur du token présenté, s'il correspond à un token connu.
+    /// Chaque comparaison est en temps constant ([`token_matches`]).
+    fn identify(&self, presented: &str) -> Option<Actor> {
+        if let Some((name, _)) = self
+            .named
+            .iter()
+            .find(|(_, secret)| token_matches(presented, secret))
+        {
+            return Some(Actor::scim(&**name));
+        }
+        self.tokens
+            .iter()
+            .any(|t| token_matches(presented, t))
+            .then(Actor::default)
     }
 }
 
@@ -80,8 +101,19 @@ impl BearerAuth {
 /// qui suggère un SPC accessible sans authentification : SPEC.md exige le
 /// token partout, SPEC.md fait foi.
 pub fn router<D: Directory + 'static>(dir: D, bearer_token: &str) -> Router {
+    router_with_named_tokens(dir, bearer_token, &[])
+}
+
+/// [`router`] avec, en plus, des tokens nommés `(nom, secret)` : le nom
+/// est l'acteur d'audit des écritures faites avec le token. Une liste
+/// sans aucun token, simple ou nommé, refuse tout.
+pub fn router_with_named_tokens<D: Directory + 'static>(
+    dir: D,
+    bearer_token: &str,
+    named_tokens: &[(String, String)],
+) -> Router {
     let state = ScimState { dir: Arc::new(dir) };
-    let auth = BearerAuth::parse(bearer_token);
+    let auth = BearerAuth::parse(bearer_token, named_tokens);
     Router::new()
         .route(
             "/scim/v2/ServiceProviderConfig",
@@ -128,7 +160,7 @@ fn token_matches(presented: &str, expected: &str) -> bool {
 }
 
 async fn require_bearer(State(auth): State<BearerAuth>, req: Request, next: Next) -> Response {
-    let ok = req
+    let actor = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -136,9 +168,8 @@ async fn require_bearer(State(auth): State<BearerAuth>, req: Request, next: Next
         // (temps constant sur CHAQUE token de la liste).
         .and_then(|h| h.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| auth.accepts(token))
-        .unwrap_or(false);
-    if !ok {
+        .and_then(|(_, token)| auth.identify(token));
+    let Some(actor) = actor else {
         // 401 au format SCIM + défi RFC 6750 §3 (WWW-Authenticate: Bearer).
         let mut res = ScimError::unauthorized(
             "Authentication required: provide a valid bearer token \
@@ -150,8 +181,9 @@ async fn require_bearer(State(auth): State<BearerAuth>, req: Request, next: Next
             axum::http::HeaderValue::from_static("Bearer"),
         );
         return res;
-    }
-    next.run(req).await
+    };
+    // L'acteur suit le traitement de la requête jusqu'à l'audit du Core.
+    actor::scope(actor, next.run(req)).await
 }
 
 // --- ServiceProviderConfig (RFC 7644 §4.1) ------------------------------

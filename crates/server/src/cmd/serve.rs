@@ -123,6 +123,7 @@ pub async fn run() -> CmdResult {
     let options = HttpOptions {
         limits: config.scim_http.clone(),
         readiness: Readiness::postgres(pool.clone()).with_freshness(AlwaysFresh),
+        named_tokens: config.named_tokens()?,
     };
     let scim_app = http_app_with(
         directory.clone(),

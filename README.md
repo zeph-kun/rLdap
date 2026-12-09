@@ -65,7 +65,7 @@ Le binaire applique les migrations au démarrage, écoute SCIM sur
 `$SCIM_BIND` (défaut `0.0.0.0:8888`), LDAP sur `$LDAP_BIND` (défaut
 `0.0.0.0:1389`), et LDAPS sur `$LDAP_TLS_BIND` (défaut `0.0.0.0:1636`)
 si et seulement si un couple certificat + clé est fourni. Sans
-`SCIM_BEARER_TOKEN` ni `LDAP_READONLY_PASSWORD`, il refuse de démarrer
+`SCIM_BEARER_TOKEN` (ou `SCIM_NAMED_TOKENS`) ni `LDAP_READONLY_PASSWORD`, il refuse de démarrer
 avec un message explicite.
 
 Le jeu de données de démonstration (`migrations/0002`) crée `alice`,
@@ -101,6 +101,7 @@ scim_bearer_token = "…"          # secret : fichier hors du dépôt
 |---|---|---|
 | `DATABASE_URL` | DSN PostgreSQL | **exigée** |
 | `SCIM_BEARER_TOKEN` | token Bearer de toute la vue SCIM | **exigé** |
+| `SCIM_NAMED_TOKENS` | tokens Bearer nommés `nom:secret,nom2:secret2` ; le nom est l'acteur d'audit des écritures | aucun |
 | `LDAP_READONLY_PASSWORD` | mot de passe du compte de service LDAP (D2) | **exigé** |
 | `LDAP_SCIM_CONFIG` | chemin du fichier TOML optionnel | aucun |
 | `SCIM_BIND` | écoute HTTP (SCIM + `/metrics`) | `0.0.0.0:8888` |

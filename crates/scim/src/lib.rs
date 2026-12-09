@@ -10,4 +10,4 @@ pub mod payload;
 mod projection;
 pub mod router;
 
-pub use router::router;
+pub use router::{router, router_with_named_tokens};

@@ -291,6 +291,13 @@ un pointeur d'invalidation, pas un transport de valeur).
   coupure, fail-closed si vide) ; la comparaison en temps constant par
   élément révèle l'*indice* du token qui matche — tous publics
   (configuration), écart nul en pratique.
+- **Tokens SCIM nommés** : `SCIM_NAMED_TOKENS` (`nom:secret`, séparés par
+  des virgules) s'ajoute à `SCIM_BEARER_TOKEN`, qui peut alors rester
+  vide. Le nom est l'acteur de `audit_log` pour les écritures faites avec
+  le token (`scim-client` pour la liste simple, nom réservé). Variable
+  séparée plutôt qu'un format dans la liste simple : un token existant
+  qui contient `:` ne change pas de sens. Noms et secrets uniques, nom
+  limité à `[A-Za-z0-9._-]`.
 - **Rétention d'audit** (`AUDIT_RETENTION_DAYS`, 90) : purge par
   processus en lots bornés, idempotente (multi-instance = purges
   doublées sans effet).

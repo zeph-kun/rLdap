@@ -409,6 +409,12 @@ pub struct Config {
     /// retiré au redémarrage suivant).
     #[serde(skip_serializing)]
     pub scim_bearer_token: String,
+    /// Tokens SCIM nommés, `nom:secret` séparés par des virgules (ex.
+    /// `okta:s3cr3t,rh:autre`). Le nom est l'acteur du journal d'audit des
+    /// écritures faites avec le token (sinon `scim-client`). S'ajoute à
+    /// `scim_bearer_token`, qui peut alors rester vide. Secret.
+    #[serde(skip_serializing)]
+    pub scim_named_tokens: String,
     /// Limites HTTP de la vue SCIM (`SCIM_*` numériques), clés à plat.
     #[serde(flatten)]
     pub scim_http: ScimHttpConfig,
@@ -482,6 +488,7 @@ impl Default for Config {
             ldap_readonly_dn: "cn=readonly,dc=example,dc=org".to_string(),
             ldap_readonly_password: String::new(),
             scim_bearer_token: String::new(),
+            scim_named_tokens: String::new(),
             scim_http: ScimHttpConfig::default(),
             ldap_bind_lockout_max: 5,
             ldap_bind_lockout_window_secs: 60,
@@ -543,6 +550,7 @@ impl Config {
         set("LDAP_READONLY_DN", &mut self.ldap_readonly_dn);
         set("LDAP_READONLY_PASSWORD", &mut self.ldap_readonly_password);
         set("SCIM_BEARER_TOKEN", &mut self.scim_bearer_token);
+        set("SCIM_NAMED_TOKENS", &mut self.scim_named_tokens);
         // Exploitation : pool PostgreSQL et limites HTTP SCIM.
         self.db.apply_env(&get, &mut self.config_errors);
         self.scim_http.apply_env(&get, &mut self.config_errors);
@@ -711,6 +719,52 @@ impl Config {
         self.db.validate()
     }
 
+    /// Tokens SCIM nommés `(nom, secret)`. Le nom (lettres, chiffres,
+    /// `.`, `_`, `-`) finit dans `audit_log.actor` : jamais de secret
+    /// dedans. Noms et secrets sont uniques, et un nom ne vaut pas
+    /// `scim-client` (l'acteur des tokens anonymes).
+    pub fn named_tokens(&self) -> Result<Vec<(String, String)>, ConfigError> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for entry in self.scim_named_tokens.split(',').map(str::trim) {
+            if entry.is_empty() {
+                continue;
+            }
+            let invalid = |why: &str| {
+                ConfigError(format!(
+                    "SCIM_NAMED_TOKENS : une entrée {why} (attendu : \
+                     nom:secret, séparées par des virgules, ex. \
+                     \"okta:s3cr3t,rh:autre-secret\")."
+                ))
+            };
+            let (name, secret) = entry
+                .split_once(':')
+                .ok_or_else(|| invalid("n'a pas la forme nom:secret"))?;
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err(invalid(
+                    "a un nom vide ou hors lettres, chiffres, « . », « _ » et « - »",
+                ));
+            }
+            if secret.is_empty() {
+                return Err(invalid("a un secret vide"));
+            }
+            if name == ldap_scim_core::actor::Actor::DEFAULT_NAME {
+                return Err(invalid("porte le nom réservé scim-client"));
+            }
+            if out.iter().any(|(n, _)| n == name) {
+                return Err(invalid("répète un nom"));
+            }
+            if out.iter().any(|(_, s)| s == secret) {
+                return Err(invalid("répète un secret"));
+            }
+            out.push((name.to_string(), secret.to_string()));
+        }
+        Ok(out)
+    }
+
     /// Invariants de démarrage : secrets obligatoires (comportement
     /// conservé depuis M3/M4), cohérence du couple TLS. Les messages
     /// sont rédigés pour l'opérateur.
@@ -719,18 +773,21 @@ impl Config {
         self.validate_database()?;
         // Exploitation : limites HTTP SCIM.
         self.scim_http.validate()?;
-        // A3 : SCIM_BEARER_TOKEN est une LISTE (rotation) — elle doit
-        // contenir au moins un token exploitable.
-        if self
-            .scim_bearer_token
-            .split(',')
-            .map(str::trim)
-            .all(|t| t.is_empty())
+        // A3 : SCIM_BEARER_TOKEN est une LISTE (rotation) — avec les tokens
+        // nommés, elle doit contenir au moins un token exploitable.
+        let named = self.named_tokens()?;
+        if named.is_empty()
+            && self
+                .scim_bearer_token
+                .split(',')
+                .map(str::trim)
+                .all(|t| t.is_empty())
         {
             return Err(ConfigError(
                 "SCIM_BEARER_TOKEN ne contient aucun token valide : impossible \
                  de démarrer la vue SCIM (une liste de tokens séparés par des \
-                 virgules est attendue, ex. \"ancien-token,nouveau-token\")."
+                 virgules est attendue, ex. \"ancien-token,nouveau-token\", \
+                 ou des tokens nommés dans SCIM_NAMED_TOKENS)."
                     .to_string(),
             ));
         }
@@ -1073,6 +1130,46 @@ mod tests {
         config.password_argon2_p = 4;
         let err = config.validate().unwrap_err();
         assert!(err.0.contains("PASSWORD_ARGON2"), "message : {err}");
+    }
+
+    #[test]
+    fn tokens_scim_nommes() {
+        let mut config = valid();
+        config.scim_named_tokens = " okta:s3cr3t , rh:autre:avec-deux-points ,".into();
+        assert_eq!(
+            config.named_tokens().unwrap(),
+            [
+                ("okta".to_string(), "s3cr3t".to_string()),
+                ("rh".to_string(), "autre:avec-deux-points".to_string()),
+            ]
+        );
+        // Des tokens nommés suffisent à démarrer.
+        config.scim_bearer_token.clear();
+        config.validate().unwrap();
+
+        for invalide in [
+            "sans-secret",
+            ":Zx9hush",
+            "okta:",
+            "o k:Zx9hush",
+            "scim-client:Zx9hush",
+            "a:Zx9hush,a:y",
+            "a:Zx9hush,b:Zx9hush",
+        ] {
+            let mut config = valid();
+            config.scim_named_tokens = invalide.into();
+            let err = config.validate().unwrap_err();
+            assert!(err.0.contains("SCIM_NAMED_TOKENS"), "{invalide} : {err}");
+            // Le message n'écho pas les secrets.
+            assert!(!err.0.contains("Zx9hush"), "{invalide} : {err}");
+        }
+    }
+
+    #[test]
+    fn tokens_scim_nommes_lus_dans_l_environnement() {
+        let mut config = valid();
+        config.apply_env_overrides(|k| (k == "SCIM_NAMED_TOKENS").then(|| "okta:s3cr3t".into()));
+        assert_eq!(config.named_tokens().unwrap().len(), 1);
     }
 
     #[test]

@@ -282,6 +282,8 @@ pub struct HttpOptions {
     pub limits: ScimHttpConfig,
     /// Vérifications de `/readyz` (aucune par défaut : toujours prête).
     pub readiness: Readiness,
+    /// Tokens SCIM nommés `(nom, secret)` : le nom est l'acteur d'audit.
+    pub named_tokens: Vec<(String, String)>,
 }
 
 /// Application HTTP complète du binaire : vue SCIM (protégée par le
@@ -303,7 +305,8 @@ pub fn http_app_with<D: Directory + 'static>(
     metrics: Arc<Metrics>,
     options: HttpOptions,
 ) -> Router {
-    let scim = crate::hardening::harden(ldap_scim_scim::router(dir, bearer_token), &options.limits);
+    let router = ldap_scim_scim::router_with_named_tokens(dir, bearer_token, &options.named_tokens);
+    let scim = crate::hardening::harden(router, &options.limits);
     assemble(scim, metrics, options.readiness)
 }
 
