@@ -404,6 +404,7 @@ Déroulement conseillé :
 | **Arrêter** | signal d'arrêt standard : les requêtes en cours se terminent (10 s au plus), les clients LDAP se reconnectent ailleurs, sortie propre |
 | **Monter en charge** | ajouter des instances derrière un répartiteur ; elles se synchronisent par la base |
 | **Déployer** | image Docker (non-root, sans shell) ou service systemd durci |
+| **Faire une démonstration** | `scripts/demo-seed.sh` remplit une base dédiée (5000 comptes, 5000 groupes, mot de passe commun `Demo-2026!`) ; `demo-app/start-demo.sh` lance l'annuaire et une application cliente qui s'y connecte en LDAP ([demo-app/README.md](../demo-app/README.md)) |
 
 Paramètres fréquents : voir README « Configuration » (adresses d'écoute, DN de base, compte de service, certificat LDAPS, limites, rétention d'audit, verrouillage).
 
@@ -417,6 +418,8 @@ L'outil RH embauche *Dave Martin* et l'ajoute au groupe *engineering* ; Dave se 
 4. **Connexion.** L'application fait un bind `uid=dave,ou=people,dc=example,dc=org` avec son mot de passe → succès ; une ligne d'audit `bind_success` est inscrite.
 5. **Essais malheureux.** Un mauvais mot de passe répété depuis une même adresse déclenche, au 5e échec, un verrouillage de 5 minutes ; chaque rejet est audité (`bind_failure`, « locked »).
 6. **Départ.** `PATCH` avec `replace active false` → Dave ne peut plus se connecter ; en LDAP, son entrée porte `pwdAccountLockedTime`. Plus tard, `DELETE /scim/v2/Users/{id}` → 204 ; il disparaît de ses groupes et des recherches.
+
+L'application de démonstration (`demo-app/`) rejoue les étapes 3 à 6 depuis un vrai client LDAP. Un compte retiré d'un groupe par SCIM perd les droits associés dès l'écran suivant ; un compte désactivé est renvoyé à la connexion.
 
 ## 14. Ce que l'annuaire ne fait pas
 

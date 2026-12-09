@@ -1,0 +1,12 @@
+node_modules
+dist
+coverage
+# Variables locales (secrets)
+.env
+
+/src/generated/prisma
+*.tsbuildinfo
+# Skills d'agents installés par la CLI Nest (vendorés, réinstallables)
+.agents/
+.claude/
+skills-lock.json

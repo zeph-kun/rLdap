@@ -65,6 +65,8 @@ crates/server/            ldap_scim_server : binaire, config, sous-commandes, m�
 migrations/               0001 à 0006 (sqlx migrate, embarquées dans le binaire)
 deploy/ldap-scim.service  unité systemd (Type=notify)
 scripts/backup.sh         sauvegarde pg_dump
+scripts/demo-seed.sh      jeu de démonstration (demo_ldif.py → import-ldif, base ldap_scim_demo)
+demo-app/                 application cliente de démonstration (Next.js + NestJS + Prisma), hors workspace
 docs/                     PRA.md, REVUE-PRODUCTION.md, cette documentation
 Dockerfile, docker-compose.yml, deny.toml, .github/workflows/ci.yml
 SPEC.md, README.md, BENCH.md
@@ -509,6 +511,7 @@ Points d'attention : (1) `/metrics`, `/healthz`, `/readyz` ne sont pas authentif
 - **Multi-instance** : N instances derrière un load-balancer, même base, synchro par NOTIFY. Probes `/healthz` (liveness) et `/readyz` (readiness). `migrate` en job d'initialisation avant les instances.
 - **CI** (`.github/workflows/ci.yml`) : `cargo fmt --check`, `cargo clippy -D warnings`, tests contre `postgres:17` (base migrée et seedée par `migrate`), `cargo deny check`.
 - **Sauvegarde / PRA** : `scripts/backup.sh` (`pg_dump -Fc`, zstd, rétention 14) ; procédure de restauration pas à pas et testée dans `docs/PRA.md`. RPO = fréquence du cron ; l'index RAM se reconstruit au démarrage. Après une restauration *logique*, remettre à niveau les `change_xid` (§7).
+- **Démonstration** : `scripts/demo-seed.sh` génère une entreprise fictive de 5000 comptes et 5000 groupes (`demo_ldif.py`, déterministe), puis la charge par `import-ldif` dans la base `ldap_scim_demo`, à part de la base de dev. `demo-app/` est un client LDAP de référence : il recherche le DN sous le compte de service, fait un bind avec le mot de passe saisi, relit l'utilisateur par `entryUUID` à chaque requête et pagine au-delà de la limite de 100 entrées. Il a son propre README et `start-demo.sh` lance l'ensemble.
 - **Dimensionnement** : mémoire ≈ index RAM (utilisateurs + entrées LDAP) ; le pool PostgreSQL ne sert qu'aux écritures, à l'audit et à la synchro ; `PASSWORD_KDF_MAX_PARALLEL` arbitre débit de binds contre latence des recherches pendant une rafale (BENCH.md).
 
 ## 19. Tests et qualité

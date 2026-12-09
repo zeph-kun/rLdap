@@ -202,6 +202,17 @@ et des groupes `tous-les-salaries`, `managers`, `dept-*`, `site-*`,
 `liste-*`, `gt-*` et des comités. Variables : `DEMO_DB`, `DEMO_USERS`,
 `DEMO_GROUPS`, `DEMO_PASSWORD`, `DEMO_SEED`. L'import prend environ une minute.
 
+### Application de démonstration : `demo-app/`
+
+Un client LDAP réaliste, hors workspace Rust : frontend Next.js, backend
+NestJS (`ldapts`), base propre en PostgreSQL via Prisma. Le client couvre
+la connexion par bind, l'autorisation par groupe (`memberOf`),
+l'organigramme (`manager`), la recherche et la pagination, ainsi que la
+révocation à l'appel suivant après une écriture SCIM.
+`./demo-app/start-demo.sh` lance l'annuaire sur la base `ldap_scim_demo`,
+puis le backend et le frontend. Le mode d'emploi et le scénario SCIM en
+direct sont dans [demo-app/README.md](demo-app/README.md).
+
 ### Variables d'exploitation
 
 | Variable | Rôle | Défaut |

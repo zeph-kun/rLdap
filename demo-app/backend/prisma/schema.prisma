@@ -1,0 +1,56 @@
+// Base propre à l'application de démo : elle ne stocke rien de ce que
+// l'annuaire sait déjà (noms, groupes, managers), seulement ce que
+// l'application produit elle-même. La clé d'un utilisateur est son
+// entryUUID LDAP : stable, alors que le DN suit les renommages.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Utilisateur vu au moins une fois par l'application.
+model AppUser {
+  /// entryUUID de l'entrée LDAP (= id SCIM).
+  id           String       @id @db.Uuid
+  /// Dernier uid connu, rafraîchi à chaque connexion (un renommage SCIM le change).
+  uid          String
+  displayName  String
+  firstLoginAt DateTime     @default(now())
+  lastLoginAt  DateTime     @default(now())
+  loginCount   Int          @default(0)
+  logins       LoginEvent[]
+
+  @@map("app_users")
+}
+
+/// Une tentative de connexion, réussie ou non.
+model LoginEvent {
+  id        Int          @id @default(autoincrement())
+  /// Identifiant saisi, tel quel.
+  login     String
+  userId    String?      @db.Uuid
+  user      AppUser?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+  outcome   LoginOutcome
+  /// Durée des opérations LDAP de la tentative (recherche + bind + lecture).
+  ldapMs    Int
+  createdAt DateTime     @default(now())
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@map("login_events")
+}
+
+enum LoginOutcome {
+  SUCCESS
+  INVALID_CREDENTIALS
+  UNKNOWN_USER
+  ACCOUNT_LOCKED
+  NOT_IN_ACCESS_GROUP
+  LDAP_UNAVAILABLE
+}
