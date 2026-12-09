@@ -239,7 +239,15 @@ impl Candidates<'_> {
 }
 
 /// Position de reprise d'un parcours : dernière clé d'ordre examinée.
-type Cursor = (String, Uuid);
+pub(crate) type Cursor = (String, Uuid);
+
+/// Curseur d'une entrée de l'index : son rang dans l'ordre de la branche
+/// (nom brut du RDN, puis id = `entryUUID`). `None` pour une entrée qui
+/// n'en vient pas (entrée statique).
+pub(crate) fn cursor_of(entry: &LdapEntry) -> Option<Cursor> {
+    let id = entry.strings_of("entryUUID").first()?.parse().ok()?;
+    Some((sort_key(entry).to_string(), id))
+}
 
 /// Remplacement d'une entrée, prêt à appliquer.
 struct Change {
@@ -429,19 +437,22 @@ impl Branch {
         }
     }
 
-    /// Ajoute les entrées satisfaisantes à `out`, dans l'ordre, tant que
-    /// `out.len() <= limit`. `Some` : il reste à parcourir après ce point.
+    /// Ajoute à `out` les entrées satisfaisantes situées APRÈS `after`
+    /// (tout si `None`), dans l'ordre, tant que `out.len() <= limit`.
+    /// `Some` : il reste à parcourir après ce point.
+    ///
+    /// `fresh` : premier appel d'une recherche. Seul lui tente les
+    /// candidats ; la reprise d'un parcours déjà commencé reste un
+    /// parcours.
     fn search(
         &self,
         plan: &Plan<'_>,
+        fresh: bool,
         after: Option<Cursor>,
         limit: usize,
         out: &mut Vec<Arc<LdapEntry>>,
     ) -> Option<Cursor> {
-        // La reprise d'un parcours reste un parcours.
-        if after.is_none()
-            && let Some(candidates) = self.candidates(plan)
-        {
+        if fresh && let Some(candidates) = self.candidates(plan) {
             let mut found: Vec<(&str, Uuid, &Arc<LdapEntry>)> = candidates
                 .to_vec()
                 .into_iter()
@@ -449,6 +460,11 @@ impl Branch {
                     let entry = self.entries.get(&id)?;
                     self.matches(plan, id, entry)
                         .then(|| (sort_key(entry), id, entry))
+                })
+                .filter(|(key, id, _)| {
+                    after
+                        .as_ref()
+                        .is_none_or(|(k, i)| (*key, *id) > (k.as_str(), *i))
                 })
                 .collect();
             found.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
@@ -539,6 +555,7 @@ impl EntryIndex {
         &self,
         kind: Kind,
         filter: &PreparedFilter,
+        after: Option<Cursor>,
         limit: usize,
         out: &mut Vec<Arc<LdapEntry>>,
     ) {
@@ -550,12 +567,17 @@ impl EntryIndex {
         if matches!(plan, Plan::Const(false)) {
             return;
         }
-        let mut cursor = None;
+        let mut cursor = after;
+        let mut fresh = true;
         loop {
-            cursor = self.read().branch(kind).search(&plan, cursor, limit, out);
+            cursor = self
+                .read()
+                .branch(kind)
+                .search(&plan, fresh, cursor, limit, out);
             if cursor.is_none() {
                 return;
             }
+            fresh = false;
             tokio::task::yield_now().await;
         }
     }
@@ -948,7 +970,7 @@ mod tests {
                     };
                     for (which, kind) in kinds.into_iter().enumerate() {
                         let mut got = Vec::new();
-                        index.search(kind, &prepared, limit, &mut got).await;
+                        index.search(kind, &prepared, None, limit, &mut got).await;
                         let want = naive(&models[which], &prepared, limit);
                         let dns = |v: &[Arc<LdapEntry>]| -> Vec<String> {
                             v.iter().map(|e| e.dn.to_string()).collect()

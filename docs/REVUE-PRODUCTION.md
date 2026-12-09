@@ -144,6 +144,11 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 
 ## P2 : pagination LDAP quadratique
 
+> **État au 2026-12-09 :** fait. Avec l'index d'entrées, le cookie porte
+> la dernière clé servie et la page reprend après elle
+> (`collect_page`, `server.rs`). Les annuaires sans index gardent le
+> cookie à rang.
+
 - Le cookie encode un offset, et chaque page recollecte depuis le début (`server.rs:788-850`).
 - Énumérer 10 000 utilisateurs par pages de 500 construit environ 110 000 entrées. Pour 100 000 utilisateurs, environ 10 millions.
 - Les outils de synchronisation (énumération SSSD, synchro GitLab ou Jenkins) parcourent tout l'annuaire de cette façon.

@@ -248,11 +248,16 @@ un pointeur d'invalidation, pas un transport de valeur).
 
 - `Simple Paged Results` (1.2.840.113556.1.4.319) annoncé dans le root
   DSE, `cn=Subschema` publié (`subschemaSubentry`).
-- Cookie **sans état** (offset de reprise encodé) : rien à purger ni
-  expirer, cohérent multi-process ; en contrepartie une écriture entre
-  deux pages peut décaler l'ensemble énuméré (comportement standard des
-  cookies stateless), et un cookie n'est pas lié à sa recherche (la RFC
-  ne l'exige pas).
+- Cookie **sans état** : rien à purger ni expirer, cohérent
+  multi-process. Avec l'index d'entrées (cas du serveur), il porte la
+  dernière clé servie (étape statiques / utilisateurs / groupes, puis nom
+  du RDN et `entryUUID`, magic `LK`) et la page suivante reprend juste
+  après : le coût d'une page ne dépend pas de son rang, et une écriture
+  entre deux pages ne décale rien. Sans index (adapters du Core sans
+  cache), il encode un rang de reprise (magic `LP`) et la recherche est
+  recollectée depuis le début ; une écriture peut alors décaler la fin de
+  l'énumération. Un cookie n'est pas lié à sa recherche (la RFC ne
+  l'exige pas) ; un cookie `LK` sur un annuaire sans index est refusé.
 - En paginé, la taille de page remplace `max_results` (le client
   énumère au-delà) ; `sizeLimit` ignoré en paginé (RFC 2696 recommande
   de ne pas envoyer les deux).

@@ -25,7 +25,7 @@ use crate::config::{LdapConfig, TlsConfig};
 use crate::dn::{Dn, Target, constant_time_eq};
 use crate::entry::{self, LdapEntry};
 use crate::filter;
-use crate::index::{EntryIndex, Kind};
+use crate::index::{Cursor, EntryIndex, Kind, cursor_of};
 use crate::metrics::{LdapMetrics, OpKind};
 use bytes::BytesMut;
 use futures::StreamExt;
@@ -616,6 +616,14 @@ struct Session {
 type SearchError = (LdapResultCode, &'static str);
 
 /// Le détail d'une erreur interne du Core ne sort jamais du serveur.
+/// Parcours d'une recherche, dans l'ordre de service (voir `segments`).
+#[derive(Default)]
+struct Segments {
+    statics: Vec<Arc<LdapEntry>>,
+    users: bool,
+    groups: bool,
+}
+
 fn internal(_: DirectoryError) -> SearchError {
     (LdapResultCode::Other, "erreur interne")
 }
@@ -1036,6 +1044,87 @@ fn decode_paged_cookie(cookie: &[u8]) -> Option<usize> {
         .then(|| u64::from_be_bytes(offset.try_into().expect("8 octets")) as usize)
 }
 
+/// Magic des cookies à curseur : « LK », puis l'étape, puis la position.
+/// Avec l'index d'entrées, la page suivante reprend juste après la
+/// dernière entrée servie : le coût d'une page ne dépend plus de son rang.
+///
+/// ```text
+/// LK 00 <n: u64 BE>                  n entrées statiques déjà servies
+/// LK 01|02 00                        début des utilisateurs | des groupes
+/// LK 01|02 01 <id: 16 octets> <clé>  après (clé, id) : nom du RDN, entryUUID
+/// ```
+const CURSOR_COOKIE_MAGIC: [u8; 2] = *b"LK";
+
+/// Où reprendre un parcours paginé. Un parcours sert dans l'ordre les
+/// entrées statiques (base, OU), les utilisateurs, puis les groupes.
+enum Resume {
+    /// Cookie « LP » : rang dans la liste complète, recollectée depuis le
+    /// début. Seul format des annuaires sans index d'entrées.
+    Offset(usize),
+    /// Entrées statiques : nombre déjà servies.
+    Statics(usize),
+    /// Utilisateurs situés après le curseur (`None` : depuis le début).
+    Users(Option<Cursor>),
+    /// Groupes situés après le curseur (`None` : depuis le début).
+    Groups(Option<Cursor>),
+}
+
+impl Resume {
+    fn encode(&self) -> Vec<u8> {
+        let (stage, after) = match self {
+            Resume::Offset(offset) => return encode_paged_cookie(*offset),
+            Resume::Statics(served) => {
+                let mut out = CURSOR_COOKIE_MAGIC.to_vec();
+                out.push(0);
+                out.extend_from_slice(&(*served as u64).to_be_bytes());
+                return out;
+            }
+            Resume::Users(after) => (1, after),
+            Resume::Groups(after) => (2, after),
+        };
+        let mut out = CURSOR_COOKIE_MAGIC.to_vec();
+        out.push(stage);
+        match after {
+            None => out.push(0),
+            Some((key, id)) => {
+                out.push(1);
+                out.extend_from_slice(id.as_bytes());
+                out.extend_from_slice(key.as_bytes());
+            }
+        }
+        out
+    }
+
+    /// Cookie vide = début ; `None` : illisible (refus, jamais interprété).
+    /// Le début vaut `Offset(0)` ; l'appelant choisit son format.
+    fn decode(cookie: &[u8]) -> Option<Resume> {
+        let Some(body) = cookie.strip_prefix(&CURSOR_COOKIE_MAGIC) else {
+            return decode_paged_cookie(cookie).map(Resume::Offset);
+        };
+        let (&stage, rest) = body.split_first()?;
+        if stage == 0 {
+            let served: [u8; 8] = rest.try_into().ok()?;
+            return Some(Resume::Statics(u64::from_be_bytes(served) as usize));
+        }
+        let after = match rest.split_first()? {
+            (0, []) => None,
+            (1, tail) if tail.len() >= 16 => {
+                let (id, key) = tail.split_at(16);
+                Some((
+                    String::from_utf8(key.to_vec()).ok()?,
+                    Uuid::from_slice(id).ok()?,
+                ))
+            }
+            _ => return None,
+        };
+        match stage {
+            1 => Some(Resume::Users(after)),
+            2 => Some(Resume::Groups(after)),
+            _ => None,
+        }
+    }
+}
+
 fn result(code: LdapResultCode, message: &str) -> LdapResult {
     LdapResult {
         code,
@@ -1357,10 +1446,13 @@ impl Session {
     /// énumérer toute la plage, page par page, dans l'ordre stable du
     /// parcours (entrées statiques, puis utilisateurs et groupes dans
     /// l'ordre du Core — ordre byte de l'index). Le cookie est SANS ÉTAT :
-    /// il encode l'index de reprise dans cet ordre ; une écriture entre
-    /// deux pages peut donc décaler la fin de l'énumération (choix
-    /// documenté — standard des cookies stateless, pas d'état serveur à
-    /// purger ni à faire expirer).
+    /// avec l'index d'entrées il porte la dernière clé servie et la page
+    /// suivante reprend juste après (coût indépendant du rang de la page,
+    /// et une écriture entre deux pages ne décale plus rien : une entrée
+    /// créée avant le curseur n'est pas rejouée, une supprimée ne fait pas
+    /// sauter sa voisine) ; sans index il encode un rang de reprise, et
+    /// une écriture peut décaler la fin de l'énumération. Aucun état
+    /// serveur à purger ni à faire expirer.
     async fn do_search_paged(
         &mut self,
         msgid: i32,
@@ -1390,9 +1482,24 @@ impl Session {
             )];
         }
 
-        let offset = match decode_paged_cookie(&cookie) {
-            Some(offset) => offset,
-            None => {
+        let resume = if cookie.is_empty() {
+            // Début : cookies à curseur si l'index est là.
+            match self.app.index {
+                Some(_) => Some(Resume::Statics(0)),
+                None => Some(Resume::Offset(0)),
+            }
+        } else {
+            Resume::decode(&cookie)
+        };
+        let offset = match resume {
+            // Un cookie à curseur n'a de sens qu'avec l'index d'entrées.
+            Some(Resume::Offset(offset)) => offset,
+            Some(resume) if self.app.index.is_some() => {
+                return self
+                    .do_search_cursor(msgid, req, size as usize, resume)
+                    .await;
+            }
+            _ => {
                 return vec![self.search_done(
                     msgid,
                     LdapResultCode::UnwillingToPerform,
@@ -1432,6 +1539,96 @@ impl Session {
         };
         msgs.push(self.search_done_paged(msgid, LdapResultCode::Success, "", next));
         msgs
+    }
+
+    /// Page suivante par curseur (index d'entrées) : la page elle-même et
+    /// une entrée de plus, qui prouve qu'il en reste.
+    async fn do_search_cursor(
+        &mut self,
+        msgid: i32,
+        req: LdapSearchRequest,
+        page: usize,
+        resume: Resume,
+    ) -> Vec<LdapMsg> {
+        let (entries, next) = match self.collect_page(&req, page, resume).await {
+            Ok(found) => found,
+            Err((code, message)) => return vec![self.search_done(msgid, code, message)],
+        };
+        let mut msgs: Vec<LdapMsg> = entries
+            .iter()
+            .map(|e| LdapMsg {
+                msgid,
+                op: LdapOp::SearchResultEntry(LdapSearchResultEntry {
+                    dn: e.dn.to_string(),
+                    attributes: e.select(&req.attrs, req.typesonly),
+                }),
+                ctrl: Vec::new(),
+            })
+            .collect();
+        let cookie = next.map(|r| r.encode()).unwrap_or_default();
+        msgs.push(self.search_done_paged(msgid, LdapResultCode::Success, "", cookie));
+        msgs
+    }
+
+    /// Les `page` entrées à partir de `resume`, et où reprendre s'il en
+    /// reste. Réservé aux annuaires à index d'entrées.
+    async fn collect_page(
+        &self,
+        req: &LdapSearchRequest,
+        page: usize,
+        resume: Resume,
+    ) -> Result<(Vec<Arc<LdapEntry>>, Option<Resume>), SearchError> {
+        let Some(index) = &self.app.index else {
+            return Err((LdapResultCode::UnwillingToPerform, "cookie invalide"));
+        };
+        let prepared = filter::prepare(&req.filter);
+        let segments = self.segments(req, &prepared).await?;
+        let (skipped, users_after, groups_after, users) = match resume {
+            Resume::Statics(served) => (served, None, None, true),
+            Resume::Users(after) => (usize::MAX, after, None, true),
+            Resume::Groups(after) => (usize::MAX, None, after, false),
+            Resume::Offset(_) => {
+                return Err((LdapResultCode::UnwillingToPerform, "cookie invalide"));
+            }
+        };
+        // `out` se remplit dans l'ordre ; `statics_end` et `users_end`
+        // disent à quelle étape appartient chaque entrée.
+        let mut out: Vec<Arc<LdapEntry>> = segments
+            .statics
+            .iter()
+            .skip(skipped)
+            .take(page + 1)
+            .cloned()
+            .collect();
+        let statics_end = out.len();
+        if users && segments.users && out.len() <= page {
+            index
+                .search(Kind::User, &prepared, users_after, page, &mut out)
+                .await;
+        }
+        let users_end = out.len();
+        if segments.groups && out.len() <= page {
+            index
+                .search(Kind::Group, &prepared, groups_after, page, &mut out)
+                .await;
+        }
+        if out.len() <= page {
+            return Ok((out, None));
+        }
+        out.truncate(page);
+        // Reprise : juste après la dernière entrée de la page.
+        let last = page - 1;
+        let next = if last < statics_end {
+            Resume::Statics(skipped.min(segments.statics.len()) + last + 1)
+        } else {
+            let cursor = cursor_of(&out[last]).ok_or((LdapResultCode::Other, "erreur interne"))?;
+            if last < users_end {
+                Resume::Users(Some(cursor))
+            } else {
+                Resume::Groups(Some(cursor))
+            }
+        };
+        Ok((out, Some(next)))
     }
 
     async fn do_search(
@@ -1570,56 +1767,82 @@ impl Session {
     ) -> Result<Vec<Arc<LdapEntry>>, SearchError> {
         let f = &req.filter;
         let prepared = filter::prepare(f);
-        let mut out: Vec<Arc<LdapEntry>> = Vec::new();
-        let push_static = |e: &Arc<LdapEntry>, out: &mut Vec<Arc<LdapEntry>>| {
+        let segments = self.segments(req, &prepared).await?;
+        let mut out = segments.statics;
+        if segments.users && out.len() <= limit {
+            self.collect_users(f, &prepared, limit, &mut out).await?;
+        }
+        if segments.groups && out.len() <= limit {
+            self.collect_groups(f, &prepared, limit, &mut out).await?;
+        }
+        Ok(out)
+    }
+
+    /// Ce qu'une recherche parcourt, dans l'ordre de service : les
+    /// entrées statiques (déjà filtrées), puis les utilisateurs, puis les
+    /// groupes de l'annuaire.
+    async fn segments(
+        &self,
+        req: &LdapSearchRequest,
+        prepared: &filter::PreparedFilter,
+    ) -> Result<Segments, SearchError> {
+        let mut seg = Segments::default();
+        let entries = &self.app.entries;
+        let mut push_static = |e: &Arc<LdapEntry>| {
             if prepared.matches(e) {
-                out.push(Arc::clone(e));
+                seg.statics.push(Arc::clone(e));
             }
         };
+        let (mut users, mut groups) = (false, false);
         let target = self.app.classify_request(&req.base);
 
         use LdapSearchScope::{Base, Children, OneLevel, Subtree};
         match target {
             Target::RootDse => match req.scope {
-                Base => push_static(&self.app.entries.root_dse, &mut out),
+                Base => push_static(&entries.root_dse),
                 // Décision M4 : base vide hors scope base = tout le suffixe
                 // (les clients suffix-less sont rares ; on les sert).
                 OneLevel | Subtree | Children => {
-                    self.collect_suffix(f, &prepared, limit, &mut out).await?
+                    for e in [&entries.base, &entries.people, &entries.groups] {
+                        push_static(e);
+                    }
+                    (users, groups) = (true, true);
                 }
             },
             Target::Base => match req.scope {
-                Base => push_static(&self.app.entries.base, &mut out),
+                Base => push_static(&entries.base),
                 OneLevel => {
-                    for e in [&self.app.entries.people, &self.app.entries.groups] {
-                        if out.len() > limit {
-                            break;
-                        }
-                        push_static(e, &mut out);
+                    for e in [&entries.people, &entries.groups] {
+                        push_static(e);
                     }
                 }
-                Subtree | Children => self.collect_suffix(f, &prepared, limit, &mut out).await?,
+                Subtree | Children => {
+                    for e in [&entries.base, &entries.people, &entries.groups] {
+                        push_static(e);
+                    }
+                    (users, groups) = (true, true);
+                }
             },
             Target::PeopleOu => match req.scope {
-                Base => push_static(&self.app.entries.people, &mut out),
-                OneLevel => self.collect_users(f, &prepared, limit, &mut out).await?,
+                Base => push_static(&entries.people),
+                OneLevel => users = true,
                 Subtree | Children => {
-                    push_static(&self.app.entries.people, &mut out);
-                    self.collect_users(f, &prepared, limit, &mut out).await?;
+                    push_static(&entries.people);
+                    users = true;
                 }
             },
             Target::GroupsOu => match req.scope {
-                Base => push_static(&self.app.entries.groups, &mut out),
-                OneLevel => self.collect_groups(f, &prepared, limit, &mut out).await?,
+                Base => push_static(&entries.groups),
+                OneLevel => groups = true,
                 Subtree | Children => {
-                    push_static(&self.app.entries.groups, &mut out);
-                    self.collect_groups(f, &prepared, limit, &mut out).await?;
+                    push_static(&entries.groups);
+                    groups = true;
                 }
             },
             // Entrée de schéma (RFC 4512 §4.2) : servie en scope base
             // (et subtree : elle n'a pas d'enfant, scope one = rien).
             Target::Subschema => match req.scope {
-                Base | Subtree | Children => push_static(&self.app.entries.subschema, &mut out),
+                Base | Subtree | Children => push_static(&entries.subschema),
                 OneLevel => {}
             },
             // Un utilisateur ou un groupe n'a pas d'enfant : scope one =
@@ -1630,43 +1853,14 @@ impl Session {
                     let Some(e) = self.entry_for_target(&target).await.map_err(internal)? else {
                         return Err((LdapResultCode::NoSuchObject, "base inexistante"));
                     };
-                    push_static(&e, &mut out);
+                    push_static(&e);
                 }
             },
             Target::Unknown => return Err((LdapResultCode::NoSuchObject, "base inexistante")),
         }
-        Ok(out)
-    }
-
-    /// Sous-arbre complet depuis la base : base, les deux OU, les
-    /// utilisateurs, puis les groupes (ordre stable).
-    async fn collect_suffix(
-        &self,
-        f: &LdapFilter,
-        prepared: &filter::PreparedFilter,
-        limit: usize,
-        out: &mut Vec<Arc<LdapEntry>>,
-    ) -> Result<(), SearchError> {
-        if prepared.matches(&self.app.entries.base) {
-            out.push(Arc::clone(&self.app.entries.base));
-        }
-        for e in [&self.app.entries.people, &self.app.entries.groups] {
-            if out.len() > limit {
-                return Ok(());
-            }
-            if prepared.matches(e) {
-                out.push(Arc::clone(e));
-            }
-        }
-        if out.len() > limit {
-            return Ok(());
-        }
-        self.collect_users(f, prepared, limit, out).await?;
-        if out.len() > limit {
-            return Ok(());
-        }
-        self.collect_groups(f, prepared, limit, out).await?;
-        Ok(())
+        seg.users = users;
+        seg.groups = groups;
+        Ok(seg)
     }
 
     /// Utilisateurs, arrêt dès `limit + 1` matchs. Avec un index (P0), le
@@ -1683,7 +1877,7 @@ impl Session {
         out: &mut Vec<Arc<LdapEntry>>,
     ) -> Result<(), SearchError> {
         if let Some(index) = &self.app.index {
-            index.search(Kind::User, prepared, limit, out).await;
+            index.search(Kind::User, prepared, None, limit, out).await;
             return Ok(());
         }
         // Chemin rapide : égalité sur un attribut indexé (`uid` via
@@ -1822,7 +2016,7 @@ impl Session {
         out: &mut Vec<Arc<LdapEntry>>,
     ) -> Result<(), SearchError> {
         if let Some(index) = &self.app.index {
-            index.search(Kind::Group, prepared, limit, out).await;
+            index.search(Kind::Group, prepared, None, limit, out).await;
             return Ok(());
         }
         // Chemin rapide : égalité sur `cn` (displayName unique, RDN du

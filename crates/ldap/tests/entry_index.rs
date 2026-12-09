@@ -13,6 +13,7 @@ use ldap_scim_core::model::{
     Email, EnterpriseUser, GroupInput, ManagerRef, MemberRef, User, UserInput,
 };
 use ldap_scim_ldap::{LdapConfig, serve};
+use ldap3::controls::{ControlParser, PagedResults, RawControl};
 use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
@@ -347,4 +348,170 @@ async fn une_ecriture_en_vol_ne_bloque_pas_les_recherches() {
             .len(),
         1
     );
+}
+
+const OID_PAGED: &str = "1.2.840.113556.1.4.319";
+
+/// Une page (RFC 2696) : DN des entrées, code, cookie suivant.
+async fn page(
+    ldap: &mut Ldap,
+    base: &str,
+    filter: &str,
+    size: i32,
+    cookie: Vec<u8>,
+) -> (Vec<String>, u32, Vec<u8>) {
+    let control: RawControl = PagedResults { size, cookie }.into();
+    let result = ldap
+        .with_controls(vec![control])
+        .search(base, Scope::Subtree, filter, vec!["entryUUID"])
+        .await
+        .expect("recherche");
+    let next = result
+        .1
+        .ctrls
+        .iter()
+        .find(|c| c.1.ctype == OID_PAGED)
+        .map(|c| PagedResults::parse(c.1.val.as_deref().expect("valeur")).cookie)
+        .unwrap_or_default();
+    let dns = result
+        .0
+        .into_iter()
+        .map(|e| SearchEntry::construct(e).dn)
+        .collect();
+    (dns, result.1.rc, next)
+}
+
+/// Toute l'énumération paginée : (DN dans l'ordre, nombre de pages).
+async fn enumerate(ldap: &mut Ldap, base: &str, filter: &str, size: i32) -> (Vec<String>, usize) {
+    let (mut all, mut cookie, mut pages) = (Vec::new(), Vec::new(), 0);
+    loop {
+        let (dns, rc, next) = page(ldap, base, filter, size, cookie).await;
+        assert_eq!(rc, 0, "{base} {filter} taille {size}");
+        assert!(dns.len() <= size as usize, "page plus grande que demandée");
+        all.extend(dns);
+        pages += 1;
+        assert!(pages < 200, "l'énumération ne finit pas");
+        if next.is_empty() {
+            return (all, pages);
+        }
+        cookie = next;
+    }
+}
+
+/// Le curseur reprend juste après la dernière entrée servie : mêmes
+/// entrées, même ordre et sans doublon que la recherche non paginée, pour
+/// toute taille de page (dont celles qui coupent les entrées statiques) ;
+/// un cookie à curseur forgé est refusé, et un serveur sans index
+/// n'accepte pas ceux de l'autre.
+#[tokio::test]
+async fn la_pagination_par_curseur_enumere_comme_la_recherche_complete() {
+    let (_guard, pool) = exclusive().await;
+    let cache = CachedDirectory::load(PgDirectory::new(pool.clone()))
+        .await
+        .unwrap();
+    let mut users = Vec::new();
+    for n in 0..11 {
+        users.push(
+            cache
+                .create_user(input(&format!("u{n:02}"), None))
+                .await
+                .unwrap(),
+        );
+    }
+    for n in 0..4 {
+        let members: Vec<&User> = users.iter().skip(n).take(3).collect();
+        cache
+            .create_group(group(&format!("g{n}"), &members))
+            .await
+            .unwrap();
+    }
+    let mut indexed = start(Arc::new(cache.clone())).await;
+
+    for (base, filter) in [
+        (BASE, "(objectClass=*)"),
+        (BASE, "(objectClass=inetOrgPerson)"),
+        (BASE, "(|(uid=u0*)(cn=g*))"),
+        (BASE, "(cn=nobody)"),
+        (PEOPLE, "(objectClass=*)"),
+        (GROUPS, "(objectClass=*)"),
+    ] {
+        let want: Vec<String> = search(&mut indexed, base, Scope::Subtree, filter)
+            .await
+            .1
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
+        for size in [1, 2, 3, 4, 5, 7, 100] {
+            let (got, pages) = enumerate(&mut indexed, base, filter, size).await;
+            assert_eq!(got, want, "{base} {filter} taille {size}");
+            assert!(pages <= want.len() / size as usize + 1, "pages inutiles");
+        }
+    }
+
+    // Un cookie à curseur illisible, ou venu d'un autre format : refus.
+    for forged in [
+        b"LK".to_vec(),
+        b"LK\x09\x00".to_vec(),
+        b"LK\x01\x01abc".to_vec(),
+        b"LK\x00\x01".to_vec(),
+    ] {
+        let (_, rc, _) = page(&mut indexed, BASE, "(objectClass=*)", 5, forged).await;
+        assert_eq!(rc, 53, "cookie forgé");
+    }
+
+    // Sans index d'entrées, seuls les cookies à rang existent.
+    let mut naive = start(Arc::new(PgDirectory::new(pool.clone()))).await;
+    let (_, rc, cookie) = page(&mut indexed, BASE, "(objectClass=*)", 5, Vec::new()).await;
+    assert_eq!(rc, 0);
+    assert!(cookie.starts_with(b"LK"));
+    let (_, rc, _) = page(&mut naive, BASE, "(objectClass=*)", 5, cookie).await;
+    assert_eq!(rc, 53, "cookie à curseur sur un annuaire sans index");
+    let (got, _) = enumerate(&mut naive, BASE, "(objectClass=*)", 5).await;
+    let want: Vec<String> = search(&mut naive, BASE, Scope::Subtree, "(objectClass=*)")
+        .await
+        .1
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// Une écriture entre deux pages ne décale rien : une entrée créée avant
+/// le curseur n'est pas rejouée, une supprimée ne fait pas sauter sa
+/// voisine, une créée après est servie.
+#[tokio::test]
+async fn une_ecriture_entre_deux_pages_ne_decale_pas_la_suite() {
+    let (_guard, pool) = exclusive().await;
+    let cache = CachedDirectory::load(PgDirectory::new(pool.clone()))
+        .await
+        .unwrap();
+    let mut users = Vec::new();
+    for n in [10, 20, 30, 40, 50, 60] {
+        users.push(
+            cache
+                .create_user(input(&format!("u{n}"), None))
+                .await
+                .unwrap(),
+        );
+    }
+    let mut ldap = start(Arc::new(cache.clone())).await;
+
+    // Statiques : base, people, groups ; puis u10, u20, u30 en page 2.
+    let (first, _, cookie) = page(&mut ldap, BASE, "(objectClass=*)", 5, Vec::new()).await;
+    assert_eq!(first.last().unwrap(), &user_dn("u20"));
+    cache.create_user(input("u15", None)).await.unwrap(); // avant le curseur
+    cache.delete_user(users[0].id).await.unwrap(); // u10, déjà servi
+    cache.delete_user(users[2].id).await.unwrap(); // u30, pas encore servi
+    cache.create_user(input("u55", None)).await.unwrap(); // après le curseur
+
+    let mut rest = Vec::new();
+    let mut cookie = cookie;
+    while !cookie.is_empty() {
+        let (dns, rc, next) = page(&mut ldap, BASE, "(objectClass=*)", 2, cookie).await;
+        assert_eq!(rc, 0);
+        rest.extend(dns);
+        cookie = next;
+    }
+    let want: Vec<String> = ["u40", "u50", "u55", "u60"].map(user_dn).into();
+    assert_eq!(rest, want);
 }
