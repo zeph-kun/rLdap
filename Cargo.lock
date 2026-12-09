@@ -1130,6 +1130,7 @@ name = "ldap_scim_server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "http-body",
  "http-body-util",

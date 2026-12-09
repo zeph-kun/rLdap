@@ -210,6 +210,25 @@ pub struct UserInput {
     /// Haché en argon2id par le Core ; jamais renvoyé par les vues.
     pub password: Option<String>,
     pub enterprise: Option<EnterpriseUser>,
+    /// Import seulement (`POST` uniquement, jamais lu par `PUT`) : hash
+    /// hérité (`{SSHA}…`, PBKDF2, bcrypt, sha-crypt, argon2) stocké tel
+    /// quel, puis re-haché en argon2id au premier bind réussi. Refusé s'il
+    /// n'est pas d'un schéma que le bind sait vérifier, ou avec `password`.
+    pub imported_hash: Option<String>,
+    /// Import seulement : identifiants POSIX repris d'un annuaire existant
+    /// au lieu d'être attribués par le Core.
+    pub posix: Option<PosixInput>,
+}
+
+/// Identifiants POSIX d'un compte importé. Les séquences du Core avancent
+/// au-delà, pour que les attributions suivantes n'entrent pas en collision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PosixInput {
+    pub uid_number: i32,
+    /// `None` : égal à `uid_number`, comme pour un compte créé par le Core.
+    pub gid_number: Option<i32>,
+    /// `None` : `/home/<userName>`.
+    pub home_directory: Option<String>,
 }
 
 /// Corps d'un `POST /Groups` ou dun `PUT /Groups/{id}` : l'appartenance se
@@ -221,6 +240,9 @@ pub struct GroupInput {
     /// `value` = id d'utilisateur ; `display`/`$ref` sont ignorés à
     /// l'écriture et recalculés à la lecture.
     pub members: Vec<MemberRef>,
+    /// Import seulement (`POST` uniquement) : `gidNumber` repris d'un
+    /// annuaire existant au lieu d'être attribué par le Core.
+    pub gid_number: Option<i32>,
 }
 
 /// Une opération `PATCH` (RFC 7644 §3.5.2), déjà typée : la vue a validé le

@@ -134,6 +134,7 @@ ldap_scim_server              # = serve : sert SCIM + LDAP (migrations au démar
 ldap_scim_server migrate      # applique les migrations puis sort (job d'init, CI)
 ldap_scim_server healthcheck  # sonde /healthz en local : code 0 si 200, 1 sinon
 ldap_scim_server healthcheck --addr 10.0.0.5:8888 --path /readyz
+ldap_scim_server import-ldif export.ldif      # importe un export LDIF (voir plus bas)
 ldap_scim_server help
 ```
 
@@ -144,6 +145,43 @@ par une connexion dédiée, hors pool et sans `statement_timeout`.
 `healthcheck` lit `SCIM_BIND` comme le serveur (`0.0.0.0` devient
 `127.0.0.1`) et parle HTTP/1.1 sans dépendance externe : c'est la sonde
 de l'image Docker. Codes de sortie : 0 succès, 1 échec, 2 usage invalide.
+
+### Migrer depuis OpenLDAP, OpenDJ ou IBM SDS : `import-ldif`
+
+```bash
+slapcat -b dc=example,dc=org > export.ldif          # ou ldapsearch -LLL …
+ldap_scim_server import-ldif --dry-run export.ldif  # traduit, n'écrit rien
+ldap_scim_server import-ldif export.ldif            # écrit (DATABASE_URL exigée)
+```
+
+Le fichier est lu et traduit en entier avant toute écriture : une erreur
+de syntaxe (avec son numéro de ligne) n'importe rien. Ensuite chaque
+entrée est écrite pour elle-même ; le rapport donne ce qui est créé, ce
+qui existait déjà, les erreurs et les avertissements. Code de sortie 1
+s'il reste une erreur d'entrée. Relancer le même fichier est sans danger :
+un compte ou un groupe déjà présent est laissé tel quel (attention : le
+jeu de démonstration `alice`, `bob`, `carol`, `engineering`, `sales`
+existe sur toute base migrée, et masque un compte de même nom du LDIF).
+
+| Dans le LDIF | Dans l'annuaire |
+|---|---|
+| `inetOrgPerson`, `person`, `organizationalPerson`, `posixAccount` | utilisateur ; `uid` → `userName` |
+| `groupOfNames`, `groupOfUniqueNames`, `posixGroup` | groupe ; `cn` → `displayName` ; `member`, `uniqueMember` (DN) et `memberUid` → membres |
+| `uidNumber`, `gidNumber`, `homeDirectory` | repris tels quels (les fichiers appartiennent à ces numéros) ; absents, le Core les attribue. Les séquences avancent au-delà. Un numéro déjà pris est une erreur d'entrée |
+| `userPassword` : `{SSHA*}`, `{SHA*}`, PBKDF2, bcrypt, sha-crypt, argon2 | gardé tel quel, re-haché en argon2id au premier bind réussi |
+| `userPassword` : `{CLEARTEXT}…` ou sans schéma | haché en argon2id |
+| `userPassword` : autre schéma (`{MD5}`, `{SMD5}`, `{AES}`…) | compte créé sans mot de passe, avec un avertissement (le secret n'est jamais affiché) |
+| `pwdAccountLockedTime` | `active: false` |
+| `manager` | `manager` (résolu après tous les comptes : les cycles passent) |
+| autres attributs (`loginShell`…) | ignorés, comptés au rapport |
+
+Les `id` sont nouveaux (`entryUUID` n'est pas repris). Un membre qui n'est
+pas un utilisateur importé ou existant (groupe imbriqué, compte hors du
+fichier) est ignoré avec un avertissement qui le nomme. Les écritures sont
+auditées avec la source `import` et l'acteur `import-ldif`, et les
+instances qui servent déjà reçoivent chaque écriture par NOTIFY. Hors
+périmètre : `changetype` autre que `add`, valeurs par URL
+(`attr:< file://…`), contrôles LDIF.
 
 ### Variables d'exploitation
 

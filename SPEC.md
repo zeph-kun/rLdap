@@ -63,7 +63,7 @@ Apps legacy ─────► Vue LDAP (TCP) ───┘
 - `Group.displayName` : unique, car il sert de RDN LDAP.
 - L'appartenance se modifie par `Group.members`. `User.groups` est en lecture seule.
 - Attribut absent, `null` et `[]` signifient tous « non assigné » (RFC 7643 §2.5).
-- Chaque écriture passe par le Core avec son auteur et sa source (SCIM ou LDAP), et émet un événement `tracing`.
+- Chaque écriture passe par le Core avec son auteur et sa source (SCIM, LDAP ou `import` pour `import-ldif`), et émet un événement `tracing`.
 
 ### Sécurité
 
@@ -291,6 +291,16 @@ un pointeur d'invalidation, pas un transport de valeur).
   coupure, fail-closed si vide) ; la comparaison en temps constant par
   élément révèle l'*indice* du token qui matche — tous publics
   (configuration), écart nul en pratique.
+- **Import LDIF** (`import-ldif`, README « Migrer depuis… ») : le seul
+  chemin qui écrit un hash tel quel (`UserInput.imported_hash`, refusé
+  s'il n'est pas d'un schéma que le bind vérifie) et des identifiants
+  POSIX choisis (`UserInput.posix`, `GroupInput.gid_number`), `POST`
+  seulement : `PUT`, SCIM et LDAP ne les lisent jamais. Les séquences
+  `uid_number_seq` et `gid_number_seq` avancent au-delà des numéros
+  repris. Lecture complète avant écriture (la syntaxe est tout ou rien),
+  puis écriture entrée par entrée avec rapport, idempotente : l'existant
+  est détecté par nom AVANT l'écriture, car PostgreSQL signalerait la
+  collision d'`uid_number` plutôt que celle du nom.
 - **Tokens SCIM nommés** : `SCIM_NAMED_TOKENS` (`nom:secret`, séparés par
   des virgules) s'ajoute à `SCIM_BEARER_TOKEN`, qui peut alors rester
   vide. Le nom est l'acteur de `audit_log` pour les écritures faites avec

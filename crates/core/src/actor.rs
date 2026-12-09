@@ -19,6 +19,8 @@ use std::future::Future;
 pub enum Source {
     Scim,
     Ldap,
+    /// Import en masse (`import-ldif`).
+    Import,
 }
 
 impl Source {
@@ -27,6 +29,7 @@ impl Source {
         match self {
             Source::Scim => "scim",
             Source::Ldap => "ldap",
+            Source::Import => "import",
         }
     }
 }
@@ -46,6 +49,13 @@ impl Actor {
     pub fn scim(name: impl Into<String>) -> Self {
         Self {
             source: Source::Scim,
+            name: name.into(),
+        }
+    }
+
+    pub fn import(name: impl Into<String>) -> Self {
+        Self {
+            source: Source::Import,
             name: name.into(),
         }
     }

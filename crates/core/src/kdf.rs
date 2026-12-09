@@ -199,6 +199,12 @@ impl Kdf {
             .unwrap_or_default()
     }
 
+    /// Un hash déjà calculé (import) est-il d'un schéma que le bind sait
+    /// vérifier ? Ne calcule rien : classe seulement la valeur.
+    pub fn accepts_stored(stored: &str) -> bool {
+        !matches!(schemes::parse(stored), schemes::Stored::Unknown)
+    }
+
     /// Exécute `job` sur le pool bloquant, sous un permis du sémaphore.
     /// `None` si la tâche a paniqué (bug) : l'appelant échoue fermé.
     async fn run<T, F>(&self, job: F) -> Option<T>

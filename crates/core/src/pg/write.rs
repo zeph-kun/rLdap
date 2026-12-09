@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use crate::actor;
 use crate::directory::Directory;
 use crate::error::DirectoryError;
+use crate::kdf::Kdf;
 use crate::model::{EnterpriseUser, Group, GroupInput, Name, User, UserInput};
 use crate::patch;
 use serde_json::Value;
@@ -83,6 +84,24 @@ pub(super) fn map_write_error(err: sqlx::Error) -> DirectoryError {
 }
 
 /// La collision vient-elle d'un `uidNumber`/`gidNumber` déjà pris (retry) ?
+/// Fait avancer une séquence POSIX au moins jusqu'à `used` : les
+/// attributions suivantes ne rencontrent pas un identifiant importé.
+/// `setval` n'est pas transactionnel, et ne recule jamais ici.
+async fn advance_sequence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    sequence: &str,
+    used: i32,
+) -> Result<(), DirectoryError> {
+    // Nom de séquence : littéral du code appelant, jamais une entrée.
+    let (_,): (i64,) = sqlx::query_as(&format!(
+        "SELECT setval('{sequence}', GREATEST((SELECT last_value FROM {sequence}), $1))"
+    ))
+    .bind(i64::from(used))
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 fn is_posix_collision(err: &DirectoryError) -> bool {
     matches!(err, DirectoryError::Uniqueness(c)
         if c.contains("uid_number") || c.contains("gid_number"))
@@ -251,13 +270,28 @@ pub(super) async fn create_user(
     let active = input.active.unwrap_or(true);
     // Hachage AVANT toute transaction : le KDF ne tient ni connexion ni
     // verrou.
-    let password_hash = match &input.password {
-        Some(plain) => Some(hash_password(dir, plain).await?),
-        None => None,
+    let password_hash = match (&input.password, &input.imported_hash) {
+        (Some(_), Some(_)) => {
+            return Err(DirectoryError::Invalid(
+                "password et hash importé s'excluent".into(),
+            ));
+        }
+        (Some(plain), None) => Some(hash_password(dir, plain).await?),
+        // Stocké tel quel : re-haché au premier bind réussi.
+        (None, Some(stored)) if Kdf::accepts_stored(stored) => Some(stored.clone()),
+        (None, Some(_)) => {
+            return Err(DirectoryError::Invalid(
+                "hash importé d'un schéma non pris en charge".into(),
+            ));
+        }
+        (None, None) => None,
     };
     let (formatted, family, given) = name_parts(&input.name);
     let (employee_number, department, manager_id) = enterprise_parts(&input.enterprise);
     let emails = Json(input.emails);
+    // Import : identifiants repris tels quels, une collision est une
+    // erreur (rien à retenter).
+    let explicit = input.posix.clone();
 
     let mut created = false;
     for _ in 0..POSIX_ID_ATTEMPTS {
@@ -266,15 +300,28 @@ pub(super) async fn create_user(
         let mut tx = dir.pool.begin().await?;
         // uid_number = nextval('uid_number_seq'), gid_number = même
         // valeur (SPEC.md : attribués par le Core, persistés, stables).
-        let (n,): (i32,) = sqlx::query_as("SELECT nextval('uid_number_seq')::int")
-            .fetch_one(&mut *tx)
-            .await?;
+        let (uid, gid, home) = match &explicit {
+            Some(posix) => (
+                posix.uid_number,
+                posix.gid_number.unwrap_or(posix.uid_number),
+                posix
+                    .home_directory
+                    .clone()
+                    .unwrap_or_else(|| format!("/home/{}", input.user_name)),
+            ),
+            None => {
+                let (n,): (i32,) = sqlx::query_as("SELECT nextval('uid_number_seq')::int")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                (n, n, format!("/home/{}", input.user_name))
+            }
+        };
         // `version` (1) et `change_xid` (xid courant) : valeurs par défaut.
         let result = sqlx::query(
             "INSERT INTO users (id, external_id, user_name, formatted_name, family_name, \
                  given_name, display_name, emails, active, password_hash, employee_number, \
                  department, manager_id, uid_number, gid_number, home_directory) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, $15)",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(id)
         .bind(&input.external_id)
@@ -289,12 +336,17 @@ pub(super) async fn create_user(
         .bind(&employee_number)
         .bind(&department)
         .bind(manager_id)
-        .bind(n)
-        .bind(format!("/home/{}", input.user_name))
+        .bind(uid)
+        .bind(gid)
+        .bind(home)
         .execute(&mut *tx)
         .await;
         match result {
             Ok(_) => {
+                if explicit.is_some() {
+                    advance_sequence(&mut tx, "uid_number_seq", uid).await?;
+                    advance_sequence(&mut tx, "gid_number_seq", gid).await?;
+                }
                 // M6 : l'audit part avec l'écriture, dans la même
                 // transaction. Aucun secret dans `detail`.
                 audit_write(
@@ -312,7 +364,7 @@ pub(super) async fn create_user(
             }
             Err(e) => {
                 let mapped = map_write_error(e);
-                if is_posix_collision(&mapped) {
+                if is_posix_collision(&mapped) && explicit.is_none() {
                     continue; // tx abandonnée => rollback, on retente
                 }
                 return Err(mapped);
@@ -454,9 +506,15 @@ pub(super) async fn create_group(
         // Transaction : gidNumber, groupe, membres et audit ensemble ; un
         // membre inconnu (FK) invalide la création entière.
         let mut tx = dir.pool.begin().await?;
-        let (n,): (i32,) = sqlx::query_as("SELECT nextval('gid_number_seq')::int")
-            .fetch_one(&mut *tx)
-            .await?;
+        let n = match input.gid_number {
+            Some(gid) => gid,
+            None => {
+                let (n,): (i32,) = sqlx::query_as("SELECT nextval('gid_number_seq')::int")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                n
+            }
+        };
         let result = sqlx::query(
             "INSERT INTO groups (id, external_id, display_name, gid_number) \
                  VALUES ($1, $2, $3, $4)",
@@ -469,6 +527,9 @@ pub(super) async fn create_group(
         .await;
         match result {
             Ok(_) => {
+                if input.gid_number.is_some() {
+                    advance_sequence(&mut tx, "gid_number_seq", n).await?;
+                }
                 // Tous les membres en UN seul INSERT.
                 add_members(&mut tx, id, &members).await?;
                 // M6 : audit dans la même transaction que la création.
@@ -487,7 +548,7 @@ pub(super) async fn create_group(
             }
             Err(e) => {
                 let mapped = map_write_error(e);
-                if is_posix_collision(&mapped) {
+                if is_posix_collision(&mapped) && input.gid_number.is_none() {
                     continue; // tx abandonnée => rollback, on retente
                 }
                 return Err(mapped);

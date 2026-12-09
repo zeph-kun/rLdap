@@ -20,6 +20,9 @@ mimalloc = ["dep:mimalloc"]
 ldap_scim_core = { workspace = true }
 ldap_scim_scim = { workspace = true }
 ldap_scim_ldap = { workspace = true }
+# import-ldif : valeurs LDIF en base64 (`attr:: …`).
+base64 = "0.22"
+uuid = { workspace = true }
 tokio = { workspace = true }
 sqlx = { workspace = true }
 axum = { workspace = true }
@@ -51,7 +54,6 @@ libc = "0.2"
 http-body = "1"
 tower = { workspace = true, features = ["util"] }
 http-body-util = { workspace = true }
-uuid = { workspace = true }
 sqlx = { workspace = true }
 chrono = { workspace = true }
 # M6 : test métriques — un bind LDAP réel contre le serveur de test.

@@ -84,6 +84,8 @@ async fn populate<D: Directory>(dir: &D, s: &str) -> Fix {
         emails,
         active,
         password: None,
+        imported_hash: None,
+        posix: None,
         enterprise: None,
     };
     // dave : manager d'alice, sans email.
@@ -116,6 +118,8 @@ async fn populate<D: Directory>(dir: &D, s: &str) -> Fix {
             ],
             active: Some(true),
             password: None,
+            imported_hash: None,
+            posix: None,
             enterprise: Some(ldap_scim_core::model::EnterpriseUser {
                 employee_number: Some(format!("E-42-{s}")),
                 department: Some("Engineering".into()),
@@ -152,6 +156,7 @@ async fn populate<D: Directory>(dir: &D, s: &str) -> Fix {
     let group = |name: String, members: Vec<Uuid>| GroupInput {
         external_id: Some(format!("ext-{name}")),
         display_name: name,
+        gid_number: None,
         members: members
             .into_iter()
             .map(|value| MemberRef {

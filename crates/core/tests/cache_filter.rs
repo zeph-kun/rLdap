@@ -149,6 +149,8 @@ async fn populate(pg: &PgDirectory, rng: &mut StdRng) -> World {
             emails,
             active: Some(rng.random_bool(0.7)),
             password: None,
+            imported_hash: None,
+            posix: None,
             enterprise: rng.random_bool(0.6).then(|| EnterpriseUser {
                 employee_number: Some(format!("E-{i}")),
                 department: Some(pick(rng, DEPARTMENTS).to_string()),
@@ -174,6 +176,7 @@ async fn populate(pg: &PgDirectory, rng: &mut StdRng) -> World {
             .create_group(GroupInput {
                 external_id: rng.random_bool(0.5).then(|| format!("G-{i}")),
                 display_name: team.to_string(),
+                gid_number: None,
                 members,
             })
             .await

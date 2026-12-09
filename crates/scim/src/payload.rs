@@ -239,6 +239,10 @@ impl UserPayload {
             // Jamais renvoyé : le modèle de sortie ne l'expose pas.
             password: self.password,
             enterprise,
+            // L'import ne passe jamais par SCIM : hash et POSIX restent
+            // attribués par le Core.
+            imported_hash: None,
+            posix: None,
         })
     }
 }
@@ -307,6 +311,7 @@ impl GroupPayload {
             external_id: self.external_id,
             display_name,
             members,
+            gid_number: None,
         })
     }
 }

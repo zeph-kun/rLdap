@@ -4,16 +4,17 @@
 //! ldap_scim_server [serve]       sert SCIM + LDAP (défaut, sans argument)
 //! ldap_scim_server migrate       applique les migrations puis sort
 //! ldap_scim_server healthcheck   sonde /healthz en local, sort 0 ou 1
+//! ldap_scim_server import-ldif   importe un export LDIF
 //! ```
 //!
 //! Répartition : une sous-commande = un module qui expose `run`, une
-//! variante de [`Command`], une ligne de [`USAGE`]. Les sous-commandes à
-//! venir (`import-ldif`, `export-ldif`) prendront la même forme sans
-//! toucher aux autres.
+//! variante de [`Command`], une ligne de [`USAGE`]. Une sous-commande à
+//! venir (`export-ldif`) prendra la même forme sans toucher aux autres.
 //!
 //! Codes de sortie : 0 succès, 1 échec, 2 erreur d'usage.
 
 pub mod healthcheck;
+pub mod import_ldif;
 pub mod migrate;
 pub mod serve;
 
@@ -38,6 +39,11 @@ Sous-commandes :
   healthcheck   Interroge /healthz en HTTP local (adresse de SCIM_BIND,
                 0.0.0.0 devient 127.0.0.1) et sort 0 si 200, 1 sinon.
                 Options : --addr HÔTE:PORT, --path /chemin
+  import-ldif   Importe un export LDIF (slapcat, ldapsearch -LLL) : utilisateurs,
+                groupes, hash de mot de passe hérités, identifiants POSIX.
+                Usage : import-ldif [--dry-run] FICHIER|-
+                --dry-run traduit sans toucher à la base. Relançable sans
+                danger : l'existant est laissé tel quel.
   help          Affiche cette aide.
   version       Affiche la version.
 
@@ -51,6 +57,7 @@ pub enum Command {
     Serve,
     Migrate,
     Healthcheck(healthcheck::Options),
+    ImportLdif(import_ldif::Options),
     Help,
     Version,
 }
@@ -69,6 +76,7 @@ where
         "serve" => Command::Serve,
         "migrate" => Command::Migrate,
         "healthcheck" => return healthcheck::Options::parse(args).map(Command::Healthcheck),
+        "import-ldif" => return import_ldif::Options::parse(args).map(Command::ImportLdif),
         "help" | "-h" | "--help" => Command::Help,
         "version" | "-V" | "--version" => Command::Version,
         other => return Err(format!("sous-commande inconnue : {other:?}")),
@@ -104,6 +112,7 @@ where
         Command::Healthcheck(options) => healthcheck::run(&options),
         Command::Serve => block_on(serve::run()),
         Command::Migrate => block_on(migrate::run()),
+        Command::ImportLdif(options) => block_on(import_ldif::run(options)),
     }
 }
 
@@ -198,6 +207,18 @@ mod tests {
                 path: "/readyz".into(),
             }))
         );
+    }
+
+    #[test]
+    fn import_ldif_prend_un_fichier() {
+        assert_eq!(
+            parse(args(&["import-ldif", "--dry-run", "a.ldif"])),
+            Ok(Command::ImportLdif(import_ldif::Options {
+                path: "a.ldif".into(),
+                dry_run: true,
+            }))
+        );
+        assert!(parse(args(&["import-ldif"])).is_err());
     }
 
     #[test]

@@ -15,5 +15,7 @@ pub mod hardening;
 pub mod health;
 pub mod http;
 pub mod http_metrics;
+pub mod import;
+pub mod ldif;
 pub mod metrics;
 pub mod process_metrics;

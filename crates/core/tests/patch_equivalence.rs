@@ -102,6 +102,8 @@ fn eq_path(attr: &str, value: &str) -> ScimFilter {
 /// run : la base `ldap_scim_equiv` est partagée entre les exécutions).
 fn initial_input(prefix: &str) -> UserInput {
     UserInput {
+        imported_hash: None,
+        posix: None,
         external_id: Some(format!("{prefix}-ext-42")),
         user_name: format!("{prefix}-user-{}", suffix()),
         name: Some(ldap_scim_core::model::Name {
@@ -435,6 +437,7 @@ async fn patch_group_equivalence() {
     let id_map = vec![(fake_m1.id, pg_m1.id), (fake_m2.id, pg_m2.id)];
 
     let group_input = |members: Vec<Uuid>| GroupInput {
+        gid_number: None,
         display_name: format!("{prefix}-team"),
         external_id: Some(format!("{prefix}-gext")),
         members: members

@@ -186,7 +186,7 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 - **`attributes` et `excludedAttributes` ignorés (fait le 2026-12-09, `crates/scim/src/projection.rs`, sur les `GET` ; le Core charge encore les membres avant de les écarter) :** Entra ID et Okta demandent `excludedAttributes=members` sur `/Groups`. Ici, chaque `GET` renvoie les 10 000 membres d'`all-staff`.
 - **`userName eq "x"` :** c'est la requête que les IdP envoient avant chaque création, et elle va dans PostgreSQL (`cache.rs:566`). Elle doit être servie depuis la RAM (voir P0).
 - **Une seule identité SCIM (fait le 2026-12-09, `SCIM_NAMED_TOKENS`) :** l'acteur d'audit vaut toujours `scim-client` (`write.rs:124`). Avec Okta et un outil RH en parallèle, on ne sait pas qui a écrit quoi. Associer un nom à chaque token, et utiliser ce nom comme acteur.
-- **Pas d'import :**
+- **Pas d'import (fait le 2026-12-09 : `import-ldif`, LDIF, hash hérités et POSIX repris ; hors périmètre : `changetype` autre que `add`) :**
   - ni LDIF, ni import en masse ;
   - aucun hash historique accepté (`{SSHA}`, `{SSHA512}`, `{PBKDF2}`, `{CRYPT}`, bcrypt) ;
   - impossible donc de migrer depuis OpenLDAP, OpenDJ ou IBM SDS (cité dans `cache.rs`) sans réinitialiser tous les mots de passe ;
