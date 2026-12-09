@@ -618,6 +618,12 @@ certificat auto-signé (`rcgen`, dev-dependency). Les tests du binaire
 (configuration, métriques) vivent dans `crates/server/src` ; les tests
 d'intégration SCIM dans `crates/server/tests`.
 
+## Documentation
+
+- [docs/DOC-FONCTIONNELLE.md](docs/DOC-FONCTIONNELLE.md) : ce que fait l'annuaire (données, règles de gestion, fonctions SCIM et LDAP, audit, migration) ;
+- [docs/DOC-TECHNIQUE.md](docs/DOC-TECHNIQUE.md) : architecture, modules, cache et synchronisation, sécurité, déploiement, guide du contributeur ;
+- [SPEC.md](SPEC.md) (invariants et décisions), [BENCH.md](BENCH.md), [docs/PRA.md](docs/PRA.md), [docs/REVUE-PRODUCTION.md](docs/REVUE-PRODUCTION.md).
+
 ## Structure des crates
 
 ```
