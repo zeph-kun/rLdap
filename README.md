@@ -183,6 +183,25 @@ instances qui servent déjà reçoivent chaque écriture par NOTIFY. Hors
 périmètre : `changetype` autre que `add`, valeurs par URL
 (`attr:< file://…`), contrôles LDIF.
 
+### Jeu de démonstration : `scripts/demo-seed.sh`
+
+```bash
+./scripts/demo-seed.sh            # base ldap_scim_demo, 5000 comptes, 5000 groupes
+./scripts/demo-seed.sh --reset    # repart d'une base vide
+DATABASE_URL=postgresql://ldap_scim:ldap_scim@localhost:55432/ldap_scim_demo \
+SCIM_BEARER_TOKEN=… LDAP_READONLY_PASSWORD=… ./target/release/ldap_scim_server
+```
+
+`scripts/demo_ldif.py` génère une entreprise fictive (déterministe pour
+une graine donnée), que le script charge par `import-ldif` dans une base
+dédiée, sans toucher à la base de dev `ldap_scim`. Le jeu contient
+13 départements, 8 sites, un organigramme à 4 niveaux (`manager`), environ 3 %
+de comptes verrouillés, un mot de passe commun `{SSHA}` (`Demo-2026!`)
+et des groupes `tous-les-salaries`, `managers`, `dept-*`, `site-*`,
+`equipe-*`, `app-<appli>-{utilisateurs,admins,lecteurs}`, `projet-*`,
+`liste-*`, `gt-*` et des comités. Variables : `DEMO_DB`, `DEMO_USERS`,
+`DEMO_GROUPS`, `DEMO_PASSWORD`, `DEMO_SEED`. L'import prend environ une minute.
+
 ### Variables d'exploitation
 
 | Variable | Rôle | Défaut |
