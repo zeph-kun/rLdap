@@ -18,6 +18,7 @@ use subtle::ConstantTimeEq;
 use crate::defs;
 use crate::error::{ScimError, scim_json};
 use crate::payload;
+use crate::projection::Projection;
 
 /// État partagé par les handlers : uniquement le seam. `Clone` bon marché
 /// (un `Arc`), exigé par l'extraction `State` d'axum.
@@ -330,6 +331,7 @@ async fn list_users<D: Directory>(
     let params = query_params(query.as_deref())?;
     let page = parse_pagination(&params)?;
     let filter = parse_scim_filter(&params)?;
+    let projection = Projection::from_params(&params);
     // Erreur PENDANT l'évaluation (attribut inconnu) → invalidFilter.
     let result = match &filter {
         Some(f) => state
@@ -355,17 +357,53 @@ async fn list_users<D: Directory>(
             UserEnvelope::new(u)
         })
         .collect::<Vec<_>>();
+    list_response(items, result.total_results, page.start_index, &projection)
+}
+
+/// `ListResponse` des ressources, projetées si la requête le demande
+/// (sans projection, elles sont sérialisées telles quelles).
+fn list_response<T: serde::Serialize>(
+    items: Vec<T>,
+    total: i64,
+    start_index: i64,
+    projection: &Projection,
+) -> Result<Response, ScimError> {
+    if projection.is_all() {
+        return Ok(scim_json(
+            StatusCode::OK,
+            crate::messages::ListResponse::new(total, start_index, items),
+        ));
+    }
+    let items = items
+        .iter()
+        .map(|item| projection.render(item))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(scim_json(
         StatusCode::OK,
-        crate::messages::ListResponse::new(result.total_results, page.start_index, items),
+        crate::messages::ListResponse::new(total, start_index, items),
     ))
+}
+
+/// Une ressource, projetée si la requête le demande.
+fn one_response<T: serde::Serialize>(
+    resource: T,
+    projection: &Projection,
+) -> Result<Response, ScimError> {
+    if projection.is_all() {
+        return Ok(scim_json(StatusCode::OK, resource));
+    }
+    Ok(scim_json(StatusCode::OK, projection.render(&resource)?))
 }
 
 async fn get_user<D: Directory>(
     State(state): State<ScimState<D>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    RawQuery(query): RawQuery,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ScimError> {
+    // Une query illisible n'a pas de sens sur une lecture par id : pas de
+    // projection plutôt qu'un refus.
+    let projection = Projection::from_params(&query_params(query.as_deref()).unwrap_or_default());
     // Un id qui n'est pas un UUID est une valeur invalide, pas un 404 :
     // le client a mal formé sa requête.
     let id = uuid::Uuid::parse_str(&id)
@@ -373,7 +411,7 @@ async fn get_user<D: Directory>(
     match state.dir.get_user(id).await? {
         Some(mut user) => {
             user.meta.location = Some(user_location(&headers, &user.id));
-            Ok(scim_json(StatusCode::OK, UserEnvelope::new(user)))
+            one_response(UserEnvelope::new(user), &projection)
         }
         None => Err(ScimError::not_found(format!("User {id} not found."))),
     }
@@ -400,6 +438,7 @@ async fn list_groups<D: Directory>(
     let params = query_params(query.as_deref())?;
     let page = parse_pagination(&params)?;
     let filter = parse_scim_filter(&params)?;
+    let projection = Projection::from_params(&params);
     let result = match &filter {
         Some(f) => state
             .dir
@@ -427,29 +466,30 @@ async fn list_groups<D: Directory>(
             }
         })
         .collect::<Vec<_>>();
-    Ok(scim_json(
-        StatusCode::OK,
-        crate::messages::ListResponse::new(result.total_results, page.start_index, items),
-    ))
+    list_response(items, result.total_results, page.start_index, &projection)
 }
 
 async fn get_group<D: Directory>(
     State(state): State<ScimState<D>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    RawQuery(query): RawQuery,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ScimError> {
+    // Une query illisible n'a pas de sens sur une lecture par id : pas de
+    // projection plutôt qu'un refus.
+    let projection = Projection::from_params(&query_params(query.as_deref()).unwrap_or_default());
     let id = uuid::Uuid::parse_str(&id)
         .map_err(|_| ScimError::invalid_value(format!("Invalid Group id: {id}")))?;
     match state.dir.get_group(id).await? {
         Some(mut group) => {
             group.meta.location = Some(group_location(&headers, &group.id));
-            Ok(scim_json(
-                StatusCode::OK,
+            one_response(
                 GroupEnvelope {
                     schemas: vec![defs::URN_GROUP],
                     group,
                 },
-            ))
+                &projection,
+            )
         }
         None => Err(ScimError::not_found(format!("Group {id} not found."))),
     }

@@ -123,6 +123,7 @@ Classes : voir D3.
 - `GET /ServiceProviderConfig`, `/ResourceTypes`, `/Schemas`.
 - `GET /Users`, `/Users/{id}`, `/Groups`, `/Groups/{id}`, chaque ressource avec son `meta`.
 - Pagination : paramètres `startIndex` (base 1) et `count` ; réponse `ListResponse` avec `totalResults`, `startIndex`, `itemsPerPage`, `Resources`.
+- Projection : `attributes` et `excludedAttributes` sur les `GET` de ressource et de liste (RFC 7644 §3.4.2.5). `id` et `schemas` sont toujours rendus ; `attributes` l'emporte sur `excludedAttributes` ; les sous-attributs (`name.givenName`) et l'extension par son URN sont acceptés. Les réponses d'écriture (`POST`, `PUT`, `PATCH`) rendent toujours la ressource entière.
 
 **Terminé quand :**
 - chaque endpoint a un test d'intégration qui vérifie la forme de la réponse ;

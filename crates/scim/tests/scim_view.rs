@@ -935,3 +935,72 @@ async fn chaque_token_est_compare_en_temps_constant_individuellement() {
     let res = raw_with_tokens(tokens, Some("Bearer second-token-secret")).await;
     assert_eq!(res.status(), axum::http::StatusCode::OK);
 }
+
+// --- attributes / excludedAttributes (RFC 7644 §3.4.2.5, §3.9) ------------
+
+#[tokio::test]
+async fn excluded_attributes_members_allege_les_groupes() {
+    let res = get("/scim/v2/Groups?excludedAttributes=members").await;
+    assert_eq!(res.status(), 200);
+    let list = body_json(res).await;
+    let groups = list["Resources"].as_array().unwrap();
+    assert_eq!(list["totalResults"], groups.len());
+    assert!(!groups.is_empty());
+    for group in groups {
+        assert!(group.get("members").is_none(), "{group}");
+        assert!(group["id"].is_string() && group["displayName"].is_string());
+    }
+
+    let res = get(&format!(
+        "/scim/v2/Groups/{ENGINEERS_ID}?excludedAttributes=members"
+    ))
+    .await;
+    let group = body_json(res).await;
+    assert!(group.get("members").is_none());
+    assert_eq!(group["displayName"], "Engineers");
+
+    // Sans le paramètre, les membres sont là.
+    let res = get(&format!("/scim/v2/Groups/{ENGINEERS_ID}")).await;
+    assert!(body_json(res).await["members"].is_array());
+}
+
+#[tokio::test]
+async fn attributes_ne_rend_que_les_attributs_demandes() {
+    let res = get("/scim/v2/Users?attributes=userName,name.givenName").await;
+    assert_eq!(res.status(), 200);
+    let list = body_json(res).await;
+    let users = list["Resources"].as_array().unwrap();
+    assert!(!users.is_empty());
+    for user in users {
+        let keys: Vec<&String> = user.as_object().unwrap().keys().collect();
+        assert!(
+            keys.iter()
+                .all(|k| ["schemas", "id", "userName", "name"].contains(&k.as_str())),
+            "{user}"
+        );
+        assert!(user["id"].is_string() && user["userName"].is_string());
+    }
+    let alice = users.iter().find(|u| u["userName"] == "alice").unwrap();
+    assert_eq!(alice["name"], serde_json::json!({"givenName": "Alice"}));
+
+    let res = get(&format!(
+        "/scim/v2/Users/{ALICE_ID}?attributes={ENTERPRISE_SCHEMA}:department"
+    ))
+    .await;
+    let alice = body_json(res).await;
+    assert_eq!(
+        alice[ENTERPRISE_SCHEMA],
+        serde_json::json!({"department": "Engineering"})
+    );
+    assert!(alice.get("userName").is_none());
+
+    // La projection se combine avec le filtre et la pagination.
+    let res =
+        get("/scim/v2/Users?filter=userName%20eq%20%22alice%22&attributes=emails.value").await;
+    let list = body_json(res).await;
+    assert_eq!(list["totalResults"], 1);
+    assert_eq!(
+        list["Resources"][0]["emails"],
+        serde_json::json!([{"value": "alice@example.org"}])
+    );
+}

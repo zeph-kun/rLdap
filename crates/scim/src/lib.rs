@@ -7,6 +7,7 @@ pub mod error;
 /// (`ldap_scim_core::memory::InMemoryDirectory`) — la crate `scim` est un
 pub mod messages;
 pub mod payload;
+mod projection;
 pub mod router;
 
 pub use router::router;
