@@ -357,7 +357,16 @@ async fn le_resync_incremental_rattrape_les_ecritures_d_une_autre_instance() {
     .unwrap();
 
     assert!(b.get_user(alice.id).await.unwrap().is_none());
+    let before = b.stats();
+    assert_eq!(before.resyncs_incremental, 0);
     b.resync().await.unwrap();
+    let after = b.stats();
+    assert_eq!(after.resyncs_incremental, 1);
+    assert_eq!(after.resyncs_full, 0);
+    assert_eq!(after.resync_failures, 0);
+    // La base est partagée avec les autres tests : pas de compte exact.
+    assert!(after.users > 0 && after.groups > 0);
+    assert!(after.last_sync_age < Duration::from_secs(5));
 
     let truth = pg(&pool);
     assert_eq!(
@@ -396,6 +405,9 @@ async fn un_filigrane_expire_bascule_sur_un_snapshot_complet() {
         .unwrap();
     b.resync().await.unwrap();
     assert!(b.get_user(doomed.id).await.unwrap().is_none());
+    // Un snapshot complet, pas un resync incrémental.
+    let stats = b.stats();
+    assert_eq!((stats.resyncs_full, stats.resyncs_incremental), (1, 0));
 }
 
 // --------------------------------------- 4. convergence par la version seule
@@ -432,6 +444,19 @@ async fn des_ecritures_concurrentes_de_deux_instances_convergent_sans_resync() {
 
     let truth = pg(&pool).get_user(user.id).await.unwrap().unwrap();
     assert_eq!(truth.meta.version, 25);
+    // Chaque instance reçoit les NOTIFY de l'autre : au moins ses 12
+    // événements (les siens aussi lui reviennent).
+    for instance in [&a, &b] {
+        until(
+            || async { (instance.stats().events_applied >= 12).then_some(()) },
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("les événements sont comptés");
+        let stats = instance.stats();
+        assert_eq!(stats.events_failed, 0);
+        assert!(stats.event_apply > Duration::ZERO);
+    }
     for (label, instance) in [("A", &a), ("B", &b)] {
         until(
             || async {

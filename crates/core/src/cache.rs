@@ -136,7 +136,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::{Bound, Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -971,6 +971,67 @@ struct Inner {
     /// Ids mutés pendant la lecture d'un snapshot complet (`Some` le temps
     /// d'un [`CachedDirectory::reload`]).
     journal: Mutex<Option<Dirty>>,
+    stats: Counters,
+}
+
+/// Compteurs d'exploitation du cache (exposés par [`CachedDirectory::stats`]).
+#[derive(Default)]
+struct Counters {
+    users: AtomicU64,
+    groups: AtomicU64,
+    resyncs_incremental: AtomicU64,
+    resyncs_full: AtomicU64,
+    resync_failures: AtomicU64,
+    events_applied: AtomicU64,
+    events_failed: AtomicU64,
+    events_ignored: AtomicU64,
+    listen_losses: AtomicU64,
+    event_apply_nanos: AtomicU64,
+    /// Secondes Unix de la dernière synchronisation réussie (0 : jamais).
+    last_sync: AtomicU64,
+}
+
+impl Counters {
+    fn count_entries(&self, state: &State) {
+        self.users
+            .store(state.users.len() as u64, Ordering::Relaxed);
+        self.groups
+            .store(state.groups.len() as u64, Ordering::Relaxed);
+    }
+
+    fn synced(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.last_sync.store(now, Ordering::Relaxed);
+    }
+}
+
+/// Instantané des compteurs d'exploitation du cache.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Entrées en RAM.
+    pub users: u64,
+    pub groups: u64,
+    /// Resynchronisations réussies : incrémentales, et snapshots complets
+    /// (démarrage exclu).
+    pub resyncs_incremental: u64,
+    pub resyncs_full: u64,
+    /// Resynchronisations et rechargements échoués.
+    pub resync_failures: u64,
+    /// Événements NOTIFY appliqués, abandonnés après réessais, ou ignorés
+    /// (payload ou type inconnu).
+    pub events_applied: u64,
+    pub events_failed: u64,
+    pub events_ignored: u64,
+    /// Coupures de la connexion LISTEN (chacune force un resync).
+    pub listen_losses: u64,
+    /// Temps cumulé à relire et appliquer les événements appliqués.
+    pub event_apply: Duration,
+    /// Âge de la dernière synchronisation réussie (chargement, resync ou
+    /// rechargement) ; un chiffre qui dépasse l'intervalle de resync
+    /// signale un cache qui ne suit plus.
+    pub last_sync_age: Duration,
 }
 
 impl Inner {
@@ -1018,6 +1079,7 @@ impl Drop for Mutation<'_> {
     fn drop(&mut self) {
         let oldest = self.inner.clock.oldest();
         self.state.purge_tombstones(oldest);
+        self.inner.stats.count_entries(&self.state);
         let dirty = std::mem::take(&mut self.state.dirty);
         if dirty.is_empty() {
             return;
@@ -1061,6 +1123,9 @@ impl CachedDirectory {
     /// groupes avec les ids de leurs membres) et son filigrane.
     pub async fn load(pg: PgDirectory) -> Result<Self, DirectoryError> {
         let state = State::from_snapshot(pg.snapshot().await?);
+        let stats = Counters::default();
+        stats.count_entries(&state);
+        stats.synced();
         Ok(Self {
             inner: Arc::new(Inner {
                 pg,
@@ -1069,8 +1134,32 @@ impl CachedDirectory {
                 clock: Clock::default(),
                 sync: tokio::sync::Mutex::new(()),
                 journal: Mutex::new(None),
+                stats,
             }),
         })
+    }
+
+    /// Compteurs d'exploitation, sans verrou : à lire à chaque scrape.
+    pub fn stats(&self) -> CacheStats {
+        let c = &self.inner.stats;
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let last_sync = get(&c.last_sync);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        CacheStats {
+            users: get(&c.users),
+            groups: get(&c.groups),
+            resyncs_incremental: get(&c.resyncs_incremental),
+            resyncs_full: get(&c.resyncs_full),
+            resync_failures: get(&c.resync_failures),
+            events_applied: get(&c.events_applied),
+            events_failed: get(&c.events_failed),
+            events_ignored: get(&c.events_ignored),
+            listen_losses: get(&c.listen_losses),
+            event_apply: Duration::from_nanos(get(&c.event_apply_nanos)),
+            last_sync_age: Duration::from_secs(now.saturating_sub(last_sync)),
+        }
     }
 
     /// Recharge TOUT l'annuaire depuis un snapshot PostgreSQL et remplace
@@ -1083,7 +1172,14 @@ impl CachedDirectory {
     /// sans pierre tombale).
     pub async fn reload(&self) -> Result<(), DirectoryError> {
         let _sync = self.inner.sync.lock().await;
-        self.reload_serialized().await
+        let result = self.reload_serialized().await;
+        if result.is_err() {
+            self.inner
+                .stats
+                .resync_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     /// [`Self::reload`], le verrou `sync` déjà pris.
@@ -1091,6 +1187,13 @@ impl CachedDirectory {
         *lock(&self.inner.journal) = Some(Dirty::default());
         let result = self.swap_in_snapshot().await;
         *lock(&self.inner.journal) = None;
+        if result.is_ok() {
+            self.inner
+                .stats
+                .resyncs_full
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner.stats.synced();
+        }
         result
     }
 
@@ -1117,6 +1220,7 @@ impl CachedDirectory {
         let journal = lock(&self.inner.journal).take().unwrap_or_default();
         state.carry_over(&current, &journal, ticket.start);
         let previous = std::mem::replace(&mut *current, state);
+        self.inner.stats.count_entries(&current);
         for commit in publish {
             commit();
         }
@@ -1139,6 +1243,18 @@ impl CachedDirectory {
     /// pris que pour appliquer, jamais pendant la lecture PostgreSQL.
     pub async fn resync(&self) -> Result<(), DirectoryError> {
         let _sync = self.inner.sync.lock().await;
+        let result = self.resync_serialized().await;
+        if result.is_err() {
+            self.inner
+                .stats
+                .resync_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// [`Self::resync`], le verrou `sync` déjà pris.
+    async fn resync_serialized(&self) -> Result<(), DirectoryError> {
         let since = self.inner.state.read().await.watermark;
         let Some(since) = since else {
             return self.reload_serialized().await;
@@ -1154,6 +1270,12 @@ impl CachedDirectory {
                 let mut state = self.mutate().await;
                 let stamp = self.inner.clock.stamp();
                 state.apply_changes(changes, ticket.start, stamp);
+                drop(state);
+                self.inner
+                    .stats
+                    .resyncs_incremental
+                    .fetch_add(1, Ordering::Relaxed);
+                self.inner.stats.synced();
                 Ok(())
             }
         }
@@ -1636,6 +1758,11 @@ impl CachedDirectory {
                             // l'intervalle sont perdus => resync AVANT de
                             // reprendre. sqlx a déjà reconnecté + re-LISTEN.
                             tracing::warn!("connexion LISTEN perdue : resync");
+                            directory
+                                .inner
+                                .stats
+                                .listen_losses
+                                .fetch_add(1, Ordering::Relaxed);
                             if let Err(e) = directory.resync().await {
                                 tracing::warn!(error = %e, "resync post-coupure échoué");
                             }
@@ -1662,14 +1789,31 @@ impl CachedDirectory {
                 // Compatibilité descendante : un payload inconnu est
                 // ignoré, l'écoute continue.
                 tracing::warn!(payload = %payload, error = %e, "payload NOTIFY ignoré");
+                self.inner
+                    .stats
+                    .events_ignored
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
         };
         const ATTEMPTS: u32 = 3;
+        let started = std::time::Instant::now();
         for attempt in 1..=ATTEMPTS {
             match self.apply_event(&event).await {
-                Ok(()) => return,
+                Ok(()) => {
+                    let stats = &self.inner.stats;
+                    stats.events_applied.fetch_add(1, Ordering::Relaxed);
+                    stats.event_apply_nanos.fetch_add(
+                        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                    return;
+                }
                 Err(e) if attempt == ATTEMPTS => {
+                    self.inner
+                        .stats
+                        .events_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         kind = %event.kind, id = %event.id, error = %e,
                         "événement non appliqué : l'entrée restera périmée \

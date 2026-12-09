@@ -37,11 +37,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ldap_scim_core::Directory;
 use ldap_scim_core::audit_sink::AuditSink;
+use ldap_scim_core::cache::{CacheStats, CachedDirectory};
 use ldap_scim_core::kdf::Kdf;
 use ldap_scim_ldap::LdapMetrics;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Content-Type de l'exposition Prometheus (spécification texte 0.0.4).
@@ -62,6 +63,10 @@ pub struct Metrics {
     http_latency: HttpLatency,
     /// KDF et écrivain d'audit du Core, lus au rendu.
     core: Option<(Kdf, AuditSink)>,
+    /// Cache RAM et pool PostgreSQL, branchés une fois l'annuaire chargé
+    /// (les métriques existent avant : la vue LDAP les reçoit à sa création).
+    cache: OnceLock<CachedDirectory>,
+    pool: OnceLock<sqlx::PgPool>,
 }
 
 impl Metrics {
@@ -73,7 +78,20 @@ impl Metrics {
             total: AtomicU64::new(0),
             http_latency: HttpLatency::new(),
             core: None,
+            cache: OnceLock::new(),
+            pool: OnceLock::new(),
         }
+    }
+
+    /// Branche le cache RAM (taille, resyncs, événements NOTIFY). Sans
+    /// effet au deuxième appel.
+    pub fn attach_cache(&self, cache: CachedDirectory) {
+        let _ = self.cache.set(cache);
+    }
+
+    /// Branche le pool PostgreSQL (occupation). Sans effet au deuxième appel.
+    pub fn attach_pool(&self, pool: sqlx::PgPool) {
+        let _ = self.pool.set(pool);
     }
 
     /// Branche les compteurs du Core (le binaire passe les handles qu'il
@@ -149,9 +167,108 @@ impl Metrics {
         if let Some((kdf, audit)) = &self.core {
             render_core(&mut out, kdf, audit);
         }
+        if let Some(cache) = self.cache.get() {
+            render_cache(&mut out, &cache.stats());
+        }
+        if let Some(pool) = self.pool.get() {
+            render_pool(&mut out, pool);
+        }
         crate::process_metrics::render(&mut out);
         out
     }
+}
+
+/// Le cache RAM : taille, resyncs et événements NOTIFY. Un
+/// `cache_last_sync_age_seconds` qui dépasse l'intervalle de resync (5 min)
+/// signale un cache qui ne suit plus PostgreSQL.
+fn render_cache(out: &mut String, stats: &CacheStats) {
+    let family = |out: &mut String, name: &str, kind: &str, help: &str, rows: &[(&str, f64)]| {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+        for (labels, value) in rows {
+            out.push_str(&format!("{name}{labels} {value}\n"));
+        }
+    };
+    family(
+        out,
+        "cache_entries",
+        "gauge",
+        "Entrées de l'annuaire en RAM.",
+        &[
+            ("{kind=\"users\"}", stats.users as f64),
+            ("{kind=\"groups\"}", stats.groups as f64),
+        ],
+    );
+    family(
+        out,
+        "cache_resyncs_total",
+        "counter",
+        "Resynchronisations réussies (incrémentales, ou snapshot complet).",
+        &[
+            ("{kind=\"incremental\"}", stats.resyncs_incremental as f64),
+            ("{kind=\"full\"}", stats.resyncs_full as f64),
+        ],
+    );
+    family(
+        out,
+        "cache_resync_failures_total",
+        "counter",
+        "Resynchronisations et rechargements échoués.",
+        &[("", stats.resync_failures as f64)],
+    );
+    family(
+        out,
+        "cache_events_total",
+        "counter",
+        "Événements NOTIFY des autres instances.",
+        &[
+            ("{result=\"applied\"}", stats.events_applied as f64),
+            ("{result=\"failed\"}", stats.events_failed as f64),
+            ("{result=\"ignored\"}", stats.events_ignored as f64),
+        ],
+    );
+    family(
+        out,
+        "cache_event_apply_seconds_sum",
+        "counter",
+        "Temps cumulé à relire et appliquer les événements appliqués.",
+        &[("", stats.event_apply.as_secs_f64())],
+    );
+    family(
+        out,
+        "cache_listen_losses_total",
+        "counter",
+        "Coupures de la connexion LISTEN (chacune force un resync).",
+        &[("", stats.listen_losses as f64)],
+    );
+    family(
+        out,
+        "cache_last_sync_age_seconds",
+        "gauge",
+        "Âge de la dernière synchronisation réussie avec PostgreSQL.",
+        &[("", stats.last_sync_age.as_secs_f64())],
+    );
+}
+
+/// Occupation du pool PostgreSQL : `in_use` proche de `max` signale des
+/// requêtes qui attendent une connexion.
+fn render_pool(out: &mut String, pool: &sqlx::PgPool) {
+    let open = pool.size() as usize;
+    let idle = pool.num_idle().min(open);
+    out.push_str(
+        "# HELP db_pool_connections Connexions du pool PostgreSQL.\n\
+         # TYPE db_pool_connections gauge\n",
+    );
+    out.push_str(&format!(
+        "db_pool_connections{{state=\"idle\"}} {idle}\n\
+         db_pool_connections{{state=\"in_use\"}} {}\n",
+        open - idle
+    ));
+    out.push_str(&format!(
+        "# HELP db_pool_max_connections Taille maximale du pool PostgreSQL.\n\
+         # TYPE db_pool_max_connections gauge\n\
+         db_pool_max_connections {}\n",
+        pool.options().get_max_connections()
+    ));
 }
 
 /// Familles du Core : calculs argon2 et file d'audit des binds. Un
@@ -335,6 +452,42 @@ pub(crate) fn assemble(scim: Router, metrics: Arc<Metrics>, readiness: Readiness
 #[cfg(test)]
 mod exploitation_tests {
     use super::*;
+    #[tokio::test]
+    async fn le_rendu_du_cache_et_du_pool() {
+        let stats = CacheStats {
+            users: 12,
+            groups: 3,
+            resyncs_incremental: 4,
+            events_applied: 7,
+            last_sync_age: std::time::Duration::from_secs(9),
+            ..Default::default()
+        };
+        let mut out = String::new();
+        render_cache(&mut out, &stats);
+        for line in [
+            "cache_entries{kind=\"users\"} 12",
+            "cache_entries{kind=\"groups\"} 3",
+            "cache_resyncs_total{kind=\"incremental\"} 4",
+            "cache_resyncs_total{kind=\"full\"} 0",
+            "cache_resync_failures_total 0",
+            "cache_events_total{result=\"applied\"} 7",
+            "cache_last_sync_age_seconds 9",
+            "# TYPE cache_entries gauge",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} manque :\n{out}");
+        }
+
+        // Pool paresseux : aucune connexion, rien n'est écrit.
+        let pool = sqlx::PgPool::connect_lazy("postgres://x:x@127.0.0.1:1/x").unwrap();
+        let mut out = String::new();
+        render_pool(&mut out, &pool);
+        assert!(
+            out.contains("db_pool_connections{state=\"in_use\"} 0"),
+            "{out}"
+        );
+        assert!(out.contains("db_pool_max_connections 10"), "{out}");
+    }
+
     use axum::body::Body;
     use http_body_util::BodyExt;
     use ldap_scim_core::memory::InMemoryDirectory;

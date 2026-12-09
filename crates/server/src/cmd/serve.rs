@@ -105,6 +105,8 @@ pub async fn run() -> CmdResult {
     ))
     .await?;
     tracing::info!("directory cache loaded");
+    metrics.attach_cache(directory.clone());
+    metrics.attach_pool(pool.clone());
 
     // A2 (sync multi-instances) : écoute ldap_scim_cache — une écriture
     // commitée par une AUTRE instance met à jour notre index en temps

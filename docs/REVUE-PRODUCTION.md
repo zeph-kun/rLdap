@@ -164,7 +164,10 @@ L'avantage du design (lectures en RAM, sans GC) reste réel. Il ne se transforme
 > audit asynchrone et partitionné par mois (R1), CI (`.github/workflows/ci.yml`),
 > `rust-version = 1.99` et `rust-toolchain.toml`. Reste : la taille du
 > cache, le retard des NOTIFY, le nombre de resyncs et l'occupation du pool
-> dans `/metrics`.
+> dans `/metrics`. **Fait le 2026-12-09**, sauf le retard des NOTIFY au sens
+> strict : le payload (contrat figé) ne porte pas d'horodatage d'émission.
+> On expose à la place le temps d'application des événements, les
+> coupures LISTEN et l'âge de la dernière synchronisation.
 
 - **Connexions :** ni maximum, ni timeout d'inactivité, ni timeout de handshake TLS (`server.rs:328-403`). Un client qui ouvre des sockets sans rien dire immobilise une tâche indéfiniment et épuise les descripteurs de fichiers. Ajouter `LDAP_MAX_CONNECTIONS`, `LDAP_IDLE_TIMEOUT`, un timeout de handshake et une limite de temps par recherche.
 - **Une requête à la fois par connexion** (`server.rs:424`) : un bind de 25 ms bloque les recherches en file sur la même connexion. Traiter les opérations hors bind en concurrence (RFC 4511 l'autorise) et garder le bind exclusif.

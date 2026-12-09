@@ -304,6 +304,11 @@ expose :
 | `tokio_runtime_workers`, `tokio_runtime_alive_tasks`, `tokio_runtime_global_queue_depth`, `tokio_runtime_busy_seconds_total` | runtime tokio (API stable) : une file globale qui grossit signale un runtime saturé |
 | `password_kdf_operations_total{op="hash"\|"verify"}` | calculs argon2id exécutés (vérifications factices comprises) |
 | `audit_records_enqueued_total`, `audit_records_written_total`, `audit_records_rejected_total`, `audit_write_failures_total`, `audit_records_pending` | écrivain asynchrone de l'audit des binds : un `audit_records_pending` qui monte signale PostgreSQL en retard |
+| `cache_entries{kind="users"\|"groups"}` | entrées de l'annuaire en RAM |
+| `cache_resyncs_total{kind="incremental"\|"full"}`, `cache_resync_failures_total` | resynchronisations réussies (le snapshot complet suit un filigrane expiré) et échouées |
+| `cache_events_total{result="applied"\|"failed"\|"ignored"}`, `cache_event_apply_seconds_sum`, `cache_listen_losses_total` | événements NOTIFY des autres instances, temps cumulé à les appliquer, coupures de la connexion LISTEN |
+| `cache_last_sync_age_seconds` | âge de la dernière synchronisation réussie : au-delà de l'intervalle de resync (5 min), le cache ne suit plus PostgreSQL |
+| `db_pool_connections{state="idle"\|"in_use"}`, `db_pool_max_connections` | occupation du pool PostgreSQL : `in_use` collé au maximum signale des requêtes en attente d'une connexion |
 
 Les sondes (`/healthz`, `/readyz`, `/metrics`) ne sont pas comptées.
 
