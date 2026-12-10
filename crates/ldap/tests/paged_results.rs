@@ -6,6 +6,7 @@
 //! Contrat figé vérifié au passage : sans contrôle, comportement
 //! identique (les contrôles non critiques sont ignorés).
 
+use ldap_scim_core::cache::CachedDirectory;
 use ldap_scim_core::directory::{Directory, PgDirectory};
 use ldap_scim_core::model::UserInput;
 use ldap_scim_ldap::{LdapConfig, serve};
@@ -73,6 +74,17 @@ async fn pool() -> PgPool {
         .expect("connexion à ldap_scim_a1")
 }
 
+/// L'annuaire que reçoit la vue en production : `CachedDirectory`, dont
+/// l'index RAM porte les recherches LDAP. Les écritures du test passent
+/// par lui (write-through), jamais par SQL.
+async fn cached(pool: PgPool) -> Arc<CachedDirectory> {
+    Arc::new(
+        CachedDirectory::load(PgDirectory::new(pool))
+            .await
+            .expect("cache chargé depuis la base de test"),
+    )
+}
+
 async fn scan_pool() -> PgPool {
     setup().await;
     let admin = PgPool::connect(DEV_URL)
@@ -105,7 +117,7 @@ fn config(max_results: usize) -> LdapConfig {
     }
 }
 
-async fn start_server(dir: Arc<PgDirectory>, max_results: usize) -> SocketAddr {
+async fn start_server(dir: Arc<CachedDirectory>, max_results: usize) -> SocketAddr {
     serve(dir, config(max_results))
         .await
         .expect("serveur LDAP démarré sur port éphémère")
@@ -168,7 +180,7 @@ fn user_dn(name: &str) -> String {
     format!("uid={name},{PEOPLE}")
 }
 
-async fn create_user(dir: &PgDirectory, name: &str) -> ldap_scim_core::model::User {
+async fn create_user(dir: &CachedDirectory, name: &str) -> ldap_scim_core::model::User {
     dir.create_user(UserInput {
         user_name: name.into(),
         ..Default::default()
@@ -177,7 +189,7 @@ async fn create_user(dir: &PgDirectory, name: &str) -> ldap_scim_core::model::Us
     .expect("création utilisateur via le Core")
 }
 
-async fn cleanup(dir: &PgDirectory, ids: &[uuid::Uuid]) {
+async fn cleanup(dir: &CachedDirectory, ids: &[uuid::Uuid]) {
     for id in ids {
         let _ = dir.delete_user(*id).await;
     }
@@ -190,7 +202,7 @@ async fn cleanup(dir: &PgDirectory, ids: &[uuid::Uuid]) {
 /// pas le traiter et le client exige qu'il le reconnaisse.
 #[tokio::test]
 async fn controle_inconnu_critique_refuse_unavailable_critical_extension() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(Arc::clone(&dir), 100).await;
     let mut ldap = bound(addr).await;
 
@@ -218,7 +230,7 @@ async fn controle_inconnu_critique_refuse_unavailable_critical_extension() {
 /// (contrat figé : sans contrôle supporté, comportement inchangé).
 #[tokio::test]
 async fn controle_inconnu_non_critique_est_ignore() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name).await;
     let addr = start_server(Arc::clone(&dir), 100).await;
@@ -253,7 +265,7 @@ async fn controle_inconnu_non_critique_est_ignore() {
 /// utilisateurs créés par CE test (la base dédiée est partagée).
 #[tokio::test]
 async fn paged_results_parcourt_toute_la_plage_au_dela_de_max_results() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let tag = unique("page");
     let names: Vec<String> = (0..9).map(|i| format!("{tag}{i}")).collect();
     let mut ids = Vec::new();
@@ -318,7 +330,7 @@ async fn paged_results_parcourt_toute_la_plage_au_dela_de_max_results() {
 /// figurent tous — au-delà de max_results.
 #[tokio::test]
 async fn paged_results_scan_generique_voit_tout_sans_doublon() {
-    let dir = Arc::new(PgDirectory::new(scan_pool().await));
+    let dir = cached(scan_pool().await).await;
     let tag = unique("scan");
     let names: Vec<String> = (0..3).map(|i| format!("{tag}{i}")).collect();
     let mut ids = Vec::new();
@@ -377,7 +389,7 @@ async fn paged_results_scan_generique_voit_tout_sans_doublon() {
 /// entrées matchantes (ici un seul utilisateur sur 3).
 #[tokio::test]
 async fn paged_results_respecte_le_filtre() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let oui = format!("{}a", unique("filtre"));
     let non1 = format!("{}b", unique("filtre"));
     let non2 = format!("{}c", unique("filtre"));
@@ -421,7 +433,7 @@ async fn paged_results_respecte_le_filtre() {
 /// `unwillingToPerform` — jamais de page silencieusement faussée.
 #[tokio::test]
 async fn paged_results_cookie_invalide_refuse() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(Arc::clone(&dir), 100).await;
     let mut ldap = bound(addr).await;
 
@@ -444,7 +456,7 @@ async fn paged_results_cookie_invalide_refuse() {
 /// l'énumération ; réponse vide, cookie vide, succès.
 #[tokio::test]
 async fn paged_results_size_zero_avec_cookie_abandonne() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("aband");
     let u = create_user(&dir, &name).await;
     let addr = start_server(Arc::clone(&dir), 100).await;
@@ -492,7 +504,7 @@ async fn paged_results_size_zero_avec_cookie_abandonne() {
 /// comportement existant quand il est absent).
 #[tokio::test]
 async fn sans_controle_max_results_tronque_toujours() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let names: Vec<String> = (0..6).map(|i| format!("{}{i}", unique("trunc"))).collect();
     let mut ids = Vec::new();
     for n in &names {
@@ -532,7 +544,7 @@ async fn sans_controle_max_results_tronque_toujours() {
 /// ainsi que les clients découvrent la pagination et le schéma.
 #[tokio::test]
 async fn root_dse_annonce_supported_control_et_subschema() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(Arc::clone(&dir), 100).await;
     let mut ldap = bound(addr).await;
 
@@ -564,7 +576,7 @@ async fn root_dse_annonce_supported_control_et_subschema() {
 /// la vue sert réellement.
 #[tokio::test]
 async fn cn_subschema_sert_les_definitions() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(Arc::clone(&dir), 100).await;
     let mut ldap = bound(addr).await;
 
@@ -671,7 +683,7 @@ async fn cn_subschema_sert_les_definitions() {
 /// publié ne peut pas mentir sur ce que le serveur renvoie.
 #[tokio::test]
 async fn le_schema_publie_couvre_tout_ce_que_la_vue_sert() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let tag = unique("coh");
     let name = format!("{tag}x");
     // Utilisateur riche : tous les attributs mappés de la vue doivent

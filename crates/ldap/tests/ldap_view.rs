@@ -6,6 +6,7 @@
 //! nettoie ; le serveur tourne sur `127.0.0.1:0` (port éphémère lu après
 //! bind), dans le runtime du test.
 
+use ldap_scim_core::cache::CachedDirectory;
 use ldap_scim_core::directory::{Directory, PgDirectory};
 use ldap_scim_core::filter::AttrPath;
 use ldap_scim_core::model::{
@@ -77,6 +78,17 @@ async fn pool() -> PgPool {
         .expect("connexion à ldap_scim_ldap")
 }
 
+/// L'annuaire que reçoit la vue en production : `CachedDirectory`, dont
+/// l'index RAM porte les recherches LDAP. Les écritures du test passent
+/// par lui (write-through), jamais par SQL.
+async fn cached(pool: PgPool) -> Arc<CachedDirectory> {
+    Arc::new(
+        CachedDirectory::load(PgDirectory::new(pool))
+            .await
+            .expect("cache chargé depuis la base de test"),
+    )
+}
+
 // ---------------------------------------------------------------- helpers
 
 fn unique(prefix: &str) -> String {
@@ -100,13 +112,13 @@ fn config() -> LdapConfig {
 }
 
 /// Démarre le serveur LDAP sur 127.0.0.1:0 et renvoie l'adresse réelle.
-async fn start_server(dir: Arc<PgDirectory>) -> SocketAddr {
+async fn start_server(dir: Arc<CachedDirectory>) -> SocketAddr {
     serve(dir, config())
         .await
         .expect("serveur LDAP démarré sur port éphémère")
 }
 
-async fn start_server_with(dir: Arc<PgDirectory>, cfg: LdapConfig) -> SocketAddr {
+async fn start_server_with(dir: Arc<CachedDirectory>, cfg: LdapConfig) -> SocketAddr {
     serve(dir, cfg)
         .await
         .expect("serveur LDAP démarré sur port éphémère")
@@ -134,7 +146,7 @@ async fn bound(addr: SocketAddr) -> Ldap {
 
 /// Utilisateur de test minimal, mot de passe optionnel.
 async fn create_user(
-    dir: &PgDirectory,
+    dir: &CachedDirectory,
     name: &str,
     password: Option<&str>,
 ) -> ldap_scim_core::model::User {
@@ -148,7 +160,7 @@ async fn create_user(
 }
 
 /// Nettoyage best-effort (membres/memberships partent en cascade).
-async fn cleanup(dir: &PgDirectory, users: &[Uuid], groups: &[Uuid]) {
+async fn cleanup(dir: &CachedDirectory, users: &[Uuid], groups: &[Uuid]) {
     for g in groups {
         let _ = dir.delete_group(*g).await;
     }
@@ -184,7 +196,7 @@ async fn search(
 
 #[tokio::test]
 async fn bind_utilisateur_actif_reussi() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -201,7 +213,7 @@ async fn bind_utilisateur_actif_reussi() {
 
 #[tokio::test]
 async fn bind_mauvais_mot_de_passe_refuse() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -215,7 +227,7 @@ async fn bind_mauvais_mot_de_passe_refuse() {
 
 #[tokio::test]
 async fn bind_mot_de_passe_vide_avec_dn_refuse() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -232,7 +244,7 @@ async fn bind_mot_de_passe_vide_avec_dn_refuse() {
 
 #[tokio::test]
 async fn bind_compte_desactive_refuse() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     // PATCH active=false (désactivation, comme le ferait un IdP via SCIM).
@@ -263,7 +275,7 @@ async fn bind_compte_desactive_refuse() {
 
 #[tokio::test]
 async fn bind_readonly_reussi_et_mauvais_mot_de_passe_refuse() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
 
     let mut ldap = ldap_conn(addr).await;
@@ -279,7 +291,7 @@ async fn bind_readonly_reussi_et_mauvais_mot_de_passe_refuse() {
 
 #[tokio::test]
 async fn bind_dn_inconnu_refuse() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
 
     let mut ldap = ldap_conn(addr).await;
@@ -295,7 +307,7 @@ async fn bind_dn_inconnu_refuse() {
 
 #[tokio::test]
 async fn bind_anonyme_refuse() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
 
     let mut ldap = ldap_conn(addr).await;
@@ -308,7 +320,7 @@ async fn bind_anonyme_refuse() {
 
 #[tokio::test]
 async fn recherche_avant_bind_refusee() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -323,7 +335,7 @@ async fn recherche_avant_bind_refusee() {
 
 #[tokio::test]
 async fn recherche_apres_bind_anonyme_refuse_refusee() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
 
     // Bind anonyme refusé : la session reste non authentifiée.
@@ -341,7 +353,7 @@ async fn recherche_apres_bind_anonyme_refuse_refusee() {
 
 #[tokio::test]
 async fn root_dse_en_scope_base() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
@@ -366,7 +378,7 @@ async fn root_dse_en_scope_base() {
 
 #[tokio::test]
 async fn scope_one_sur_ou_people_renvoie_les_utilisateurs_pas_les_ou() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -407,7 +419,7 @@ async fn scope_one_sur_ou_people_renvoie_les_utilisateurs_pas_les_ou() {
 
 #[tokio::test]
 async fn scope_sub_sur_base_renvoie_tout() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let display = unique("groupe");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
@@ -440,7 +452,7 @@ async fn scope_sub_sur_base_renvoie_tout() {
 
 #[tokio::test]
 async fn scope_one_sur_base_renvoie_les_deux_ou() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
@@ -456,7 +468,7 @@ async fn scope_one_sur_base_renvoie_les_deux_ou() {
 
 #[tokio::test]
 async fn scope_base_sur_dn_utilisateur_renvoie_cette_entree() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -483,7 +495,7 @@ async fn scope_base_sur_dn_utilisateur_renvoie_cette_entree() {
 
 #[tokio::test]
 async fn base_inconnue_renvoie_no_such_object() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
@@ -505,7 +517,7 @@ async fn base_inconnue_renvoie_no_such_object() {
 
 #[tokio::test]
 async fn filtre_egalite() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -528,7 +540,7 @@ async fn filtre_egalite() {
 
 #[tokio::test]
 async fn filtre_presence() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -559,7 +571,7 @@ async fn filtre_presence() {
 
 #[tokio::test]
 async fn filtre_sous_chaine() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let tag = unique("xyz");
     let u = dir
         .create_user(UserInput {
@@ -611,7 +623,7 @@ async fn filtre_sous_chaine() {
 /// respecte le préfixe (pas une sous-chaîne quelconque).
 #[tokio::test]
 async fn sous_chaine_uid_pushdown_prefixe_exact() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let tag = unique("pfx");
     let a = create_user(&dir, &format!("{tag}X"), None).await;
     let b = create_user(&dir, &format!("x{tag}"), None).await;
@@ -664,7 +676,7 @@ async fn sous_chaine_uid_pushdown_prefixe_exact() {
 /// renvoie tous les utilisateurs par parcours complet.
 #[tokio::test]
 async fn sous_chaine_uid_etoile_sans_fragment_pas_de_pushdown() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let tag = unique("all");
     let a = create_user(&dir, &format!("{tag}A"), None).await;
     let b = create_user(&dir, &format!("{tag}B"), None).await;
@@ -685,7 +697,7 @@ async fn sous_chaine_uid_etoile_sans_fragment_pas_de_pushdown() {
 /// fait un parcours complet — sémantique caseIgnore inchangée.
 #[tokio::test]
 async fn sous_chaine_cn_pas_de_pushdown() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let tag = unique("cn");
     let a = dir
         .create_user(UserInput {
@@ -728,7 +740,7 @@ async fn sous_chaine_cn_pas_de_pushdown() {
 
 #[tokio::test]
 async fn filtres_and_or_not() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let a = unique("alice");
     let b = unique("bob");
     let ua = create_user(&dir, &a, Some("s3cret!")).await;
@@ -794,7 +806,7 @@ async fn filtres_and_or_not() {
 
 #[tokio::test]
 async fn selection_etoile_renvoie_les_attributs_utilisateur_pas_les_operationnels() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = dir
         .create_user(UserInput {
@@ -845,7 +857,7 @@ async fn selection_etoile_renvoie_les_attributs_utilisateur_pas_les_operationnel
 
 #[tokio::test]
 async fn selection_plus_renvoie_les_operationnels_pas_les_utilisateur() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -877,7 +889,7 @@ async fn selection_plus_renvoie_les_operationnels_pas_les_utilisateur() {
 
 #[tokio::test]
 async fn selection_explicite_renvoie_exactement_ces_attributs() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = dir
         .create_user(UserInput {
@@ -914,7 +926,7 @@ async fn selection_explicite_renvoie_exactement_ces_attributs() {
 
 #[tokio::test]
 async fn selection_1_1_renvoie_l_entree_sans_attribut() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -942,7 +954,7 @@ async fn selection_1_1_renvoie_l_entree_sans_attribut() {
 
 #[tokio::test]
 async fn entree_utilisateur_complete() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let bob_name = unique("bob");
     let bob = create_user(&dir, &bob_name, Some("s3cret!")).await;
     let alice_name = unique("alice");
@@ -1077,7 +1089,7 @@ async fn entree_utilisateur_complete() {
 
 #[tokio::test]
 async fn utilisateur_inactif_pwd_account_locked_time_avec_plus() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("carol");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     dir.patch_user(
@@ -1134,7 +1146,7 @@ async fn utilisateur_inactif_pwd_account_locked_time_avec_plus() {
 
 #[tokio::test]
 async fn groupe_avec_membres_member_est_les_dn() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let a = unique("alice");
     let b = unique("bob");
     let ua = create_user(&dir, &a, Some("s3cret!")).await;
@@ -1196,7 +1208,7 @@ async fn groupe_avec_membres_member_est_les_dn() {
 
 #[tokio::test]
 async fn groupe_vide_omet_member() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let display = unique("vide");
     let g = dir
         .create_group(GroupInput {
@@ -1229,7 +1241,7 @@ async fn groupe_vide_omet_member() {
 
 #[tokio::test]
 async fn entrees_ou_ont_objectclass_organizational_unit() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
     let mut ldap = bound(addr).await;
 
@@ -1251,7 +1263,7 @@ async fn entrees_ou_ont_objectclass_organizational_unit() {
 
 #[tokio::test]
 async fn toutes_les_ecritures_refusees_unwilling_to_perform() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -1311,7 +1323,7 @@ async fn toutes_les_ecritures_refusees_unwilling_to_perform() {
 
 #[tokio::test]
 async fn compare_est_supporte() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let name = unique("alice");
     let u = create_user(&dir, &name, Some("s3cret!")).await;
     let addr = start_server(dir.clone()).await;
@@ -1332,7 +1344,7 @@ async fn compare_est_supporte() {
 
 #[tokio::test]
 async fn limite_de_resultats_max_results_tronque_avec_size_limit_exceeded() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let prefix = format!("lim-{}", Uuid::new_v4().simple());
     let mut ids = Vec::new();
     for i in 0..3 {
@@ -1368,7 +1380,7 @@ async fn limite_de_resultats_max_results_tronque_avec_size_limit_exceeded() {
 
 #[tokio::test]
 async fn limite_de_resultats_sizelimit_client_tronque_avec_size_limit_exceeded() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let prefix = format!("lim2-{}", Uuid::new_v4().simple());
     let mut ids = Vec::new();
     for i in 0..3 {
@@ -1401,7 +1413,7 @@ async fn limite_de_resultats_sizelimit_client_tronque_avec_size_limit_exceeded()
 
 #[tokio::test]
 async fn filtre_trop_profond_refuse() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await; // max_filter_depth = 10
     let mut ldap = bound(addr).await;
 
@@ -1424,7 +1436,7 @@ async fn filtre_trop_profond_refuse() {
 
 #[tokio::test]
 async fn filtre_mal_forme_protocol_error_et_fermeture() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let addr = start_server(dir.clone()).await;
 
     // SearchRequest BER valide mais avec un filtre au tag contextuel 12

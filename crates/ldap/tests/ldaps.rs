@@ -6,7 +6,10 @@
 //! dans un répertoire temporaire ; le client `ldap3` l'accepte via
 //! `danger_accept_invalid_certs` (uniquement en test).
 
+use ldap_scim_core::audit_sink::{AuditSink, AuditSinkConfig};
+use ldap_scim_core::cache::CachedDirectory;
 use ldap_scim_core::directory::PgDirectory;
+use ldap_scim_core::kdf::Kdf;
 use ldap_scim_ldap::{LdapConfig, LdapMetrics, TlsConfig, serve, serve_tls};
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope};
 use sqlx::PgPool;
@@ -67,6 +70,16 @@ async fn pool() -> PgPool {
         .expect("connexion à ldap_scim_ldaps")
 }
 
+/// L'annuaire que reçoit la vue en production : `CachedDirectory`, dont
+/// l'index RAM porte les recherches LDAP.
+async fn cached(pool: PgPool) -> Arc<CachedDirectory> {
+    Arc::new(
+        CachedDirectory::load(PgDirectory::new(pool))
+            .await
+            .expect("cache chargé depuis la base de test"),
+    )
+}
+
 // ---------------------------------------------------------------- helpers
 
 fn config() -> LdapConfig {
@@ -118,7 +131,7 @@ async fn ldaps_conn(addr: SocketAddr) -> Ldap {
 
 #[tokio::test]
 async fn serve_tls_sans_certificat_refuse_de_demarrer() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     // Pas de config.tls : le serveur PLAIN ne peut pas démarrer en TLS
     // sans certificat (choix documenté M6 : refus explicite, pas de
     // repli silencieux en PLAIN).
@@ -132,7 +145,18 @@ async fn serve_tls_sans_certificat_refuse_de_demarrer() {
 #[tokio::test]
 async fn bind_readonly_reussit_sur_ldaps_puis_recherche() {
     let pool = pool().await;
-    let dir = Arc::new(PgDirectory::new(pool.clone()));
+    // Écrivain d'audit gardé en main pour le vider avant de compter, comme
+    // le fait le binaire à l'arrêt.
+    let audit = AuditSink::new(pool.clone(), AuditSinkConfig::default());
+    let dir = Arc::new(
+        CachedDirectory::load(PgDirectory::with_parts(
+            pool.clone(),
+            Kdf::default(),
+            audit.clone(),
+        ))
+        .await
+        .expect("cache chargé depuis la base de test"),
+    );
     let (cert, key) = self_signed();
     // DN readonly unique par exécution : la base de test persiste entre
     // les runs, le comptage d'audit ne doit voir que CE run.
@@ -167,7 +191,7 @@ async fn bind_readonly_reussit_sur_ldaps_puis_recherche() {
 
     // Le bind readonly est audité par le Core (M6), resource_id NULL —
     // par l'écrivain asynchrone (A2) : flush, puis lecture.
-    dir.flush_audit().await;
+    audit.flush().await;
     let (n,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM audit_log WHERE actor = $1 AND action = 'bind_success'",
     )
@@ -180,7 +204,7 @@ async fn bind_readonly_reussit_sur_ldaps_puis_recherche() {
 
 #[tokio::test]
 async fn bind_ldap_simple_sur_le_port_ldaps_echoue() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let (cert, key) = self_signed();
     let cfg = LdapConfig {
         tls: Some(TlsConfig {
@@ -206,7 +230,7 @@ async fn bind_ldap_simple_sur_le_port_ldaps_echoue() {
 
 #[tokio::test]
 async fn le_hook_metriques_compte_connexions_et_binds() {
-    let dir = Arc::new(PgDirectory::new(pool().await));
+    let dir = cached(pool().await).await;
     let metrics = Arc::new(LdapMetrics::new());
     let cfg = LdapConfig {
         metrics: Some(Arc::clone(&metrics)),

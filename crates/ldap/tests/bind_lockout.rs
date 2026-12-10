@@ -11,7 +11,10 @@
 //! - bind réussi => compteur remis à zéro ; lockout expiré => retour à
 //!   la normale ; le compte readonly est couvert aussi.
 
+use ldap_scim_core::audit_sink::{AuditSink, AuditSinkConfig};
+use ldap_scim_core::cache::CachedDirectory;
 use ldap_scim_core::directory::{Directory, PgDirectory};
+use ldap_scim_core::kdf::Kdf;
 use ldap_scim_core::model::UserInput;
 use ldap_scim_ldap::{LdapConfig, serve};
 use ldap3::LdapConnAsync;
@@ -94,24 +97,32 @@ fn config(max: u32, window_secs: u64, lockout_secs: u64) -> LdapConfig {
 }
 
 /// Démarre le serveur LDAP sur port éphémère avec la config lockout donnée.
+/// L'annuaire est celui de la production : `CachedDirectory`, bind servi
+/// depuis la RAM. Les comptes de test sont créés AVANT le démarrage : le
+/// cache les charge à l'ouverture.
 async fn start_server(cfg: LdapConfig) -> SocketAddr {
-    let dir = std::sync::Arc::new(PgDirectory::new(pool().await));
-    *SERVER_DIR.lock().unwrap() = Some(std::sync::Arc::clone(&dir));
+    let pool = pool().await;
+    let audit = AuditSink::new(pool.clone(), AuditSinkConfig::default());
+    *SERVER_AUDIT.lock().unwrap() = Some(audit.clone());
+    let dir = std::sync::Arc::new(
+        CachedDirectory::load(PgDirectory::with_parts(pool, Kdf::default(), audit))
+            .await
+            .expect("cache chargé depuis la base de test"),
+    );
     serve(dir, cfg)
         .await
         .expect("serveur LDAP démarré sur port éphémère")
 }
 
-/// A2 : l'audit des binds part par l'écrivain asynchrone du `PgDirectory`
-/// du serveur. Les comptages le vident d'abord ; les tests s'exécutent en
-/// série, le dernier serveur démarré est donc celui du test courant.
-static SERVER_DIR: std::sync::Mutex<Option<std::sync::Arc<PgDirectory>>> =
-    std::sync::Mutex::new(None);
+/// A2 : l'audit des binds part par l'écrivain asynchrone du serveur.
+/// Les comptages le vident d'abord ; les tests s'exécutent en série, le
+/// dernier serveur démarré est donc celui du test courant.
+static SERVER_AUDIT: std::sync::Mutex<Option<AuditSink>> = std::sync::Mutex::new(None);
 
 async fn flush_server_audit() {
-    let dir = SERVER_DIR.lock().unwrap().clone();
-    if let Some(dir) = dir {
-        dir.flush_audit().await;
+    let audit = SERVER_AUDIT.lock().unwrap().clone();
+    if let Some(audit) = audit {
+        audit.flush().await;
     }
 }
 
