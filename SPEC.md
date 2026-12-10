@@ -250,15 +250,14 @@ un pointeur d'invalidation, pas un transport de valeur).
 - `Simple Paged Results` (1.2.840.113556.1.4.319) annoncé dans le root
   DSE, `cn=Subschema` publié (`subschemaSubentry`).
 - Cookie **sans état** : rien à purger ni expirer, cohérent
-  multi-process. Avec l'index d'entrées (cas du serveur), il porte la
-  dernière clé servie (étape statiques / utilisateurs / groupes, puis nom
-  du RDN et `entryUUID`, magic `LK`) et la page suivante reprend juste
-  après : le coût d'une page ne dépend pas de son rang, et une écriture
-  entre deux pages ne décale rien. Sans index (adapters du Core sans
-  cache), il encode un rang de reprise (magic `LP`) et la recherche est
-  recollectée depuis le début ; une écriture peut alors décaler la fin de
-  l'énumération. Un cookie n'est pas lié à sa recherche (la RFC ne
-  l'exige pas) ; un cookie `LK` sur un annuaire sans index est refusé.
+  multi-process. Il porte la dernière clé servie (étape statiques /
+  utilisateurs / groupes, puis nom du RDN et `entryUUID`, magic `LK`) et
+  la page suivante reprend juste après : le coût d'une page ne dépend pas
+  de son rang, et une écriture entre deux pages ne décale rien. Un cookie
+  illisible, dont l'ancien magic `LP` (rang de reprise, retiré avec le
+  chemin sans index), est refusé (`unwillingToPerform`, « cookie de
+  pagination invalide »). Un cookie n'est pas lié à sa recherche (la RFC
+  ne l'exige pas).
 - En paginé, la taille de page remplace `max_results` (le client
   énumère au-delà) ; `sizeLimit` ignoré en paginé (RFC 2696 recommande
   de ne pas envoyer les deux).
@@ -360,9 +359,14 @@ Plus rapide qu'OpenDJ sur **tous** les chemins de lecture réalistes, mesurés a
 ### Index d'entrées LDAP (P0, 2026-12-08)
 
 - La vue LDAP sert les utilisateurs et les groupes depuis des entrées
-  précalculées, tenues par le cache du Core (`CacheObserver`). Un adapter
-  sans index RAM (`PgDirectory`) est parcouru comme avant, avec le même
-  résultat.
+  précalculées, tenues par le cache du Core (`CacheObserver`). Elle n'a
+  plus d'autre chemin (2026-12-10) : elle exige un annuaire indexable (un
+  adapter dont `Directory::observe` rend un observateur : en pratique
+  `CachedDirectory`) et `serve*` refuse de démarrer sinon (`InvalidInput`,
+  « annuaire non indexable »). L'index se présente à la vue derrière le
+  seam `EntrySource` (`search` d'une branche avec curseur, `by_name`) ;
+  `ScriptedSource` (feature `test-support`) tient ce rôle pour les tests
+  sans base.
 - Indexés en égalité et en préfixe : `uid`, `cn`, `mail`, `memberOf`,
   `entryUUID`, `uidNumber`, `gidNumber`, `employeeNumber` (utilisateurs) ;
   `cn`, `member`, `entryUUID`, `gidNumber` (groupes). `objectClass` écarte

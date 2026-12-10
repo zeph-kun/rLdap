@@ -5,8 +5,6 @@
 //! qui ne figure dans le mapping (invariant sécurité SPEC.md).
 
 use crate::dn::{Dn, escape_rdn_value};
-use ldap_scim_core::directory::Directory;
-use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::model::{Group, PosixAccount, User};
 use ldap3_proto::proto::LdapPartialAttribute;
 
@@ -235,46 +233,6 @@ pub fn subschema_entry(base: &Dn) -> LdapEntry {
 
 // ------------------------------------------------------ entrées annuaire
 
-/// Entrée d'un utilisateur : `inetOrgPerson` + `posixAccount` (mapping
-/// SPEC.md). Le `manager` est résolu en DN ; `memberOf` en DN de groupes ;
-/// `uidNumber`/`gidNumber`/`homeDirectory` viennent du Core (stables).
-pub async fn user_entry(
-    dir: &dyn Directory,
-    base: &Dn,
-    user: &User,
-) -> Result<LdapEntry, DirectoryError> {
-    let posix = dir.get_posix_account(user.id).await?;
-    user_entry_with_posix(dir, base, user, posix).await
-}
-
-/// Comme [`user_entry`], mais les attributs POSIX sont fournis par
-/// l'appelant : les parcours paginés de la vue les chargent par lot
-/// (une requête par page, pas une par utilisateur).
-pub async fn user_entry_with_posix(
-    dir: &dyn Directory,
-    base: &Dn,
-    user: &User,
-    posix: Option<PosixAccount>,
-) -> Result<LdapEntry, DirectoryError> {
-    // manager = DN de l'utilisateur référencé (résolu via le Core).
-    let manager = match user.enterprise.as_ref().and_then(|e| e.manager.as_ref()) {
-        Some(manager) => dir.get_user(manager.value).await?.map(|m| m.user_name),
-        None => None,
-    };
-    let groups: Vec<&str> = user
-        .groups
-        .iter()
-        .filter_map(|g| g.display.as_deref())
-        .collect();
-    Ok(build_user_entry(
-        base,
-        user,
-        posix.as_ref(),
-        &groups,
-        manager.as_deref(),
-    ))
-}
-
 /// DN rendus des enfants d'une OU : le suffixe n'est rendu qu'une fois
 /// pour les milliers de `member` / `memberOf` d'une entrée.
 fn child_dns<'a>(
@@ -375,45 +333,7 @@ pub(crate) fn build_user_entry(
 /// Entrée d'un groupe : `groupOfNames` + `posixGroup` auxiliaire (D3,
 /// rfc2307bis). Un groupe vide OMET `member` (D3) : un `groupOfNames`
 /// strict l'exigerait, l'omission est l'écart assumé.
-pub async fn group_entry(
-    dir: &dyn Directory,
-    base: &Dn,
-    group: &Group,
-) -> Result<LdapEntry, DirectoryError> {
-    let gid = dir.get_group_gid_number(group.id).await?;
-    group_entry_with_gid(dir, base, group, gid).await
-}
-
-/// Comme [`group_entry`], mais le `gidNumber` est fourni par l'appelant
-/// (chargement par lot côté vue).
-pub async fn group_entry_with_gid(
-    dir: &dyn Directory,
-    base: &Dn,
-    group: &Group,
-    gid: Option<i64>,
-) -> Result<LdapEntry, DirectoryError> {
-    // Group.members[].display porte le userName attribué par le Core ;
-    // résolution par id en secours.
-    let mut names: Vec<String> = Vec::with_capacity(group.members.len());
-    for member in &group.members {
-        match &member.display {
-            Some(name) => names.push(name.clone()),
-            None => {
-                if let Some(user) = dir.get_user(member.value).await? {
-                    names.push(user.user_name);
-                }
-            }
-        }
-    }
-    Ok(build_group_entry(
-        base,
-        group,
-        gid,
-        names.iter().map(String::as_str),
-    ))
-}
-
-/// Mapping SPEC.md d'un groupe, les `userName` des membres étant résolus.
+/// Les `userName` des membres sont déjà résolus.
 pub(crate) fn build_group_entry<'a>(
     base: &Dn,
     group: &Group,

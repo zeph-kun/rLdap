@@ -24,6 +24,7 @@
 use crate::dn::Dn;
 use crate::entry::{LdapAttr, LdapEntry, build_group_entry, build_user_entry};
 use crate::filter::{Node, PreparedFilter};
+use crate::source::EntrySource;
 use ldap_scim_core::cache::{CacheObserver, CacheView, Dirty};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -548,10 +549,37 @@ impl EntryIndex {
         self.tree.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ajoute à `out`, dans l'ordre des noms, les entrées de la branche qui
-    /// satisfont le filtre, jusqu'à `limit + 1` entrées au total (la
-    /// surnuméraire signale la troncature).
-    pub(crate) async fn search(
+    fn user_entry(&self, view: CacheView<'_>, id: Uuid) -> Option<Arc<LdapEntry>> {
+        let (user, posix) = view.user(id)?;
+        let manager = user
+            .enterprise
+            .as_ref()
+            .and_then(|e| e.manager.as_ref())
+            .and_then(|m| view.user(m.value))
+            .map(|(m, _)| m.user_name.as_str());
+        Some(Arc::new(build_user_entry(
+            &self.base,
+            user,
+            posix,
+            &view.group_names_of(id),
+            manager,
+        )))
+    }
+
+    fn group_entry(&self, view: CacheView<'_>, id: Uuid) -> Option<Arc<LdapEntry>> {
+        let (group, gid) = view.group(id)?;
+        let members = group.members.iter().filter_map(|m| {
+            m.display
+                .as_deref()
+                .or_else(|| view.user(m.value).map(|(u, _)| u.user_name.as_str()))
+        });
+        Some(Arc::new(build_group_entry(&self.base, group, gid, members)))
+    }
+}
+
+#[async_trait::async_trait]
+impl EntrySource for EntryIndex {
+    async fn search(
         &self,
         kind: Kind,
         filter: &PreparedFilter,
@@ -582,40 +610,12 @@ impl EntryIndex {
         }
     }
 
-    /// L'utilisateur (`uid`) ou le groupe (`cn`) de ce nom, sans la casse.
-    pub(crate) fn by_name(&self, kind: Kind, name: &str) -> Option<Arc<LdapEntry>> {
+    fn by_name(&self, kind: Kind, name: &str) -> Option<Arc<LdapEntry>> {
         let attr = match kind {
             Kind::User => "uid",
             Kind::Group => "cn",
         };
         self.read().branch(kind).by_name(attr, name)
-    }
-
-    fn user_entry(&self, view: CacheView<'_>, id: Uuid) -> Option<Arc<LdapEntry>> {
-        let (user, posix) = view.user(id)?;
-        let manager = user
-            .enterprise
-            .as_ref()
-            .and_then(|e| e.manager.as_ref())
-            .and_then(|m| view.user(m.value))
-            .map(|(m, _)| m.user_name.as_str());
-        Some(Arc::new(build_user_entry(
-            &self.base,
-            user,
-            posix,
-            &view.group_names_of(id),
-            manager,
-        )))
-    }
-
-    fn group_entry(&self, view: CacheView<'_>, id: Uuid) -> Option<Arc<LdapEntry>> {
-        let (group, gid) = view.group(id)?;
-        let members = group.members.iter().filter_map(|m| {
-            m.display
-                .as_deref()
-                .or_else(|| view.user(m.value).map(|(u, _)| u.user_name.as_str()))
-        });
-        Some(Arc::new(build_group_entry(&self.base, group, gid, members)))
     }
 }
 
@@ -1032,5 +1032,141 @@ mod tests {
         ));
         assert!(!excluded(&USERS, eq("cn", "x")));
         assert!(!excluded(&GROUPS, eq("cn", "x")));
+    }
+
+    /// Un utilisateur minimal, `uid` = `name`.
+    fn named(name: &str) -> Arc<LdapEntry> {
+        let user = User {
+            id: Uuid::new_v4(),
+            external_id: None,
+            user_name: name.into(),
+            name: None,
+            display_name: None,
+            emails: vec![],
+            active: true,
+            groups: vec![],
+            enterprise: None,
+            meta: meta("User"),
+        };
+        Arc::new(build_user_entry(&base(), &user, None, &[], None))
+    }
+
+    /// Taille du sur-ensemble de candidats que l'index sert pour ce filtre
+    /// sur la branche utilisateurs, ou `None` quand la branche est parcourue.
+    fn candidates_of(index: &EntryIndex, raw: &LdapFilter) -> Option<usize> {
+        let prepared = prepare(raw);
+        let tree = index.read();
+        let branch = tree.branch(Kind::User);
+        branch
+            .candidates(&plan(branch.schema, &prepared))
+            .map(|found| found.len())
+    }
+
+    /// Quels filtres l'index sert par ses index d'égalité et de préfixe, et
+    /// lesquels parcourent la branche. Reprend les cas de l'ancien test de
+    /// « pushdown » des sous-chaînes, avec les règles de l'index d'entrées :
+    /// le préfixe d'un attribut indexé est servi tant qu'il reste sélectif
+    /// (au plus `max(entrées / 8, CANDIDATE_FLOOR)` candidats), le reste
+    /// parcourt.
+    #[test]
+    fn le_planificateur_sert_les_prefixes_par_l_index_et_parcourt_le_reste() {
+        let index = EntryIndex::new(base());
+        {
+            let mut tree = index.write();
+            let names = ["abc1", "abc2", "abd"]
+                .into_iter()
+                .map(String::from)
+                .chain((0..37).map(|n| format!("u{n:02}")));
+            for (n, name) in names.enumerate() {
+                tree.users
+                    .put(Uuid::from_u128(n as u128 + 1), Some(named(&name)));
+            }
+        }
+        let eq = |a: &str, v: &str| LdapFilter::Equality(a.into(), v.into());
+        let present = |a: &str| LdapFilter::Present(a.into());
+        let sub = |a: &str, initial: Option<&str>, any: &[&str], last: Option<&str>| {
+            LdapFilter::Substring(
+                a.into(),
+                LdapSubstringFilter {
+                    initial: initial.map(String::from),
+                    any: any.iter().map(|s| s.to_string()).collect(),
+                    final_: last.map(String::from),
+                },
+            )
+        };
+        let served = |raw: &LdapFilter| candidates_of(&index, raw);
+
+        // Servis par l'index : le sur-ensemble est borné, pas la branche.
+        assert_eq!(served(&eq("uid", "abc1")), Some(1), "égalité");
+        assert_eq!(served(&eq("uid", "nobody")), Some(0), "égalité sans objet");
+        assert_eq!(
+            served(&sub("uid", Some("abc"), &[], None)),
+            Some(2),
+            "préfixe"
+        );
+        assert_eq!(
+            served(&sub("uid", Some("ab"), &[], Some("2"))),
+            Some(3),
+            "préfixe suivi d'un final : l'index borne, le filtre vérifie"
+        );
+        assert_eq!(
+            served(&sub("uid", Some("a*b"), &[], None)),
+            Some(0),
+            "joker échappé : le préfixe est littéral, sans parcours"
+        );
+        assert_eq!(
+            served(&LdapFilter::And(vec![
+                eq("objectClass", "inetOrgPerson"),
+                sub("uid", Some("abc"), &[], None),
+            ])),
+            Some(2),
+            "la classe, décidée par le schéma, ne gêne pas le préfixe"
+        );
+        assert_eq!(
+            served(&LdapFilter::Or(vec![
+                sub("uid", Some("abc"), &[], None),
+                eq("uid", "abd"),
+            ])),
+            Some(3),
+            "union de deux branches bornées"
+        );
+        assert_eq!(
+            served(&eq("objectClass", "groupOfNames")),
+            Some(0),
+            "classe absente de la branche : rien à lire"
+        );
+
+        // Parcours de la branche.
+        assert_eq!(served(&present("uid")), None, "présence");
+        assert_eq!(
+            served(&sub("uid", None, &[], Some("bc"))),
+            None,
+            "final seul"
+        );
+        assert_eq!(served(&sub("uid", None, &["b"], None)), None, "any seul");
+        assert_eq!(
+            served(&sub("uid", Some("u"), &[], None)),
+            None,
+            "préfixe trop peu sélectif (37 candidats sur 40)"
+        );
+        assert_eq!(
+            served(&sub("sn", Some("abc"), &[], None)),
+            None,
+            "attribut connu mais non indexé"
+        );
+        assert_eq!(served(&eq("sn", "abc")), None, "égalité non indexée");
+        assert_eq!(
+            served(&LdapFilter::Or(vec![
+                sub("uid", Some("abc"), &[], None),
+                eq("sn", "x"),
+            ])),
+            None,
+            "une seule branche non bornée parcourt toute l'union"
+        );
+        assert_eq!(
+            served(&eq("objectClass", "inetOrgPerson")),
+            None,
+            "toute la branche"
+        );
     }
 }

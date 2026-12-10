@@ -32,12 +32,12 @@ use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
 use crate::filter::ScimFilter;
 use crate::kdf::Kdf;
-use crate::model::{Group, GroupRef, MemberRef, PosixAccount, User};
+use crate::model::{Group, GroupRef, MemberRef, User};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use rows::{GROUP_COLUMNS, USER_COLUMNS, group_from_row, posix_from_row, user_from_row};
+use rows::{GROUP_COLUMNS, USER_COLUMNS, group_from_row, user_from_row};
 
 /// Bornes SQL d'une page : `start_index` base 1 (< 1 => 1), `count <= 0`
 /// => `LIMIT 0` (aucun item, le total reste calculé séparément).
@@ -443,66 +443,6 @@ impl Directory for PgDirectory {
             .collect();
 
         Ok(Some(user_from_row(&row, groups)))
-    }
-
-    async fn get_posix_account(&self, id: Uuid) -> Result<Option<PosixAccount>, DirectoryError> {
-        let row =
-            sqlx::query("SELECT uid_number, gid_number, home_directory FROM users WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-        // Attributs POSIX attribués par le Core à la création : si la ligne
-        // n'en a pas (seed manuel sans numéros), il n'y a rien à exposer.
-        Ok(row.as_ref().and_then(posix_from_row))
-    }
-
-    async fn get_group_gid_number(&self, id: Uuid) -> Result<Option<i64>, DirectoryError> {
-        let row: Option<(Option<i32>,)> =
-            sqlx::query_as("SELECT gid_number FROM groups WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row.and_then(|(gid,)| gid.map(i64::from)))
-    }
-
-    async fn get_posix_accounts(
-        &self,
-        ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, PosixAccount>, DirectoryError> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let rows = sqlx::query(
-            "SELECT id, uid_number, gid_number, home_directory \
-             FROM users WHERE id = ANY($1)",
-        )
-        .bind(ids)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| posix_from_row(row).map(|posix| (row.get::<Uuid, _>("id"), posix)))
-            .collect())
-    }
-
-    async fn get_group_gid_numbers(
-        &self,
-        ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, i64>, DirectoryError> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let rows = sqlx::query("SELECT id, gid_number FROM groups WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| {
-                let gid: Option<i32> = row.get("gid_number");
-                gid.map(|g| (row.get::<Uuid, _>("id"), i64::from(g)))
-            })
-            .collect())
     }
 
     // --- M2 : écritures (délégation vers `write` et `patch`) ------------

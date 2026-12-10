@@ -14,7 +14,11 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 version = 2
 # Une vulnérabilité connue fait échouer la CI. Une exception éventuelle
 # s'ajoute ici, identifiant RUSTSEC et justification en commentaire.
-ignore = []
+ignore = [
+    # chrono déclaré non maintenu. Aucune faille connue ; sqlx (feature
+    # chrono) le tire de toute façon, et le remplacer est un chantier à part.
+    { id = "RUSTSEC-2026-0543", reason = "chrono non maintenu, sans faille connue ; dépendance de sqlx, remplacement à planifier" },
+]
 # Crate retirée de crates.io : échec.
 yanked = "deny"
 # « Non maintenue » : bloquant pour nos dépendances directes, informatif

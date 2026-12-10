@@ -117,7 +117,7 @@ Prometheus ─► GET /metrics ; sondes ─► GET /healthz, /readyz   (même po
 |---|---|---|
 | `PgDirectory` | production (en dessous du cache) | source de vérité, SQL à paramètres liés |
 | `CachedDirectory` | production (ce que les vues reçoivent) | décorateur de `PgDirectory`, index RAM write-through |
-| `MemoryDirectory` (`memory.rs`) | tests des vues | pas de SQL, pas d'attribution POSIX |
+| `MemoryDirectory` (`memory.rs`) | tests des vues SCIM et du bind LDAP | pas de SQL, pas d'attribution POSIX, pas d'`observe` : la vue LDAP refuse de démarrer dessus (annuaire non indexable) |
 
 Les méthodes d'écriture, de filtrage et de bind ont une implémentation par défaut **refusante** (`Invalid("… non implémenté")`) ; chaque adapter les remplace. `audit_service_bind` et `audit_bind_attempt` ont une no-op par défaut. `observe()` permet à une vue d'abonner un index dérivé au cache (voir §7 et §13).
 
@@ -401,13 +401,15 @@ Une `LdapEntry` précalculée par utilisateur et groupe, tenue par le cache via 
 2. obtient un sur-ensemble de candidats par les index d'égalité et de préfixe (utilisateurs : `uid`, `cn`, `mail`, `memberOf`, `entryUUID`, `uidNumber`, `gidNumber`, `employeeNumber` ; groupes : `cn`, `member`, `entryUUID`, `gidNumber`) ; sinon parcours de la branche ;
 3. vérifie chaque candidat contre le filtre complet.
 
-Le résultat est **toujours** celui d'un parcours naïf, ordre compris (test de propriété). Sans index (`PgDirectory`, `MemoryDirectory`), la vue parcourt l'annuaire avec le même résultat. Coût mémoire : ≈ 3,4 Kio de plus par utilisateur.
+Le résultat est **toujours** celui d'un parcours naïf, ordre compris (test de propriété : `entry_index.rs` compare l'index tenu en write-through à un index reconstruit de zéro). La vue n'a pas d'autre chemin : elle exige un annuaire indexable (un adapter dont `observe` rend un observateur, en pratique `CachedDirectory`) et `serve*` refuse de démarrer sinon (`InvalidInput`).
+
+La vue consulte l'index par le seam `EntrySource` (`source.rs`, `pub(crate)`) : `search(branche, filtre préparé, curseur, limite)` et `by_name(branche, nom)`. `EntryIndex` est l'adapter de production ; `ScriptedSource` (feature `test-support`, activée par les seules dev-dependencies) sert les tests sans base : des règles `hold` / `panic_on` sur une sonde `uid=<nom>` simulent une recherche lente ou qui panique (R3). `serve_scripted(annuaire, source, config)` est son point d'entrée. Coût mémoire : ≈ 3,4 Kio de plus par utilisateur.
 
 `filter.rs` : `prepare` construit un `PreparedFilter` une fois par recherche (clés en minuscules une seule fois) ; chemin ASCII sans allocation ; sémantique caseIgnore épinglée par des tests de caractérisation (İ, sigma final, pas de repli ß↔ss).
 
 ### Pagination (RFC 2696)
 
-Cookie **sans état** (rien à purger, cohérent multi-process). Avec index : il porte la dernière clé servie (étape statiques / utilisateurs / groupes, nom du RDN, `entryUUID` ; magic `LK`) et la page suivante reprend juste après : coût indépendant du rang, aucune dérive en cas d'écriture entre deux pages. Sans index : rang de reprise (magic `LP`) et recollecte depuis le début (une écriture peut décaler la fin). La taille de page remplace `max_results` ; `sizeLimit` ignoré en paginé. Un cookie n'est pas lié à sa recherche (la RFC ne l'exige pas) ; un cookie `LK` sur annuaire sans index est refusé. Contrôle inconnu critique → `unavailableCriticalExtension` ; le codec n'expose pas la criticité de certains contrôles typés (traités non critiques).
+Cookie **sans état** (rien à purger, cohérent multi-process). Il porte la dernière clé servie (étape statiques / utilisateurs / groupes, nom du RDN, `entryUUID` ; magic `LK`) et la page suivante reprend juste après : coût indépendant du rang, aucune dérive en cas d'écriture entre deux pages. Un cookie illisible, y compris l'ancien magic `LP` (rang de reprise, retiré avec le chemin sans index), est refusé (« cookie de pagination invalide »). La taille de page remplace `max_results` ; `sizeLimit` ignoré en paginé. Un cookie n'est pas lié à sa recherche (la RFC ne l'exige pas). Contrôle inconnu critique → `unavailableCriticalExtension` ; le codec n'expose pas la criticité de certains contrôles typés (traités non critiques).
 
 ### Verrouillage du bind (`bind_lockout.rs`)
 

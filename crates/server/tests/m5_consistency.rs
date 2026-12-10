@@ -19,10 +19,12 @@
 //! 7. `uidNumber`/`gidNumber`/`homeDirectory` stables après un
 //!    « redémarrage » (nouvelle instance + nouveau serveur, même base).
 //!
-//! Harnais : un seul pool partagé entre les deux vues, noms uniques par
+//! Harnais : un seul `CachedDirectory` partagé entre les deux vues (la
+//! forme de `cmd/serve.rs`), noms uniques par
 //! test (préfixe + UUID) et nettoyage du préfixe du test en début de test.
 
 use http_body_util::BodyExt;
+use ldap_scim_core::cache::CachedDirectory;
 use ldap_scim_core::directory::PgDirectory;
 use ldap_scim_ldap::{LdapConfig, serve};
 use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
@@ -71,12 +73,17 @@ struct Harness {
 async fn harness(prefix: &str) -> Harness {
     let pool = pool(prefix).await;
 
-    // Vue SCIM : le router consomme son propre PgDirectory sur le MÊME pool.
-    let app = ldap_scim_scim::router(PgDirectory::new(pool.clone()), TOKEN);
+    // Comme `cmd/serve.rs` : UN `CachedDirectory`, dont les deux vues
+    // partagent l'état. Une écriture SCIM est visible côté LDAP par
+    // l'index RAM, sans passer par PostgreSQL.
+    let directory = CachedDirectory::load(PgDirectory::new(pool.clone()))
+        .await
+        .expect("cache chargé depuis la base de test");
+    let app = ldap_scim_scim::router(directory.clone(), TOKEN);
 
-    // Vue LDAP : serveur réel sur port éphémère, même pool.
+    // Vue LDAP : serveur réel sur port éphémère, même annuaire.
     let addr = serve(
-        Arc::new(PgDirectory::new(pool.clone())),
+        Arc::new(directory),
         LdapConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             readonly_dn: RO_DN.into(),
@@ -748,13 +755,17 @@ async fn posix_stable_apres_redemarrage_simule() {
         "uidNumber/gidNumber attribués : {before:?}"
     );
 
-    // « Redémarrage » : NOUVELLE instance PgDirectory + NOUVEAU serveur
-    // LDAP (nouveau port), sur la MÊME base.
+    // « Redémarrage » : NOUVEAU cache chargé depuis la base + NOUVEAU
+    // serveur LDAP (nouveau port), sur la MÊME base.
     let pool = PgPool::connect(TEST_URL)
         .await
         .expect("reconnexion à ldap_scim_m5 après redémarrage");
     let addr2 = serve(
-        Arc::new(PgDirectory::new(pool)),
+        Arc::new(
+            CachedDirectory::load(PgDirectory::new(pool))
+                .await
+                .expect("cache rechargé après redémarrage"),
+        ),
         LdapConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             readonly_dn: RO_DN.into(),

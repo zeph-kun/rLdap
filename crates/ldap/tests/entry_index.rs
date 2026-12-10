@@ -1,8 +1,8 @@
-//! P0 : l'index d'entrées de bout en bout. Sur la même base, un serveur
-//! servi par le cache (index d'entrées) doit répondre EXACTEMENT comme un
-//! serveur sans index (`PgDirectory`, entrées reconstruites à chaque
-//! recherche), après chaque sorte d'écriture : création, renommages
-//! (utilisateur, manager, groupe), désactivation, suppressions,
+//! P0 : l'index d'entrées de bout en bout. Sur la même base, l'index tenu
+//! à jour écriture par écriture doit répondre EXACTEMENT comme un index
+//! reconstruit de zéro depuis PostgreSQL (le chemin du démarrage et du
+//! rechargement complet), après chaque sorte d'écriture : création,
+//! renommages (utilisateur, manager, groupe), désactivation, suppressions,
 //! rechargement complet, écriture d'une autre instance.
 //!
 //! Base dédiée `ldap_scim_ldap_index`.
@@ -197,10 +197,17 @@ fn queries(ids: &[Uuid]) -> Vec<(String, Scope, String)> {
     queries
 }
 
-async fn assert_same(naive: &mut Ldap, indexed: &mut [Ldap], ids: &[Uuid], step: &str) {
+/// Oracle : un index reconstruit de zéro depuis PostgreSQL. Les index
+/// tenus à jour doivent lui répondre à l'identique, ordre compris, sur
+/// toutes les requêtes de `queries`.
+async fn assert_same(pool: &PgPool, indexed: &mut [Ldap], ids: &[Uuid], step: &str) {
+    let rebuilt = CachedDirectory::load(PgDirectory::new(pool.clone()))
+        .await
+        .expect("index reconstruit");
+    let mut reference = start(Arc::new(rebuilt)).await;
     let mut found = 0;
     for (base, scope, filter) in queries(ids) {
-        let want = search(naive, &base, scope, &filter).await;
+        let want = search(&mut reference, &base, scope, &filter).await;
         found += want.1.len();
         for ldap in indexed.iter_mut() {
             let got = search(ldap, &base, scope, &filter).await;
@@ -216,7 +223,6 @@ async fn l_index_suit_toutes_les_ecritures() {
     let cache = CachedDirectory::load(PgDirectory::new(pool.clone()))
         .await
         .unwrap();
-    let mut naive = start(Arc::new(PgDirectory::new(pool.clone()))).await;
     // Deux listeners sur le même cache, comme LDAP et LDAPS.
     let mut indexed = [
         start(Arc::new(cache.clone())).await,
@@ -235,42 +241,36 @@ async fn l_index_suit_toutes_les_ecritures() {
         .unwrap();
     let other = cache.create_group(group("other", &[&boss])).await.unwrap();
     let ids = [boss.id, alice.id, bob.id, team.id, other.id];
-    assert_same(&mut naive, &mut indexed, &ids, "créations").await;
+    assert_same(&pool, &mut indexed, &ids, "créations").await;
 
     cache
         .replace_user(alice.id, input("Alicia", Some(boss.id)))
         .await
         .unwrap();
-    assert_same(&mut naive, &mut indexed, &ids, "membre renommé").await;
+    assert_same(&pool, &mut indexed, &ids, "membre renommé").await;
 
     cache
         .replace_user(boss.id, input("chief", None))
         .await
         .unwrap();
-    assert_same(&mut naive, &mut indexed, &ids, "manager renommé").await;
+    assert_same(&pool, &mut indexed, &ids, "manager renommé").await;
 
     cache
         .replace_group(team.id, group("squad", &[&alice, &boss]))
         .await
         .unwrap();
-    assert_same(
-        &mut naive,
-        &mut indexed,
-        &ids,
-        "groupe renommé, membres changés",
-    )
-    .await;
+    assert_same(&pool, &mut indexed, &ids, "groupe renommé, membres changés").await;
 
     let mut disabled = input("bob", Some(alice.id));
     disabled.active = Some(false);
     cache.replace_user(bob.id, disabled).await.unwrap();
-    assert_same(&mut naive, &mut indexed, &ids, "désactivation").await;
+    assert_same(&pool, &mut indexed, &ids, "désactivation").await;
 
     cache.delete_user(boss.id).await.unwrap();
-    assert_same(&mut naive, &mut indexed, &ids, "manager et membre supprimé").await;
+    assert_same(&pool, &mut indexed, &ids, "manager et membre supprimé").await;
 
     cache.delete_group(team.id).await.unwrap();
-    assert_same(&mut naive, &mut indexed, &ids, "groupe supprimé").await;
+    assert_same(&pool, &mut indexed, &ids, "groupe supprimé").await;
 
     sqlx::query("UPDATE users SET display_name = 'Bob SQL' WHERE id = $1")
         .bind(bob.id)
@@ -278,7 +278,7 @@ async fn l_index_suit_toutes_les_ecritures() {
         .await
         .unwrap();
     cache.reload().await.unwrap();
-    assert_same(&mut naive, &mut indexed, &ids, "rechargement").await;
+    assert_same(&pool, &mut indexed, &ids, "rechargement").await;
 
     // Une autre instance écrit : l'index suit par NOTIFY.
     let watch = cache.watch(pool.clone()).await.unwrap();
@@ -299,7 +299,7 @@ async fn l_index_suit_toutes_les_ecritures() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_same(&mut naive, &mut indexed, &ids, "autre instance").await;
+    assert_same(&pool, &mut indexed, &ids, "autre instance").await;
     watch.stop().await;
 }
 
@@ -401,8 +401,7 @@ async fn enumerate(ldap: &mut Ldap, base: &str, filter: &str, size: i32) -> (Vec
 /// Le curseur reprend juste après la dernière entrée servie : mêmes
 /// entrées, même ordre et sans doublon que la recherche non paginée, pour
 /// toute taille de page (dont celles qui coupent les entrées statiques) ;
-/// un cookie à curseur forgé est refusé, et un serveur sans index
-/// n'accepte pas ceux de l'autre.
+/// un cookie à curseur forgé est refusé.
 #[tokio::test]
 async fn la_pagination_par_curseur_enumere_comme_la_recherche_complete() {
     let (_guard, pool) = exclusive().await;
@@ -458,22 +457,6 @@ async fn la_pagination_par_curseur_enumere_comme_la_recherche_complete() {
         let (_, rc, _) = page(&mut indexed, BASE, "(objectClass=*)", 5, forged).await;
         assert_eq!(rc, 53, "cookie forgé");
     }
-
-    // Sans index d'entrées, seuls les cookies à rang existent.
-    let mut naive = start(Arc::new(PgDirectory::new(pool.clone()))).await;
-    let (_, rc, cookie) = page(&mut indexed, BASE, "(objectClass=*)", 5, Vec::new()).await;
-    assert_eq!(rc, 0);
-    assert!(cookie.starts_with(b"LK"));
-    let (_, rc, _) = page(&mut naive, BASE, "(objectClass=*)", 5, cookie).await;
-    assert_eq!(rc, 53, "cookie à curseur sur un annuaire sans index");
-    let (got, _) = enumerate(&mut naive, BASE, "(objectClass=*)", 5).await;
-    let want: Vec<String> = search(&mut naive, BASE, Scope::Subtree, "(objectClass=*)")
-        .await
-        .1
-        .into_iter()
-        .map(|e| e.0)
-        .collect();
-    assert_eq!(got, want);
 }
 
 /// Une écriture entre deux pages ne décale rien : une entrée créée avant

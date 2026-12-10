@@ -17,14 +17,18 @@
 //! comparent des listes COMPLÈTES cache ↔ pg, et une écriture concurrente
 //! d'un autre test de ce fichier créerait un faux échec.
 
-use ldap_scim_core::cache::CachedDirectory;
+use ldap_scim_core::cache::{CacheObserver, CacheView, CachedDirectory, Dirty};
 use ldap_scim_core::directory::{Directory, Page, PageReq, PgDirectory};
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
-use ldap_scim_core::model::{Email, Group, GroupRef, MemberRef, PatchOp, User, UserInput};
+use ldap_scim_core::model::{
+    Email, Group, GroupRef, MemberRef, PatchOp, PosixAccount, User, UserInput,
+};
 use ldap_scim_core::model::{GroupInput, Name};
 use serde_json::json;
 use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const DEV_URL: &str = concat!(
@@ -141,6 +145,80 @@ fn filtered_path(attr: &str, filter: ScimFilter) -> AttrPath {
     }
 }
 
+/// Sonde des attributs POSIX tenus en RAM. Le cache ne les expose plus par
+/// `Directory` (la vue LDAP les lit par `CacheView`) : un observateur
+/// recopie la table POSIX de la vue à l'abonnement, au rechargement et à
+/// chaque mutation.
+#[derive(Default)]
+struct PosixProbe {
+    accounts: Mutex<HashMap<Uuid, PosixAccount>>,
+    gids: Mutex<HashMap<Uuid, i64>>,
+}
+
+type PosixTables = (HashMap<Uuid, PosixAccount>, HashMap<Uuid, i64>);
+
+impl PosixProbe {
+    /// Abonne une sonde au cache ; elle est peuplée à l'abonnement.
+    async fn attach(cache: &CachedDirectory) -> Arc<Self> {
+        let probe = Arc::new(Self::default());
+        cache.observe(probe.clone()).await.expect("cache indexable");
+        probe
+    }
+
+    fn tables(view: CacheView<'_>) -> PosixTables {
+        let accounts = view
+            .user_ids()
+            .filter_map(|id| Some((id, view.user(id)?.1?.clone())))
+            .collect();
+        let gids = view
+            .group_ids()
+            .filter_map(|id| Some((id, view.group(id)?.1?)))
+            .collect();
+        (accounts, gids)
+    }
+
+    fn publish(&self, (accounts, gids): PosixTables) {
+        *self.accounts.lock().unwrap() = accounts;
+        *self.gids.lock().unwrap() = gids;
+    }
+
+    fn account(&self, id: Uuid) -> Option<PosixAccount> {
+        self.accounts.lock().unwrap().get(&id).cloned()
+    }
+
+    fn gid(&self, id: Uuid) -> Option<i64> {
+        self.gids.lock().unwrap().get(&id).copied()
+    }
+}
+
+impl CacheObserver for PosixProbe {
+    fn key(&self) -> String {
+        "posix-probe".into()
+    }
+
+    fn prepare(&self, view: CacheView<'_>) -> Box<dyn FnOnce() + Send + '_> {
+        let tables = Self::tables(view);
+        Box::new(move || self.publish(tables))
+    }
+
+    fn apply(&self, view: CacheView<'_>, _dirty: &Dirty) {
+        self.publish(Self::tables(view));
+    }
+}
+
+/// Attributs POSIX d'un utilisateur, lus en base (référence de la sonde).
+async fn pg_posix(pg: &PgDirectory, id: Uuid) -> Option<PosixAccount> {
+    pg.user_record(id).await.unwrap().and_then(|r| r.posix)
+}
+
+/// `gidNumber` d'un groupe, lu en base (référence de la sonde).
+async fn pg_gid(pg: &PgDirectory, id: Uuid) -> Option<i64> {
+    pg.group_record(id)
+        .await
+        .unwrap()
+        .and_then(|r| r.gid_number)
+}
+
 /// `Page` ne dérive pas `PartialEq` : comparaison champ à champ.
 fn assert_pages_equal<T: PartialEq + std::fmt::Debug>(a: &Page<T>, b: &Page<T>, what: &str) {
     assert_eq!(a.total_results, b.total_results, "total ({what})");
@@ -252,22 +330,19 @@ async fn equivalence_champ_par_champ_avec_pg_apres_ecritures_via_le_cache() {
     );
 
     // Attributs POSIX : stockés dans l'entrée RAM, identiques à pg.
-    assert_eq!(
-        cache.get_posix_account(zulu.id).await.unwrap(),
-        pg.get_posix_account(zulu.id).await.unwrap()
-    );
-    let ids = [zulu.id, alpha.id, mike.id];
-    assert_eq!(
-        cache.get_posix_accounts(&ids).await.unwrap(),
-        pg.get_posix_accounts(&ids).await.unwrap()
-    );
-    assert_eq!(
-        cache.get_group_gid_number(team.id).await.unwrap(),
-        pg.get_group_gid_number(team.id).await.unwrap()
-    );
-    assert_eq!(
-        cache.get_group_gid_numbers(&[team.id]).await.unwrap(),
-        pg.get_group_gid_numbers(&[team.id]).await.unwrap()
+    let probe = PosixProbe::attach(&cache).await;
+    for u in [&zulu, &alpha, &mike] {
+        assert_eq!(
+            probe.account(u.id),
+            pg_posix(&pg, u.id).await,
+            "posix({})",
+            u.user_name
+        );
+    }
+    assert_eq!(probe.gid(team.id), pg_gid(&pg, team.id).await);
+    assert!(
+        probe.gid(team.id).is_some(),
+        "gidNumber attribué à la création"
     );
 
     // Listes non filtrées COMPLÈTES : ordre, total, contenu identiques.
@@ -389,7 +464,8 @@ async fn write_through_create_est_visible_dans_la_ram() {
     assert_eq!(got.emails[0].value, "wt@example.org");
 
     // POSIX attribué à la création : servi depuis l'entrée RAM.
-    let posix = cache.get_posix_account(created.id).await.unwrap().unwrap();
+    let probe = PosixProbe::attach(&cache).await;
+    let posix = probe.account(created.id).unwrap();
     assert_eq!(
         posix.home_directory.as_deref(),
         Some(format!("/home/{name}").as_str())
@@ -567,7 +643,8 @@ async fn write_through_delete_user_le_retire_de_tout_en_ram() {
         })
         .await
         .unwrap();
-    assert!(cache.get_posix_account(u1.id).await.unwrap().is_some());
+    let probe = PosixProbe::attach(&cache).await;
+    assert!(probe.account(u1.id).is_some());
 
     cache.delete_user(u1.id).await.unwrap();
 
@@ -580,21 +657,8 @@ async fn write_through_delete_user_le_retire_de_tout_en_ram() {
             .unwrap()
             .is_none()
     );
-    assert!(cache.get_posix_account(u1.id).await.unwrap().is_none());
-    assert!(
-        cache
-            .get_posix_accounts(&[u1.id, u2.id])
-            .await
-            .unwrap()
-            .contains_key(&u2.id)
-    );
-    assert!(
-        !cache
-            .get_posix_accounts(&[u1.id, u2.id])
-            .await
-            .unwrap()
-            .contains_key(&u1.id)
-    );
+    assert!(probe.account(u1.id).is_none());
+    assert!(probe.account(u2.id).is_some(), "u2 garde ses attributs");
 
     // Disparu des members de TOUS les groupes RAM ; u2 reste en place.
     let got_g1 = cache.get_group(g1.id).await.unwrap().unwrap();
@@ -804,10 +868,9 @@ async fn reload_reflete_les_changements_faits_en_sql_derriere_le_dos_du_cache() 
     assert_eq!(got.id, ghost_id);
     assert_eq!(got, pg.get_user(ghost_id).await.unwrap().unwrap());
     // L'INSERT sauvage n'a pas de numéros POSIX : None, comme pg.
-    assert_eq!(
-        cache.get_posix_account(ghost_id).await.unwrap(),
-        pg.get_posix_account(ghost_id).await.unwrap()
-    );
+    let probe = PosixProbe::attach(&cache).await;
+    assert_eq!(probe.account(ghost_id), pg_posix(&pg, ghost_id).await);
+    assert!(probe.account(ghost_id).is_none());
 
     // DELETE direct d'un utilisateur créé via le cache : périmé en RAM
     // jusqu'au reload.
@@ -916,9 +979,11 @@ async fn lectures_concurrentes_pendant_les_ecritures_sans_deadlock() {
         .id;
 
     // 8 lecteurs concurrents qui martèlent les lectures RAM.
+    let probe = PosixProbe::attach(&cache).await;
     let mut readers = Vec::new();
     for r in 0..8 {
         let c = cache.clone();
+        let probe = probe.clone();
         let ids: Vec<Uuid> = steady.iter().map(|u| u.id).collect();
         let names: Vec<String> = steady.iter().map(|u| u.user_name.clone()).collect();
         readers.push(tokio::spawn(async move {
@@ -935,7 +1000,7 @@ async fn lectures_concurrentes_pendant_les_ecritures_sans_deadlock() {
                 let page = c.list_users(PageReq::new(1, 10)).await.unwrap();
                 assert!(page.total_results >= 3);
                 assert!(c.get_group(gid).await.unwrap().is_some());
-                assert!(!c.get_posix_accounts(&ids).await.unwrap().is_empty());
+                assert!(ids.iter().any(|id| probe.account(*id).is_some()));
             }
         }));
     }
@@ -1154,11 +1219,8 @@ async fn load_avec_home_directory_null_ne_panique_pas() {
         .await
         .unwrap()
         .expect("présent");
-    let posix = reloaded
-        .get_posix_account(u.id)
-        .await
-        .unwrap()
-        .expect("uid/gid présents => posix");
+    let probe = PosixProbe::attach(&reloaded).await;
+    let posix = probe.account(u.id).expect("uid/gid présents => posix");
     assert_eq!(
         posix.home_directory, None,
         "home_directory NULL => None, pas de panique"
