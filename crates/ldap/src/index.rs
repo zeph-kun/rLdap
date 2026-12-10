@@ -24,6 +24,7 @@
 use crate::dn::Dn;
 use crate::entry::{LdapAttr, LdapEntry, build_group_entry, build_user_entry};
 use crate::filter::{Node, PreparedFilter};
+use crate::source::EntrySource;
 use ldap_scim_core::cache::{CacheObserver, CacheView, Dirty};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -548,10 +549,37 @@ impl EntryIndex {
         self.tree.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ajoute à `out`, dans l'ordre des noms, les entrées de la branche qui
-    /// satisfont le filtre, jusqu'à `limit + 1` entrées au total (la
-    /// surnuméraire signale la troncature).
-    pub(crate) async fn search(
+    fn user_entry(&self, view: CacheView<'_>, id: Uuid) -> Option<Arc<LdapEntry>> {
+        let (user, posix) = view.user(id)?;
+        let manager = user
+            .enterprise
+            .as_ref()
+            .and_then(|e| e.manager.as_ref())
+            .and_then(|m| view.user(m.value))
+            .map(|(m, _)| m.user_name.as_str());
+        Some(Arc::new(build_user_entry(
+            &self.base,
+            user,
+            posix,
+            &view.group_names_of(id),
+            manager,
+        )))
+    }
+
+    fn group_entry(&self, view: CacheView<'_>, id: Uuid) -> Option<Arc<LdapEntry>> {
+        let (group, gid) = view.group(id)?;
+        let members = group.members.iter().filter_map(|m| {
+            m.display
+                .as_deref()
+                .or_else(|| view.user(m.value).map(|(u, _)| u.user_name.as_str()))
+        });
+        Some(Arc::new(build_group_entry(&self.base, group, gid, members)))
+    }
+}
+
+#[async_trait::async_trait]
+impl EntrySource for EntryIndex {
+    async fn search(
         &self,
         kind: Kind,
         filter: &PreparedFilter,
@@ -582,40 +610,12 @@ impl EntryIndex {
         }
     }
 
-    /// L'utilisateur (`uid`) ou le groupe (`cn`) de ce nom, sans la casse.
-    pub(crate) fn by_name(&self, kind: Kind, name: &str) -> Option<Arc<LdapEntry>> {
+    fn by_name(&self, kind: Kind, name: &str) -> Option<Arc<LdapEntry>> {
         let attr = match kind {
             Kind::User => "uid",
             Kind::Group => "cn",
         };
         self.read().branch(kind).by_name(attr, name)
-    }
-
-    fn user_entry(&self, view: CacheView<'_>, id: Uuid) -> Option<Arc<LdapEntry>> {
-        let (user, posix) = view.user(id)?;
-        let manager = user
-            .enterprise
-            .as_ref()
-            .and_then(|e| e.manager.as_ref())
-            .and_then(|m| view.user(m.value))
-            .map(|(m, _)| m.user_name.as_str());
-        Some(Arc::new(build_user_entry(
-            &self.base,
-            user,
-            posix,
-            &view.group_names_of(id),
-            manager,
-        )))
-    }
-
-    fn group_entry(&self, view: CacheView<'_>, id: Uuid) -> Option<Arc<LdapEntry>> {
-        let (group, gid) = view.group(id)?;
-        let members = group.members.iter().filter_map(|m| {
-            m.display
-                .as_deref()
-                .or_else(|| view.user(m.value).map(|(u, _)| u.user_name.as_str()))
-        });
-        Some(Arc::new(build_group_entry(&self.base, group, gid, members)))
     }
 }
 

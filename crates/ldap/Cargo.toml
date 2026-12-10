@@ -5,8 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Adapter scripté et `serve_scripted` pour les tests des sessions (sans
+# PostgreSQL). Activée par les dev-dependencies seulement : le binaire de
+# production ne la compile pas.
+test-support = []
+
 [dependencies]
 ldap_scim_core = { workspace = true }
+# Le seam de la recherche (EntrySource) est un trait asynchrone.
+async-trait = { workspace = true }
 tokio = { workspace = true }
 ldap3_proto = { workspace = true }
 tracing = { workspace = true }
@@ -30,9 +38,9 @@ tokio-rustls = "0.26"
 ldap3 = { workspace = true }
 sqlx = { workspace = true }
 serde_json = { workspace = true }
-# Mocks Directory (tests de pushdown) : la vue pousse des filtres vers le
-# Core via #[async_trait], les tests comptent les appels.
-async-trait = { workspace = true }
+# Les tests des sessions s'appuient sur l'adapter scripté (feature
+# `test-support`), via la crate elle-même.
+ldap_scim_ldap = { workspace = true, features = ["test-support"] }
 # M6 : certificat auto-signé pour les tests LDAPS (dev uniquement).
 rcgen = "0.13"
 # P0 : tirage des annuaires et filtres du test de propriété.

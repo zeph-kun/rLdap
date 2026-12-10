@@ -11,17 +11,17 @@
 //!   comme dans la vraie vie des applications legacy) ;
 //! - search    : un bind initial par worker, puis boucle de recherches
 //!   (uid=<nom>) en scope sub sur la base — mesure le chemin recherche pur
-//!   (égalité : chemin rapide indexé `get_user_by_user_name`) ;
+//!   (égalité : index d'entrées du serveur) ;
 //! - presence  : boucle de recherches (objectClass=inetOrgPerson) en scope
 //!   sub sur la base (par défaut ou=people) — mesure le PARCOURS complet
 //!   (attribut demandé : `--attr`, défaut `uid`). La réponse renvoie jusqu'à
 //!   `max_results` entrées côté serveur : c'est OK, c'est le comportement
 //!   mesuré ;
 //! - substring : boucle de recherches (uid=<préfixe>*) en scope sub sur la
-//!   base — avant pushdown c'est un parcours complet filtré en Rust, après
-//!   un pushdown SQL indexé (`lower(user_name) LIKE 'abc%'`). Le préfixe
-//!   cycle sur `--users` (`--users benchuser42:1` => (uid=benchuser42*)) ;
-//!   un préfixe sans aucun match isole le coût du parcours lui-même.
+//!   base — le préfixe est servi par l'index d'entrées (préfixe d'`uid`).
+//!   Le préfixe cycle sur `--users` (`--users benchuser42:1` =>
+//!   (uid=benchuser42*)) ; un préfixe sans aucun match isole le coût de la
+//!   recherche elle-même.
 //!
 //! `--filter` (modes search et substring) remplace le filtre : `{u}` y vaut
 //! le nom courant de `--users`, ex.

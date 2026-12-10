@@ -27,14 +27,13 @@ use crate::entry::{self, LdapEntry};
 use crate::filter;
 use crate::index::{Cursor, EntryIndex, Kind, cursor_of};
 use crate::metrics::{LdapMetrics, OpKind};
+use crate::source::EntrySource;
 use bytes::BytesMut;
 use futures::StreamExt;
+use ldap_scim_core::directory::Directory;
 #[cfg(test)]
-use ldap_scim_core::directory::Page;
-use ldap_scim_core::directory::{Directory, PageReq};
+use ldap_scim_core::directory::{Page, PageReq};
 use ldap_scim_core::error::DirectoryError;
-use ldap_scim_core::filter::{AttrPath, ScimFilter, ScimValue};
-use ldap_scim_core::model::Group;
 use ldap3_proto::LdapCodec;
 use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::{
@@ -62,9 +61,6 @@ use uuid::Uuid;
 
 /// OID de l'opération étendue Who Am I? (RFC 4532).
 const OID_WHOAMI: &str = "1.3.6.1.4.1.4203.1.11.3";
-
-/// Taille de page pour la pagination des utilisateurs/groupes côté Core.
-const PAGE_SIZE: i64 = 500;
 
 /// Entrées immuables de l'annuaire, pré-construites UNE FOIS au
 /// démarrage (M7) : elles ne dépendent que de `base_dn`. Avant, chaque
@@ -96,9 +92,10 @@ pub struct App {
     /// Root DSE, base, ou=people, ou=groups : immuables, servies par
     /// clone depuis la mémoire (M7).
     entries: StaticEntries,
-    /// P0 : entrées précalculées et indexées, quand l'adapter du Core a un
-    /// index RAM ; sinon la recherche parcourt le [`Directory`].
-    index: Option<Arc<EntryIndex>>,
+    /// Où la recherche lit ses entrées : l'index d'entrées tenu par le
+    /// cache du Core (P0) en production, un adapter scripté dans les
+    /// tests des sessions. La vue ne parle qu'à [`EntrySource`].
+    source: Arc<dyn EntrySource>,
     /// A3/P1 : compteurs d'échecs par compte normalisé et par source
     /// (fenêtre glissante, verrouillage). Partagé par toutes les
     /// sessions ; protège le CPU (aucun argon2 pendant le verrou) et borne
@@ -144,13 +141,24 @@ impl App {
     /// Valide et convertit les DN de la configuration. `base_dn` doit être
     /// un DN RFC 4514 lisible : refuser de démarrer vaut mieux que de
     /// servir un arbre depuis une racine absurde.
-    fn new(directory: Arc<dyn Directory>, config: LdapConfig) -> std::io::Result<App> {
+    ///
+    /// `source` : `None` en production, où la vue s'abonne à l'index de
+    /// l'annuaire ([`App::index_source`]) ; `Some` pour injecter un adapter.
+    async fn new(
+        directory: Arc<dyn Directory>,
+        config: LdapConfig,
+        source: Option<Arc<dyn EntrySource>>,
+    ) -> std::io::Result<App> {
         let base = Dn::parse(&config.base_dn).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("base_dn illisible (RFC 4514) : {:?}", config.base_dn),
             )
         })?;
+        let source = match source {
+            Some(source) => source,
+            None => Self::index_source(&directory, &base).await?,
+        };
         let readonly = Dn::parse(&config.readonly_dn);
         if readonly.is_none() {
             tracing::warn!(
@@ -188,7 +196,7 @@ impl App {
             base,
             readonly,
             entries,
-            index: None,
+            source,
             lockout,
             limits,
             active: AtomicUsize::new(0),
@@ -198,13 +206,22 @@ impl App {
 
     /// P0 : abonne l'index d'entrées à l'annuaire, avant d'accepter des
     /// connexions. Deux listeners sur la même base partagent le même.
-    async fn attach_index(&mut self) {
-        let index = Arc::new(EntryIndex::new(self.base.clone()));
-        self.index = self.directory.observe(index).await.and_then(|observer| {
-            (observer as Arc<dyn Any + Send + Sync>)
-                .downcast::<EntryIndex>()
-                .ok()
-        });
+    /// La vue ne sert que depuis cet index : un annuaire qui ne peut pas
+    /// l'héberger (`observe` ne rend rien) est refusé ici, au démarrage,
+    /// et non à la première recherche.
+    async fn index_source(
+        directory: &Arc<dyn Directory>,
+        base: &Dn,
+    ) -> std::io::Result<Arc<dyn EntrySource>> {
+        let index = Arc::new(EntryIndex::new(base.clone()));
+        let observer = directory
+            .observe(index)
+            .await
+            .ok_or_else(|| not_indexable("`Directory::observe` ne rend aucun observateur"))?;
+        let index = (observer as Arc<dyn Any + Send + Sync>)
+            .downcast::<EntryIndex>()
+            .map_err(|_| not_indexable("l'observateur rendu n'est pas l'index d'entrées"))?;
+        Ok(index)
     }
 
     /// Le hook métriques, s'il est branché.
@@ -241,6 +258,17 @@ impl App {
             .map(|dn| dn.classify(&self.base))
             .unwrap_or(Target::Unknown)
     }
+}
+
+/// Refus de démarrer : l'annuaire ne peut pas héberger l'index d'entrées.
+fn not_indexable(why: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "annuaire non indexable : {why}. La vue LDAP sert ses recherches depuis l'index \
+             d'entrées : il lui faut un annuaire indexable (par exemple `CachedDirectory`)"
+        ),
+    )
 }
 
 /// Lance le serveur : bind sur `config.bind`, boucle d'acceptation en
@@ -325,19 +353,7 @@ pub async fn serve_with_shutdown(
     directory: Arc<dyn Directory>,
     config: LdapConfig,
 ) -> std::io::Result<LdapServer> {
-    let listener = TcpListener::bind(config.bind).await?;
-    let addr = listener.local_addr()?;
-    tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute");
-    let (shutdown, rx) = tokio::sync::watch::channel(false);
-    let mut app = App::new(directory, config)?;
-    app.attach_index().await;
-    let app = Arc::new(app);
-    let done = tokio::spawn(accept_loop(listener, app, rx));
-    Ok(LdapServer {
-        addr,
-        shutdown,
-        done,
-    })
+    launch(directory, config, None, false).await
 }
 
 /// Comme [`serve_tls`], avec handle d'arrêt (voir [`serve_with_shutdown`]).
@@ -345,20 +361,60 @@ pub async fn serve_tls_with_shutdown(
     directory: Arc<dyn Directory>,
     config: LdapConfig,
 ) -> std::io::Result<LdapServer> {
-    let acceptor = tls_acceptor(config.tls.as_ref().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "serve_tls_with_shutdown exige LdapConfig::tls (cert_path + key_path, PEM)",
-        )
-    })?)?;
+    launch(directory, config, None, true).await
+}
+
+/// Comme [`serve_with_shutdown`], mais la vue lit ses entrées dans un
+/// adapter scripté au lieu de l'index de l'annuaire : les tests des
+/// sessions (concurrence, abandon, plafonds, arrêt) tournent ainsi sans
+/// PostgreSQL. LDAPS quand `config.tls` est renseigné.
+///
+/// Réservé aux tests : feature `test-support`, absente du binaire.
+#[cfg(feature = "test-support")]
+pub async fn serve_scripted(
+    directory: Arc<dyn Directory>,
+    source: crate::source::ScriptedSource,
+    config: LdapConfig,
+) -> std::io::Result<LdapServer> {
+    let tls = config.tls.is_some();
+    launch(directory, config, Some(Arc::new(source)), tls).await
+}
+
+/// Démarrage commun : certificat (LDAPS), bind, état partagé, boucle
+/// d'acceptation. Le refus d'un annuaire non indexable (`source` absente)
+/// a lieu ici, avant d'accepter la moindre connexion.
+async fn launch(
+    directory: Arc<dyn Directory>,
+    config: LdapConfig,
+    source: Option<Arc<dyn EntrySource>>,
+    tls: bool,
+) -> std::io::Result<LdapServer> {
+    let acceptor = if tls {
+        let tls_config = config.tls.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "serve_tls_with_shutdown exige LdapConfig::tls (cert_path + key_path, PEM)",
+            )
+        })?;
+        Some(tls_acceptor(tls_config)?)
+    } else {
+        None
+    };
     let listener = TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
-    tracing::info!(%addr, base_dn = %config.base_dn, "vue LDAP en écoute (LDAPS)");
     let (shutdown, rx) = tokio::sync::watch::channel(false);
-    let mut app = App::new(directory, config)?;
-    app.attach_index().await;
-    let app = Arc::new(app);
-    let done = tokio::spawn(accept_loop_tls(listener, app, acceptor, rx));
+    let base_dn = config.base_dn.clone();
+    let app = Arc::new(App::new(directory, config, source).await?);
+    let done = match acceptor {
+        Some(acceptor) => {
+            tracing::info!(%addr, %base_dn, "vue LDAP en écoute (LDAPS)");
+            tokio::spawn(accept_loop_tls(listener, app, acceptor, rx))
+        }
+        None => {
+            tracing::info!(%addr, %base_dn, "vue LDAP en écoute");
+            tokio::spawn(accept_loop(listener, app, rx))
+        }
+    };
     Ok(LdapServer {
         addr,
         shutdown,
@@ -1017,33 +1073,6 @@ where
 
 // ------------------------------------------------------- paged (RFC 2696)
 
-/// Magic des cookies de pagination : « LP » suivi de l'index de reprise
-/// (u64 big-endian). OPAQUE pour le client : toute autre séquence
-/// d'octets est refusée, jamais interprétée en silence (pas de page
-/// faussée sur un cookie forgé).
-const PAGED_COOKIE_MAGIC: [u8; 2] = *b"LP";
-
-fn encode_paged_cookie(offset: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(PAGED_COOKIE_MAGIC.len() + 8);
-    out.extend_from_slice(&PAGED_COOKIE_MAGIC);
-    out.extend_from_slice(&(offset as u64).to_be_bytes());
-    out
-}
-
-/// Décode un cookie de pagination : vide = début (offset 0, RFC 2696),
-/// `None` = illisible (refus).
-fn decode_paged_cookie(cookie: &[u8]) -> Option<usize> {
-    if cookie.is_empty() {
-        return Some(0);
-    }
-    if cookie.len() != PAGED_COOKIE_MAGIC.len() + 8 {
-        return None;
-    }
-    let (magic, offset) = cookie.split_at(PAGED_COOKIE_MAGIC.len());
-    (magic == PAGED_COOKIE_MAGIC)
-        .then(|| u64::from_be_bytes(offset.try_into().expect("8 octets")) as usize)
-}
-
 /// Magic des cookies à curseur : « LK », puis l'étape, puis la position.
 /// Avec l'index d'entrées, la page suivante reprend juste après la
 /// dernière entrée servie : le coût d'une page ne dépend plus de son rang.
@@ -1058,9 +1087,6 @@ const CURSOR_COOKIE_MAGIC: [u8; 2] = *b"LK";
 /// Où reprendre un parcours paginé. Un parcours sert dans l'ordre les
 /// entrées statiques (base, OU), les utilisateurs, puis les groupes.
 enum Resume {
-    /// Cookie « LP » : rang dans la liste complète, recollectée depuis le
-    /// début. Seul format des annuaires sans index d'entrées.
-    Offset(usize),
     /// Entrées statiques : nombre déjà servies.
     Statics(usize),
     /// Utilisateurs situés après le curseur (`None` : depuis le début).
@@ -1072,7 +1098,6 @@ enum Resume {
 impl Resume {
     fn encode(&self) -> Vec<u8> {
         let (stage, after) = match self {
-            Resume::Offset(offset) => return encode_paged_cookie(*offset),
             Resume::Statics(served) => {
                 let mut out = CURSOR_COOKIE_MAGIC.to_vec();
                 out.push(0);
@@ -1095,12 +1120,11 @@ impl Resume {
         out
     }
 
-    /// Cookie vide = début ; `None` : illisible (refus, jamais interprété).
-    /// Le début vaut `Offset(0)` ; l'appelant choisit son format.
+    /// `None` : cookie illisible (refus, jamais interprété en silence : pas
+    /// de page faussée sur un cookie forgé). Le cookie vide, qui est le
+    /// début, n'est pas décodé : l'appelant le traite avant.
     fn decode(cookie: &[u8]) -> Option<Resume> {
-        let Some(body) = cookie.strip_prefix(&CURSOR_COOKIE_MAGIC) else {
-            return decode_paged_cookie(cookie).map(Resume::Offset);
-        };
+        let body = cookie.strip_prefix(&CURSOR_COOKIE_MAGIC)?;
         let (&stage, rest) = body.split_first()?;
         if stage == 0 {
             let served: [u8; 8] = rest.try_into().ok()?;
@@ -1450,9 +1474,8 @@ impl Session {
     /// suivante reprend juste après (coût indépendant du rang de la page,
     /// et une écriture entre deux pages ne décale plus rien : une entrée
     /// créée avant le curseur n'est pas rejouée, une supprimée ne fait pas
-    /// sauter sa voisine) ; sans index il encode un rang de reprise, et
-    /// une écriture peut décaler la fin de l'énumération. Aucun état
-    /// serveur à purger ni à faire expirer.
+    /// sauter sa voisine). Aucun état serveur à purger ni à faire
+    /// expirer.
     async fn do_search_paged(
         &mut self,
         msgid: i32,
@@ -1467,7 +1490,7 @@ impl Session {
             if cookie.is_empty() {
                 return self.do_search_unpaged(msgid, req).await;
             }
-            if decode_paged_cookie(&cookie).is_some() || Resume::decode(&cookie).is_some() {
+            if Resume::decode(&cookie).is_some() {
                 return vec![self.search_done_paged(
                     msgid,
                     LdapResultCode::Success,
@@ -1483,62 +1506,19 @@ impl Session {
         }
 
         let resume = if cookie.is_empty() {
-            // Début : cookies à curseur si l'index est là.
-            match self.app.index {
-                Some(_) => Some(Resume::Statics(0)),
-                None => Some(Resume::Offset(0)),
-            }
+            Some(Resume::Statics(0))
         } else {
             Resume::decode(&cookie)
         };
-        let offset = match resume {
-            // Un cookie à curseur n'a de sens qu'avec l'index d'entrées.
-            Some(Resume::Offset(offset)) => offset,
-            Some(resume) if self.app.index.is_some() => {
-                return self
-                    .do_search_cursor(msgid, req, size as usize, resume)
-                    .await;
-            }
-            _ => {
-                return vec![self.search_done(
-                    msgid,
-                    LdapResultCode::UnwillingToPerform,
-                    "cookie de pagination invalide",
-                )];
-            }
-        };
-        // Fenêtre [offset, offset + page] : on collecte jusqu'à la
-        // limite + 1 entrées — la surnuméraire prouve qu'il reste des
-        // résultats (même astuce que la troncature non paginée).
-        let page = size as usize;
-        let limit = offset.saturating_add(page);
-        let matched = match self.collect(&req, limit).await {
-            Ok(entries) => entries,
-            Err((code, message)) => return vec![self.search_done(msgid, code, message)],
-        };
-        let start = offset.min(matched.len());
-        let end = limit.min(matched.len());
-        let more = matched.len() > limit;
-        let mut msgs: Vec<LdapMsg> = matched[start..end]
-            .iter()
-            .map(|e| LdapMsg {
+        let Some(resume) = resume else {
+            return vec![self.search_done(
                 msgid,
-                op: LdapOp::SearchResultEntry(LdapSearchResultEntry {
-                    dn: e.dn.to_string(),
-                    attributes: e.select(&req.attrs, req.typesonly),
-                }),
-                ctrl: Vec::new(),
-            })
-            .collect();
-        // Cookie suivant : l'index de reprise consommé ; vide quand il
-        // ne reste rien (fin d'énumération côté client).
-        let next = if more {
-            encode_paged_cookie(limit)
-        } else {
-            Vec::new()
+                LdapResultCode::UnwillingToPerform,
+                "cookie de pagination invalide",
+            )];
         };
-        msgs.push(self.search_done_paged(msgid, LdapResultCode::Success, "", next));
-        msgs
+        self.do_search_cursor(msgid, req, size as usize, resume)
+            .await
     }
 
     /// Page suivante par curseur (index d'entrées) : la page elle-même et
@@ -1571,25 +1551,19 @@ impl Session {
     }
 
     /// Les `page` entrées à partir de `resume`, et où reprendre s'il en
-    /// reste. Réservé aux annuaires à index d'entrées.
+    /// reste.
     async fn collect_page(
         &self,
         req: &LdapSearchRequest,
         page: usize,
         resume: Resume,
     ) -> Result<(Vec<Arc<LdapEntry>>, Option<Resume>), SearchError> {
-        let Some(index) = &self.app.index else {
-            return Err((LdapResultCode::UnwillingToPerform, "cookie invalide"));
-        };
         let prepared = filter::prepare(&req.filter);
-        let segments = self.segments(req, &prepared).await?;
+        let segments = self.segments(req, &prepared)?;
         let (skipped, users_after, groups_after, users) = match resume {
             Resume::Statics(served) => (served, None, None, true),
             Resume::Users(after) => (usize::MAX, after, None, true),
             Resume::Groups(after) => (usize::MAX, None, after, false),
-            Resume::Offset(_) => {
-                return Err((LdapResultCode::UnwillingToPerform, "cookie invalide"));
-            }
         };
         // `out` se remplit dans l'ordre ; `statics_end` et `users_end`
         // disent à quelle étape appartient chaque entrée.
@@ -1602,13 +1576,15 @@ impl Session {
             .collect();
         let statics_end = out.len();
         if users && segments.users && out.len() <= page {
-            index
+            self.app
+                .source
                 .search(Kind::User, &prepared, users_after, page, &mut out)
                 .await;
         }
         let users_end = out.len();
         if segments.groups && out.len() <= page {
-            index
+            self.app
+                .source
                 .search(Kind::Group, &prepared, groups_after, page, &mut out)
                 .await;
         }
@@ -1765,15 +1741,20 @@ impl Session {
         req: &LdapSearchRequest,
         limit: usize,
     ) -> Result<Vec<Arc<LdapEntry>>, SearchError> {
-        let f = &req.filter;
-        let prepared = filter::prepare(f);
-        let segments = self.segments(req, &prepared).await?;
+        let prepared = filter::prepare(&req.filter);
+        let segments = self.segments(req, &prepared)?;
         let mut out = segments.statics;
         if segments.users && out.len() <= limit {
-            self.collect_users(f, &prepared, limit, &mut out).await?;
+            self.app
+                .source
+                .search(Kind::User, &prepared, None, limit, &mut out)
+                .await;
         }
         if segments.groups && out.len() <= limit {
-            self.collect_groups(f, &prepared, limit, &mut out).await?;
+            self.app
+                .source
+                .search(Kind::Group, &prepared, None, limit, &mut out)
+                .await;
         }
         Ok(out)
     }
@@ -1781,7 +1762,7 @@ impl Session {
     /// Ce qu'une recherche parcourt, dans l'ordre de service : les
     /// entrées statiques (déjà filtrées), puis les utilisateurs, puis les
     /// groupes de l'annuaire.
-    async fn segments(
+    fn segments(
         &self,
         req: &LdapSearchRequest,
         prepared: &filter::PreparedFilter,
@@ -1850,7 +1831,7 @@ impl Session {
             Target::User(_) | Target::Group(_) => match req.scope {
                 OneLevel => {}
                 Base | Subtree | Children => {
-                    let Some(e) = self.entry_for_target(&target).await.map_err(internal)? else {
+                    let Some(e) = self.entry_for_target(&target) else {
                         return Err((LdapResultCode::NoSuchObject, "base inexistante"));
                     };
                     push_static(&e);
@@ -1861,254 +1842,6 @@ impl Session {
         seg.users = users;
         seg.groups = groups;
         Ok(seg)
-    }
-
-    /// Utilisateurs, arrêt dès `limit + 1` matchs. Avec un index (P0), le
-    /// planificateur répond ; le reste de cette fonction sert les adapters
-    /// sans index RAM : entrées construites et filtrées au fil de l'eau,
-    /// paginées via le Core. Le filtre préparé
-    /// (clés minusculeées une fois) matche chaque entrée sans allocation
-    /// sur le chemin ASCII.
-    async fn collect_users(
-        &self,
-        f: &LdapFilter,
-        prepared: &filter::PreparedFilter,
-        limit: usize,
-        out: &mut Vec<Arc<LdapEntry>>,
-    ) -> Result<(), SearchError> {
-        if let Some(index) = &self.app.index {
-            index.search(Kind::User, prepared, None, limit, out).await;
-            return Ok(());
-        }
-        // Chemin rapide : égalité sur un attribut indexé (`uid` via
-        // get_user_by_user_name, `entryUUID` par id) — une requête au lieu
-        // d'un parcours complet de l'annuaire.
-        if let LdapFilter::Equality(attr, value) = f {
-            match attr.to_ascii_lowercase().as_str() {
-                "uid" => {
-                    if let Some(user) = self
-                        .app
-                        .directory
-                        .get_user_by_user_name(value)
-                        .await
-                        .map_err(internal)?
-                    {
-                        let e = entry::user_entry(&*self.app.directory, &self.app.base, &user)
-                            .await
-                            .map_err(internal)?;
-                        if filter::matches(f, &e) {
-                            out.push(Arc::new(e));
-                        }
-                    }
-                    return Ok(());
-                }
-                "entryuuid" => {
-                    if let Ok(id) = Uuid::parse_str(value)
-                        && let Some(user) =
-                            self.app.directory.get_user(id).await.map_err(internal)?
-                    {
-                        let e = entry::user_entry(&*self.app.directory, &self.app.base, &user)
-                            .await
-                            .map_err(internal)?;
-                        if filter::matches(f, &e) {
-                            out.push(Arc::new(e));
-                        }
-                    }
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-
-        // Pushdown de sous-chaîne (M7) : (uid=abc*) a un UNIQUE fragment
-        // initial non vide sans `any` ni `final` — le Core sait le servir
-        // en SQL indexé (`userName sw "abc"` → lower(user_name) LIKE
-        // 'abc%', index users_user_name_ci). Une requête ciblée au lieu
-        // d'un parcours complet de l'annuaire.
-        //
-        // Garde-fous (le pushdown est une OPTIMISATION, jamais un
-        // changement de sémantique) :
-        // - `uid` uniquement : le seul attribut de la vue indexé par
-        //   préfixe côté Core (`cn` ne l'est pas : displayName n'a ni
-        //   index préfixe ni contrainte d'unicité) ;
-        // - fragment sans joker (`*` échappé traité en littéral par
-        //   filter::matches) ni `,` (valeur de RDN) : on ne pousse que
-        //   du littéral simple ;
-        // - le résultat est RE-filtré par filter::matches (caseIgnore
-        //   exact) : même résultat qu'un parcours complet.
-        let pushdown: Option<ScimFilter> = match f {
-            LdapFilter::Substring(attr, sub)
-                if sub.any.is_empty()
-                    && sub.final_.is_none()
-                    && attr.eq_ignore_ascii_case("uid") =>
-            {
-                sub.initial
-                    .as_deref()
-                    .filter(|frag| !frag.is_empty() && !frag.contains(['*', ',']))
-                    .map(|frag| {
-                        ScimFilter::Sw(
-                            AttrPath {
-                                attr: "username".into(),
-                                sub_attr: None,
-                                value_filter: None,
-                            },
-                            ScimValue::Str(frag.to_string()),
-                        )
-                    })
-            }
-            _ => None,
-        };
-
-        let mut start = 1i64;
-        loop {
-            let page = match &pushdown {
-                Some(scim) => self
-                    .app
-                    .directory
-                    .list_users_filtered(scim, PageReq::new(start, PAGE_SIZE))
-                    .await
-                    .map_err(internal)?,
-                None => self
-                    .app
-                    .directory
-                    .list_users(PageReq::new(start, PAGE_SIZE))
-                    .await
-                    .map_err(internal)?,
-            };
-            let n = page.items.len() as i64;
-            // Attributs POSIX de la page en une requête (pas de N+1).
-            let ids: Vec<Uuid> = page.items.iter().map(|u| u.id).collect();
-            let posix = self
-                .app
-                .directory
-                .get_posix_accounts(&ids)
-                .await
-                .map_err(internal)?;
-            for user in &page.items {
-                let e = entry::user_entry_with_posix(
-                    &*self.app.directory,
-                    &self.app.base,
-                    user,
-                    posix.get(&user.id).cloned(),
-                )
-                .await
-                .map_err(internal)?;
-                if prepared.matches(&e) {
-                    out.push(Arc::new(e));
-                    if out.len() > limit {
-                        return Ok(());
-                    }
-                }
-            }
-            if n == 0 || start + n > page.total_results {
-                return Ok(());
-            }
-            start += n;
-        }
-    }
-
-    /// Groupes (paginés via le Core), même logique que collect_users.
-    async fn collect_groups(
-        &self,
-        f: &LdapFilter,
-        prepared: &filter::PreparedFilter,
-        limit: usize,
-        out: &mut Vec<Arc<LdapEntry>>,
-    ) -> Result<(), SearchError> {
-        if let Some(index) = &self.app.index {
-            index.search(Kind::Group, prepared, None, limit, out).await;
-            return Ok(());
-        }
-        // Chemin rapide : égalité sur `cn` (displayName unique, RDN du
-        // groupe) ou `entryUUID` (id) — une requête au lieu d'un parcours.
-        if let LdapFilter::Equality(attr, value) = f {
-            match attr.to_ascii_lowercase().as_str() {
-                "cn" => {
-                    if let Some(group) = self.group_by_display(value).await.map_err(internal)? {
-                        let e = entry::group_entry(&*self.app.directory, &self.app.base, &group)
-                            .await
-                            .map_err(internal)?;
-                        if filter::matches(f, &e) {
-                            out.push(Arc::new(e));
-                        }
-                    }
-                    return Ok(());
-                }
-                "entryuuid" => {
-                    if let Ok(id) = Uuid::parse_str(value)
-                        && let Some(group) =
-                            self.app.directory.get_group(id).await.map_err(internal)?
-                    {
-                        let e = entry::group_entry(&*self.app.directory, &self.app.base, &group)
-                            .await
-                            .map_err(internal)?;
-                        if filter::matches(f, &e) {
-                            out.push(Arc::new(e));
-                        }
-                    }
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-
-        let mut start = 1i64;
-        loop {
-            let page = self
-                .app
-                .directory
-                .list_groups(PageReq::new(start, PAGE_SIZE))
-                .await
-                .map_err(internal)?;
-            let n = page.items.len() as i64;
-            // gidNumber de la page en une requête (pas de N+1).
-            let ids: Vec<Uuid> = page.items.iter().map(|g| g.id).collect();
-            let gids = self
-                .app
-                .directory
-                .get_group_gid_numbers(&ids)
-                .await
-                .map_err(internal)?;
-            for group in &page.items {
-                let e = entry::group_entry_with_gid(
-                    &*self.app.directory,
-                    &self.app.base,
-                    group,
-                    gids.get(&group.id).copied(),
-                )
-                .await
-                .map_err(internal)?;
-                if prepared.matches(&e) {
-                    out.push(Arc::new(e));
-                    if out.len() > limit {
-                        return Ok(());
-                    }
-                }
-            }
-            if n == 0 || start + n > page.total_results {
-                return Ok(());
-            }
-            start += n;
-        }
-    }
-
-    /// Groupe par displayName (unique, insensible à la casse, RDN LDAP),
-    /// via le filtre SCIM compilé du Core.
-    async fn group_by_display(&self, display: &str) -> Result<Option<Group>, DirectoryError> {
-        let scim = ScimFilter::Eq(
-            AttrPath {
-                attr: "displayname".into(),
-                sub_attr: None,
-                value_filter: None,
-            },
-            ScimValue::Str(display.to_string()),
-        );
-        let page = self
-            .app
-            .directory
-            .list_groups_filtered(&scim, PageReq::new(1, 1))
-            .await?;
-        Ok(page.items.into_iter().next())
     }
 
     // ------------------------------------------------------------ COMPARE
@@ -2133,16 +1866,8 @@ impl Session {
         }
         let value = String::from_utf8_lossy(&req.val).into_owned();
         let target = self.app.classify_request(&req.dn);
-        let entry = match self.entry_for_target(&target).await {
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                return self.compare_done(
-                    msgid,
-                    LdapResultCode::NoSuchObject,
-                    "entrée inexistante",
-                );
-            }
-            Err(_) => return self.compare_done(msgid, LdapResultCode::Other, "erreur interne"),
+        let Some(entry) = self.entry_for_target(&target) else {
+            return self.compare_done(msgid, LdapResultCode::NoSuchObject, "entrée inexistante");
         };
         let matched = filter::matches(&LdapFilter::Equality(req.atype.clone(), value), &entry);
         self.compare_done(
@@ -2158,40 +1883,17 @@ impl Session {
 
     /// L'entrée (unique) désignée par une cible de DN, ou `None` si elle
     /// n'existe pas (utilisateur/groupe inconnu).
-    async fn entry_for_target(
-        &self,
-        target: &Target,
-    ) -> Result<Option<Arc<LdapEntry>>, DirectoryError> {
-        let base = &self.app.base;
+    fn entry_for_target(&self, target: &Target) -> Option<Arc<LdapEntry>> {
         let entries = &self.app.entries;
-        let fixed = |e: &Arc<LdapEntry>| Ok(Some(Arc::clone(e)));
         match target {
-            Target::RootDse => fixed(&entries.root_dse),
-            Target::Base => fixed(&entries.base),
-            Target::PeopleOu => fixed(&entries.people),
-            Target::GroupsOu => fixed(&entries.groups),
-            Target::Subschema => fixed(&entries.subschema),
-            Target::User(user_name) => {
-                if let Some(index) = &self.app.index {
-                    return Ok(index.by_name(Kind::User, user_name));
-                }
-                let Some(user) = self.app.directory.get_user_by_user_name(user_name).await? else {
-                    return Ok(None);
-                };
-                let entry = entry::user_entry(&*self.app.directory, base, &user).await?;
-                Ok(Some(Arc::new(entry)))
-            }
-            Target::Group(display) => {
-                if let Some(index) = &self.app.index {
-                    return Ok(index.by_name(Kind::Group, display));
-                }
-                let Some(group) = self.group_by_display(display).await? else {
-                    return Ok(None);
-                };
-                let entry = entry::group_entry(&*self.app.directory, base, &group).await?;
-                Ok(Some(Arc::new(entry)))
-            }
-            Target::Unknown => Ok(None),
+            Target::RootDse => Some(Arc::clone(&entries.root_dse)),
+            Target::Base => Some(Arc::clone(&entries.base)),
+            Target::PeopleOu => Some(Arc::clone(&entries.people)),
+            Target::GroupsOu => Some(Arc::clone(&entries.groups)),
+            Target::Subschema => Some(Arc::clone(&entries.subschema)),
+            Target::User(user_name) => self.app.source.by_name(Kind::User, user_name),
+            Target::Group(display) => self.app.source.by_name(Kind::Group, display),
+            Target::Unknown => None,
         }
     }
 
@@ -2259,14 +1961,35 @@ mod tests {
         }
     }
 
-    fn app(base_dn: &str) -> App {
+    /// Source vide : `App::new` ne l'interroge pas.
+    struct NoSource;
+
+    #[async_trait::async_trait]
+    impl EntrySource for NoSource {
+        async fn search(
+            &self,
+            _: Kind,
+            _: &filter::PreparedFilter,
+            _: Option<Cursor>,
+            _: usize,
+            _: &mut Vec<Arc<LdapEntry>>,
+        ) {
+        }
+        fn by_name(&self, _: Kind, _: &str) -> Option<Arc<LdapEntry>> {
+            None
+        }
+    }
+
+    async fn app(base_dn: &str) -> App {
         App::new(
             Arc::new(NoDirectory),
             LdapConfig {
                 base_dn: base_dn.into(),
                 ..Default::default()
             },
+            Some(Arc::new(NoSource)),
         )
+        .await
         .expect("App::new")
     }
 
@@ -2283,10 +2006,10 @@ mod tests {
     /// EXACTEMENT celles des constructeurs de `entry` (aucune dérive) :
     /// root DSE, base, ou=people, ou=groups — servies par clone à
     /// chaque recherche au lieu d'être reconstruites.
-    #[test]
-    fn entrees_statiques_identiques_aux_constructeurs() {
+    #[tokio::test]
+    async fn entrees_statiques_identiques_aux_constructeurs() {
         for base_dn in ["dc=example,dc=org", "dc=test", "o=exemple,c=fr"] {
-            let app = app(base_dn);
+            let app = app(base_dn).await;
             let base = Dn::parse(base_dn).expect("base de test valide");
             assert!(
                 same(&app.entries.root_dse, &entry::root_dse(&base)),

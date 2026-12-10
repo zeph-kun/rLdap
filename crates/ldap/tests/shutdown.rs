@@ -2,10 +2,11 @@
 //!
 //! Ports éphémères (`127.0.0.1:0`) pour ne pas entrer en collision avec
 //! les autres agents ; aucune base de données requise — le bind readonly
-//! ne consulte pas le Core, l'annuaire de test est en mémoire.
+//! ne consulte pas le Core, l'annuaire de test est en mémoire et la
+//! recherche est servie par l'adapter scripté.
 
 use ldap_scim_core::memory::InMemoryDirectory;
-use ldap_scim_ldap::{LdapConfig, TlsConfig, serve_tls_with_shutdown, serve_with_shutdown};
+use ldap_scim_ldap::{LdapConfig, ScriptedSource, TlsConfig, serve_scripted};
 use ldap3::{LdapConnAsync, LdapConnSettings};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -51,9 +52,13 @@ fn self_signed() -> (PathBuf, PathBuf) {
 
 #[tokio::test]
 async fn shutdown_referme_le_listener_plain() {
-    let server = serve_with_shutdown(Arc::new(InMemoryDirectory::new()), config())
-        .await
-        .expect("serveur LDAP (PLAIN) sur port éphémère");
+    let server = serve_scripted(
+        Arc::new(InMemoryDirectory::new()),
+        ScriptedSource::new(),
+        config(),
+    )
+    .await
+    .expect("serveur LDAP (PLAIN) sur port éphémère");
     let addr = server.addr();
 
     // Le serveur vit : un bind readonly passe.
@@ -85,9 +90,13 @@ async fn shutdown_referme_le_listener_ldaps() {
         }),
         ..config()
     };
-    let server = serve_tls_with_shutdown(Arc::new(InMemoryDirectory::new()), cfg)
-        .await
-        .expect("serveur LDAP (LDAPS) sur port éphémère");
+    let server = serve_scripted(
+        Arc::new(InMemoryDirectory::new()),
+        ScriptedSource::new(),
+        cfg,
+    )
+    .await
+    .expect("serveur LDAP (LDAPS) sur port éphémère");
     let addr = server.addr();
 
     // Le serveur vit : un bind readonly passe en LDAPS.

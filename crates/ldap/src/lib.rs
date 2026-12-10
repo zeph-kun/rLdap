@@ -36,7 +36,14 @@ mod index;
 mod bind_lockout;
 mod metrics;
 mod server;
+// Le seam de la recherche : l'index d'entrées en production, un adapter
+// scripté pour les tests des sessions.
+mod source;
 
 pub use config::{LdapConfig, TlsConfig};
 pub use metrics::LdapMetrics;
+#[cfg(feature = "test-support")]
+pub use server::serve_scripted;
 pub use server::{LdapServer, serve, serve_tls, serve_tls_with_shutdown, serve_with_shutdown};
+#[cfg(feature = "test-support")]
+pub use source::ScriptedSource;

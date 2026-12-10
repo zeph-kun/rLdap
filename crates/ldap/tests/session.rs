@@ -1,14 +1,14 @@
 //! P1 / P2 / R3 : verrouillage insensible à la casse, concurrence par
 //! connexion et plafonds réseau. Aucune base requise : annuaire factice
-//! dont certains noms sont lents (`slow`) ou paniquent (`panic`), et
-//! client LDAP brut pour maîtriser les `msgid` et le pipelining.
+//! pour le bind, source de recherche scriptée dont certains noms sont
+//! lents (`slow`) ou paniquent (`panic`), et client LDAP brut pour maîtriser les `msgid` et le pipelining.
 
 use futures::{SinkExt, StreamExt};
 use ldap_scim_core::directory::{Directory, Page, PageReq};
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_core::model::{Group, User, UserInput};
-use ldap_scim_ldap::{LdapConfig, LdapMetrics, TlsConfig, serve, serve_tls_with_shutdown};
+use ldap_scim_ldap::{LdapConfig, LdapMetrics, ScriptedSource, TlsConfig, serve, serve_scripted};
 use ldap3_proto::LdapCodec;
 use ldap3_proto::proto::{
     LdapBindCred, LdapBindRequest, LdapDerefAliases, LdapFilter, LdapMsg, LdapOp, LdapResultCode,
@@ -32,11 +32,12 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// Silence observé quand rien ne doit arriver.
 const SILENCE: Duration = Duration::from_millis(200);
 
-/// Annuaire factice : `(uid=slow)` attend `gate`, `(uid=panic)` panique.
+/// Annuaire factice pour le bind. La recherche vient de [`FakeDir::source`] :
+/// `(uid=slow)` attend `gate`, `(uid=panic)` panique.
 struct FakeDir {
     inner: InMemoryDirectory,
     user: User,
-    gate: Notify,
+    gate: Arc<Notify>,
 }
 
 impl FakeDir {
@@ -50,8 +51,15 @@ impl FakeDir {
         Arc::new(FakeDir {
             inner,
             user,
-            gate: Notify::new(),
+            gate: Arc::new(Notify::new()),
         })
+    }
+
+    /// La source de recherche scriptée qui va avec cet annuaire.
+    fn source(&self) -> ScriptedSource {
+        ScriptedSource::new()
+            .hold("slow", Arc::clone(&self.gate))
+            .panic_on("panic")
     }
 }
 
@@ -69,18 +77,6 @@ impl Directory for FakeDir {
     async fn get_group(&self, id: Uuid) -> Result<Option<Group>, DirectoryError> {
         self.inner.get_group(id).await
     }
-    async fn get_user_by_user_name(&self, name: &str) -> Result<Option<User>, DirectoryError> {
-        match name {
-            "slow" => self.gate.notified().await,
-            // Après une attente : l'opération est alors dans sa tâche.
-            "panic" => {
-                tokio::task::yield_now().await;
-                panic!("panic volontaire du test")
-            }
-            _ => {}
-        }
-        Ok(None)
-    }
     async fn verify_bind(&self, _: &str, password: &str) -> Result<Option<User>, DirectoryError> {
         Ok((password == "bon").then(|| self.user.clone()))
     }
@@ -96,7 +92,12 @@ fn config() -> LdapConfig {
 
 async fn start(cfg: LdapConfig) -> (SocketAddr, Arc<FakeDir>) {
     let dir = FakeDir::new().await;
-    let addr = serve(dir.clone(), cfg).await.expect("serveur LDAP");
+    let server = serve_scripted(dir.clone(), dir.source(), cfg)
+        .await
+        .expect("serveur LDAP");
+    let addr = server.addr();
+    // Comme `serve` : jamais arrêté de l'extérieur.
+    std::mem::forget(server);
     (addr, dir)
 }
 
@@ -343,7 +344,8 @@ async fn un_handshake_tls_muet_est_coupe() {
         tls_handshake_timeout_secs: 1,
         ..config()
     };
-    let server = serve_tls_with_shutdown(FakeDir::new().await, cfg)
+    let fake = FakeDir::new().await;
+    let server = serve_scripted(fake.clone(), fake.source(), cfg)
         .await
         .expect("serveur LDAPS");
     let mut socket = TcpStream::connect(server.addr()).await.unwrap();
@@ -353,6 +355,22 @@ async fn un_handshake_tls_muet_est_coupe() {
         .expect("coupure attendue");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// Q5 : la vue LDAP sert ses recherches depuis l'index d'entrées. Un
+/// annuaire qui n'en héberge pas (`observe` sans observateur) est refusé
+/// au démarrage, avec un message qui nomme l'annuaire indexable.
+#[tokio::test]
+async fn un_annuaire_non_indexable_est_refuse_au_demarrage() {
+    let err = match serve(Arc::new(InMemoryDirectory::new()), config()).await {
+        Ok(_) => panic!("le démarrage aurait dû échouer"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("annuaire indexable"),
+        "message inattendu : {err}"
+    );
 }
 
 #[tokio::test]

@@ -608,7 +608,7 @@ mod tests {
     use axum::body::Body;
     use http_body_util::BodyExt;
     use ldap_scim_core::memory::InMemoryDirectory;
-    use ldap_scim_ldap::{LdapConfig, serve};
+    use ldap_scim_ldap::{LdapConfig, ScriptedSource, serve_scripted};
     use ldap3::LdapConnAsync;
     use tower::ServiceExt;
 
@@ -745,9 +745,14 @@ mod tests {
             metrics: Some(Arc::clone(&ldap_metrics)),
             ..LdapConfig::default()
         };
-        let addr = serve(Arc::new(InMemoryDirectory::new()), cfg)
-            .await
-            .expect("serveur LDAP sur port éphémère");
+        let server = serve_scripted(
+            Arc::new(InMemoryDirectory::new()),
+            ScriptedSource::new(),
+            cfg,
+        )
+        .await
+        .expect("serveur LDAP sur port éphémère");
+        let addr = server.addr();
         let (conn, mut ldap) = LdapConnAsync::new(&format!("ldap://{addr}"))
             .await
             .expect("connexion au serveur LDAP de test");

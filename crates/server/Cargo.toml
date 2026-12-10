@@ -58,3 +58,5 @@ sqlx = { workspace = true }
 chrono = { workspace = true }
 # M6 : test métriques — un bind LDAP réel contre le serveur de test.
 ldap3 = { workspace = true }
+# Vue LDAP servie par l'adapter scripté (sans PostgreSQL) dans les tests.
+ldap_scim_ldap = { workspace = true, features = ["test-support"] }
