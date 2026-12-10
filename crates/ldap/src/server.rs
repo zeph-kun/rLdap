@@ -1467,7 +1467,7 @@ impl Session {
             if cookie.is_empty() {
                 return self.do_search_unpaged(msgid, req).await;
             }
-            if decode_paged_cookie(&cookie).is_some() {
+            if decode_paged_cookie(&cookie).is_some() || Resume::decode(&cookie).is_some() {
                 return vec![self.search_done_paged(
                     msgid,
                     LdapResultCode::Success,
