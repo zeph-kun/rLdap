@@ -1339,7 +1339,12 @@ impl CachedDirectory {
             .map(|c| c.gid);
         let gid = match cached {
             Some(gid) => Ok(gid),
-            None => self.inner.pg.get_group_gid_number(group.id).await,
+            None => self
+                .inner
+                .pg
+                .group_record(group.id)
+                .await
+                .map(|record| record.and_then(|r| r.gid_number)),
         };
         match gid {
             Ok(gid) => self.mutate().await.apply_group(group.clone(), gid, start),
@@ -1423,54 +1428,6 @@ impl Directory for CachedDirectory {
         let state = self.inner.state.read().await;
         let id = state.uid_index.get(&user_name.to_lowercase()).copied();
         Ok(id.and_then(|id| state.user_with_groups(id)))
-    }
-
-    /// Attributs POSIX stockés dans l'entrée RAM à l'écriture.
-    async fn get_posix_account(&self, id: Uuid) -> Result<Option<PosixAccount>, DirectoryError> {
-        let state = self.inner.state.read().await;
-        Ok(state.users.get(&id).and_then(|cu| cu.posix.clone()))
-    }
-
-    /// `posixAccount` d'un lot : servis depuis la RAM en une passe.
-    async fn get_posix_accounts(
-        &self,
-        ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, PosixAccount>, DirectoryError> {
-        let state = self.inner.state.read().await;
-        Ok(ids
-            .iter()
-            .filter_map(|id| {
-                state
-                    .users
-                    .get(id)
-                    .and_then(|cu| cu.posix.clone())
-                    .map(|posix| (*id, posix))
-            })
-            .collect())
-    }
-
-    /// `gidNumber` stocké dans l'entrée RAM du groupe.
-    async fn get_group_gid_number(&self, id: Uuid) -> Result<Option<i64>, DirectoryError> {
-        let state = self.inner.state.read().await;
-        Ok(state.groups.get(&id).and_then(|cg| cg.gid))
-    }
-
-    /// `gidNumber` d'un lot : servis depuis la RAM en une passe.
-    async fn get_group_gid_numbers(
-        &self,
-        ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, i64>, DirectoryError> {
-        let state = self.inner.state.read().await;
-        Ok(ids
-            .iter()
-            .filter_map(|id| {
-                state
-                    .groups
-                    .get(id)
-                    .and_then(|cg| cg.gid)
-                    .map(|gid| (*id, gid))
-            })
-            .collect())
     }
 
     /// Abonne un index dérivé (voir [`CacheObserver`]). Il est construit

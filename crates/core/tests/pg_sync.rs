@@ -133,11 +133,14 @@ async fn snapshot_du_jeu_seede() {
 
     for id in [ALICE, BOB, CAROL] {
         let record = snap.users.iter().find(|u| u.user.id == id).unwrap();
-        // Identique à la lecture unitaire, `groups` en moins.
+        // Identique à la lecture unitaire (`get_user`, `user_record`), `groups` en moins.
         let mut expected = dir.get_user(id).await.unwrap().unwrap();
         expected.groups.clear();
         assert_eq!(record.user, expected);
-        assert_eq!(record.posix, dir.get_posix_account(id).await.unwrap());
+        assert_eq!(
+            record.posix,
+            dir.user_record(id).await.unwrap().unwrap().posix
+        );
         assert!(record.posix.is_some());
     }
     let alice = snap.users.iter().find(|u| u.user.id == ALICE).unwrap();

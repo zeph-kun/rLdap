@@ -7,7 +7,7 @@
 use crate::cache::CacheObserver;
 use crate::error::DirectoryError;
 use crate::filter::ScimFilter;
-use crate::model::{Group, GroupInput, PatchOp, PosixAccount, User, UserInput};
+use crate::model::{Group, GroupInput, PatchOp, User, UserInput};
 use async_trait::async_trait;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -128,39 +128,6 @@ pub trait Directory: Send + Sync {
         &self,
         _user_name: &str,
     ) -> Result<Option<User>, DirectoryError> {
-        Err(DirectoryError::Invalid("non implémenté".into()))
-    }
-
-    /// Attributs `posixAccount` (RFC 2307) d'un utilisateur : attribués par
-    /// le Core à la création, persistés, stables. `None` si l'utilisateur
-    /// n'existe pas ou n'a pas d'attributs POSIX.
-    async fn get_posix_account(&self, _id: Uuid) -> Result<Option<PosixAccount>, DirectoryError> {
-        Err(DirectoryError::Invalid("non implémenté".into()))
-    }
-
-    /// Attributs `posixGroup` (RFC 2307) d'un groupe : `gidNumber` attribué
-    /// par le Core à la création, persisté, stable. `None` si le groupe
-    /// n'existe pas ou n'a pas de `gidNumber`. (Ajout M4 : le modèle `Group`
-    /// ne porte pas les attributs POSIX, la vue LDAP doit les demander.)
-    async fn get_group_gid_number(&self, _id: Uuid) -> Result<Option<i64>, DirectoryError> {
-        Err(DirectoryError::Invalid("non implémenté".into()))
-    }
-
-    /// Comptes POSIX d'un lot d'utilisateurs en une seule requête : la vue
-    /// LDAP évite ainsi un N+1 sur les parcours paginés. Les ids absents de
-    /// la carte sont des utilisateurs inconnus ou sans attributs POSIX.
-    async fn get_posix_accounts(
-        &self,
-        _ids: &[Uuid],
-    ) -> Result<std::collections::HashMap<Uuid, PosixAccount>, DirectoryError> {
-        Err(DirectoryError::Invalid("non implémenté".into()))
-    }
-
-    /// `gidNumber` d'un lot de groupes en une seule requête.
-    async fn get_group_gid_numbers(
-        &self,
-        _ids: &[Uuid],
-    ) -> Result<std::collections::HashMap<Uuid, i64>, DirectoryError> {
         Err(DirectoryError::Invalid("non implémenté".into()))
     }
 
