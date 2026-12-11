@@ -17,6 +17,7 @@ pub mod memory;
 pub mod model;
 pub mod patch;
 pub mod pg;
+pub mod source;
 
 pub use directory::{Directory, Page, PageReq};
 pub use error::DirectoryError;

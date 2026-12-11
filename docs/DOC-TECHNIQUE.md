@@ -98,6 +98,7 @@ server ──► scim ──► core
 | `pg/{mod,rows,write,patch,bind,audit,sync}.rs` | adapter PostgreSQL `PgDirectory` |
 | `audit_sink.rs` | écrivain asynchrone tamponné de l'audit des binds |
 | `cache.rs` | `CachedDirectory` : index RAM, garde de version, NOTIFY, resync |
+| `source.rs` | trait `CacheSource` (le seam sous le cache : snapshot, changements, relecture par id, écritures, liens du bind) et les types qu'il échange (`Snapshot`, `Changes`, `UserRecord`, `Watermark`…) ; `pg` les ré-exporte |
 | `memory.rs` | adapter 100 % mémoire (fake des tests de vues) |
 
 ## 3. Architecture
@@ -118,7 +119,7 @@ Prometheus ─► GET /metrics ; sondes ─► GET /healthz, /readyz   (même po
 | Adapter | Usage | Particularités |
 |---|---|---|
 | `PgDirectory` | production (en dessous du cache) | source de vérité, SQL à paramètres liés |
-| `CachedDirectory` | production (ce que les vues reçoivent) | décorateur de `PgDirectory`, index RAM write-through |
+| `CachedDirectory` | production (ce que les vues reçoivent) | décorateur d'une `CacheSource` (en production `PgDirectory`), index RAM write-through |
 | `MemoryDirectory` (`memory.rs`) | tests des vues SCIM et du bind LDAP | pas de SQL, pas d'attribution POSIX, pas d'`observe` : la vue LDAP refuse de démarrer dessus (annuaire non indexable) |
 
 Les méthodes d'écriture, de filtrage et de bind ont une implémentation par défaut **refusante** (`Invalid("… non implémenté")`) ; chaque adapter les remplace. `audit_service_bind` et `audit_bind_attempt` ont une no-op par défaut. `observe()` permet à une vue d'abonner un index dérivé au cache (voir §7 et §13).
@@ -211,6 +212,10 @@ Ensuite, `CachedDirectory` applique la ligne écrite à l'index (§7) et rend la
 
 `crates/core/src/cache.rs` (2 000 lignes, doc de module très complète). Résumé.
 
+### La source (`source.rs`)
+
+Le cache ne parle à PostgreSQL que par le trait `CacheSource`, qu'il tient en `Arc<dyn CacheSource>` : `snapshot` et `changes_since` (charger, rattraper), `user_record` et `group_record` (relire une ligne par id), les écritures de `Directory`, et trois liens du bind (`kdf`, `audit_bind`, `rehash`). `PgDirectory` est l'adapter de production. Les courses du cache (lecture ancienne appliquée après une écriture plus récente, suppression pendant un rechargement) se rejouent sans base dans `core/tests/cache_races.rs`, sur un adapter scripté qui suspend un appel de la source jusqu'à ce que le test le relâche. Les tests `cache*.rs` contre PostgreSQL restent ceux de l'adapter de production.
+
 ### Structure
 
 Un seul `tokio::sync::RwLock<State>`. `State` contient pour les utilisateurs : une table par id, un index d'ordre (clé = nom **brut**, ordre octet, pour reproduire exactement l'`ORDER BY` de PostgreSQL), un index `lower(user_name)` pour la recherche insensible à la casse, un index inverse d'appartenance, un index des subordonnés d'un manager ; pour les groupes : table par id, ordre, index par nom. L'entrée utilisateur garde le **hash** du mot de passe (décision R1) et ses attributs POSIX. Le hash ne sort par aucune lecture ni par la `CacheView`.
@@ -219,7 +224,7 @@ Les lectures non filtrées sont paginées sur l'index d'ordre : résultat **iden
 
 ### Chargement
 
-`CachedDirectory::load` : snapshot PostgreSQL (une transaction `REPEATABLE READ READ ONLY`, deux requêtes lues en flux) qui renvoie un **filigrane**. Eager : tout l'annuaire est en RAM avant le premier service (pas de cache froid). Cible dimensionnée : 1 M utilisateurs, 100 000 groupes, groupes de 100 000 membres (R2).
+`CachedDirectory::load(source)` : snapshot de la source (pour `PgDirectory`, une transaction `REPEATABLE READ READ ONLY`, deux requêtes lues en flux) qui renvoie un **filigrane**. Eager : tout l'annuaire est en RAM avant le premier service (pas de cache froid). Cible dimensionnée : 1 M utilisateurs, 100 000 groupes, groupes de 100 000 membres (R2).
 
 ### Garde de version, pierres tombales, horloge logique
 
@@ -582,6 +587,7 @@ Hors périmètre (SPEC) : `/Bulk`, `/Me`, tri, ETag (`If-Match`), écritures LDA
 | ajouter une sous-commande | un module dans `server/src/cmd/`, une variante de `Command`, une ligne de `USAGE` |
 | changer le câblage des deux vues (annuaire, audit, métriques, config LDAP) | `server/src/views.rs` : `serve::run` et les tests d'intégration le partagent |
 | écrire un test d'intégration sur PostgreSQL | `ldap_scim_testkit::database("ldap_scim_<nom>")` ; deux vues sur un annuaire : `server/tests/common` |
+| changer ce que le cache demande à sa source (nouvelle lecture, nouvelle écriture) | `core/src/source.rs` (trait), `pg/mod.rs` (adapter PostgreSQL), l'adapter scripté de `core/tests/cache_races.rs` |
 | indexer un attribut LDAP | `ldap/src/index.rs` (index + planificateur ; l'attribut doit être au `catalog.rs`), test d'équivalence au parcours naïf |
 | changer la portée, la pagination ou les limites d'une recherche LDAP | `ldap/src/search.rs` (testable sans TCP), SPEC.md si le comportement change |
 

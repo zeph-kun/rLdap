@@ -23,7 +23,9 @@ mod rows;
 pub mod sync;
 mod write;
 
-pub use sync::{
+// Les types du resync vivent dans `source` (le cache ne connaît pas ce
+// module) ; ils restent exportés d'ici pour les appelants existants.
+pub use crate::source::{
     Changes, ChangesSince, GroupRecord, ResourceKind, Snapshot, Tombstone, UserRecord, Watermark,
 };
 
@@ -33,6 +35,7 @@ use crate::error::DirectoryError;
 use crate::filter::ScimFilter;
 use crate::kdf::Kdf;
 use crate::model::{Group, GroupRef, MemberRef, User};
+use crate::source::CacheSource;
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -516,5 +519,43 @@ impl Directory for PgDirectory {
         detail: &str,
     ) -> Result<(), DirectoryError> {
         audit::audit_bind_attempt(self, dn, success, detail).await
+    }
+}
+
+/// PostgreSQL est la source de production du cache : une table de
+/// délégation vers les modules `sync`, `audit` et `bind`.
+#[async_trait::async_trait]
+impl CacheSource for PgDirectory {
+    async fn snapshot(&self) -> Result<Snapshot, DirectoryError> {
+        PgDirectory::snapshot(self).await
+    }
+
+    async fn changes_since(&self, since: Watermark) -> Result<ChangesSince, DirectoryError> {
+        PgDirectory::changes_since(self, since).await
+    }
+
+    async fn user_record(&self, id: Uuid) -> Result<Option<UserRecord>, DirectoryError> {
+        PgDirectory::user_record(self, id).await
+    }
+
+    async fn group_record(&self, id: Uuid) -> Result<Option<GroupRecord>, DirectoryError> {
+        PgDirectory::group_record(self, id).await
+    }
+
+    fn kdf(&self) -> &Kdf {
+        PgDirectory::kdf(self)
+    }
+
+    async fn audit_bind(
+        &self,
+        actor: &str,
+        success: bool,
+        resource_id: Option<Uuid>,
+    ) -> Result<(), DirectoryError> {
+        PgDirectory::audit_bind(self, actor, success, resource_id).await
+    }
+
+    async fn rehash(&self, id: Uuid, old_hash: &str, password: &str) {
+        PgDirectory::rehash(self, id, old_hash, password).await
     }
 }
