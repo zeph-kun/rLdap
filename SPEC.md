@@ -85,7 +85,7 @@ Base : `dc=example,dc=org`. Les valeurs de RDN sont échappées (RFC 4514).
 
 ### Utilisateur : `uid=<userName>,ou=people,dc=example,dc=org`
 
-Classes : `inetOrgPerson`, `posixAccount`.
+Classes : `inetOrgPerson`, `posixAccount`. `objectClass` porte aussi les superclasses (`top`, `person`, `organizationalPerson`, RFC 4512 §2.4.1) : les clients filtrent sur `(objectClass=person)`.
 
 | SCIM | LDAP |
 |---|---|
@@ -105,7 +105,7 @@ Classes : `inetOrgPerson`, `posixAccount`.
 
 ### Groupe : `cn=<displayName>,ou=groups,dc=example,dc=org`
 
-Classes : voir D3.
+Classes : voir D3, plus la superclasse `top` dans `objectClass`.
 
 | SCIM | LDAP |
 |---|---|

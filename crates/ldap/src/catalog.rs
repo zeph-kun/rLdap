@@ -194,11 +194,19 @@ pub(crate) const OBJECT_CLASSES: &[&str] = &[
 ];
 
 /// Les classes que portent les entrées d'une branche, dans l'ordre où
-/// elles sont servies.
+/// elles sont servies : toute la chaîne SUP, superclasses comprises
+/// (RFC 4512 §2.4.1). Les clients filtrent souvent sur une superclasse :
+/// `(objectClass=person)` est le défaut de la fédération LDAP de Keycloak.
 pub(crate) fn object_classes(kind: Kind) -> &'static [&'static str] {
     match kind {
-        Kind::User => &["inetOrgPerson", "posixAccount"],
-        Kind::Group => &["groupOfNames", "posixGroup"],
+        Kind::User => &[
+            "top",
+            "person",
+            "organizationalPerson",
+            "inetOrgPerson",
+            "posixAccount",
+        ],
+        Kind::Group => &["top", "groupOfNames", "posixGroup"],
     }
 }
 
@@ -365,6 +373,9 @@ mod tests {
         assert!(holds(Kind::Group, "Member"));
         assert!(!holds(Kind::User, "name"), "supertype, jamais servi");
         assert!(has_class(Kind::User, "inetorgperson"));
+        assert!(has_class(Kind::User, "PERSON"), "superclasse servie");
+        assert!(has_class(Kind::Group, "top"), "superclasse servie");
+        assert!(!has_class(Kind::Group, "person"));
         assert!(!has_class(Kind::Group, "posixaccount"));
     }
 }
