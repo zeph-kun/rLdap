@@ -6,132 +6,38 @@
 //! parce que les deux clones partagent le même état en RAM. PostgreSQL
 //! reste la source de vérité (write-through).
 //!
-//! À la différence de m5_consistency (vues montées sur PgDirectory
-//! direct), chaque test ici construit le harnais avec le CACHE.
+//! Même harnais que m5_consistency (`common`, la fonction d'assemblage de
+//! `serve::run`) ; ici les tests visent les propriétés du cache partagé.
 
-use http_body_util::BodyExt;
-use ldap_scim_core::cache::CachedDirectory;
-use ldap_scim_core::directory::PgDirectory;
-use ldap_scim_ldap::{LdapConfig, serve};
-use ldap3::{Ldap, LdapConnAsync, Scope};
+mod common;
+
+use common::Harness;
+use ldap3::{Ldap, Scope};
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use tower::ServiceExt;
 use uuid::Uuid;
 
-const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
-
 const TOKEN: &str = "token-de-test-cache";
-const ADMIN_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_cachewired"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_cachewired";
 const RO_DN: &str = "cn=readonly,dc=example,dc=org";
 const RO_PW: &str = "ro-secret-cachewired";
 
 // ------------------------------------------------------------- harnais
 
-struct Harness {
-    app: axum::Router,
-    addr: SocketAddr,
-}
-
-/// Les deux vues sur UN MÊME CachedDirectory (clones partageant l'état) :
-/// c'est exactement le câblage de `main.rs`.
-async fn harness(prefix: &str) -> Harness {
-    let pool = pool(prefix).await;
-
-    // Un seul index RAM pour les deux vues, exactement comme main.rs.
-    let directory = CachedDirectory::load(PgDirectory::new(pool))
-        .await
-        .expect("cache chargé");
-
-    let app = ldap_scim_scim::router(directory.clone(), TOKEN);
-
-    let addr = serve(
-        Arc::new(directory),
-        LdapConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            readonly_dn: RO_DN.into(),
-            readonly_password: RO_PW.into(),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("serveur LDAP démarré");
-
-    Harness { app, addr }
-}
-
-async fn pool(prefix: &str) -> PgPool {
-    let admin = PgPool::connect(ADMIN_URL)
-        .await
-        .expect("PostgreSQL joignable (docker compose up)");
-    let _ = sqlx::query("CREATE DATABASE ldap_scim_cachewired")
-        .execute(&admin)
-        .await;
-    admin.close().await;
-
-    let pool = PgPool::connect(TEST_URL).await.expect("base de test");
-    MIGRATIONS.run(&pool).await.expect("migrations");
-    // users d'abord (CASCADE memberships), puis groups.
-    for (table, column) in [("users", "user_name"), ("groups", "display_name")] {
-        sqlx::query(&format!(
-            "DELETE FROM {table} WHERE {column} LIKE $1 || '%'"
-        ))
-        .bind(format!("{prefix}%"))
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    pool
+/// Les deux vues sur UN MÊME `CachedDirectory` (clones partageant l'état),
+/// montées par la fonction d'assemblage de `serve::run`.
+async fn harness() -> Harness {
+    common::harness(DATABASE, TOKEN, RO_PW).await
 }
 
 async fn request(app: &axum::Router, method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
-    let mut builder = axum::http::Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("authorization", format!("Bearer {TOKEN}"));
-    let body = match body {
-        Some(v) => {
-            builder = builder.header("content-type", "application/scim+json");
-            axum::body::Body::from(serde_json::to_vec(&v).unwrap())
-        }
-        None => axum::body::Body::empty(),
-    };
-    let response = app
-        .clone()
-        .oneshot(builder.body(body).unwrap())
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json: Value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).expect("corps JSON SCIM")
-    };
-    (status, json)
+    common::scim(app, TOKEN, method, uri, body).await
 }
 
-/// Connexion cliente liée au compte readonly (même harnais que m5).
+/// Connexion cliente liée au compte readonly.
 async fn ro_bound(addr: SocketAddr) -> Ldap {
-    let (conn, mut ldap) = LdapConnAsync::new(&format!("ldap://{addr}")).await.unwrap();
-    ldap3::drive!(conn);
-    ldap.simple_bind(RO_DN, RO_PW)
-        .await
-        .unwrap()
-        .success()
-        .unwrap();
-    ldap
+    common::ro_bound(addr, RO_DN, RO_PW).await
 }
 
 async fn ldap_search_one(
@@ -161,7 +67,7 @@ fn unique(prefix: &str) -> String {
 #[tokio::test]
 async fn ecriture_scim_visible_immediatement_cote_ldap() {
     let prefix = unique("cache1");
-    let h = harness(&prefix).await;
+    let h = harness().await;
     let name = format!("u-{prefix}");
 
     // SCIM : création.
@@ -201,7 +107,7 @@ async fn ecriture_scim_visible_immediatement_cote_ldap() {
 #[tokio::test]
 async fn renommage_scim_suivi_par_l_index_ram() {
     let prefix = unique("cache2");
-    let h = harness(&prefix).await;
+    let h = harness().await;
     let name = format!("u-{prefix}");
     let new_name = format!("v-{prefix}");
 
@@ -262,7 +168,7 @@ async fn renommage_scim_suivi_par_l_index_ram() {
 #[tokio::test]
 async fn membres_de_groupe_suivis_par_le_cache_partage() {
     let prefix = unique("cache3");
-    let h = harness(&prefix).await;
+    let h = harness().await;
     let uname = format!("u-{prefix}");
     let gname = format!("g-{prefix}");
 
@@ -353,7 +259,7 @@ async fn membres_de_groupe_suivis_par_le_cache_partage() {
 #[tokio::test]
 async fn suppression_scim_disparait_immediatement_cote_ldap() {
     let prefix = unique("cache4");
-    let h = harness(&prefix).await;
+    let h = harness().await;
     let name = format!("u-{prefix}");
 
     let (_, user) = request(

@@ -16,21 +16,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
-
 /// Token Bearer accepté par le router sous test (M3 : exigé partout).
 const TOKEN: &str = "token-de-test-m3";
-
-const DATABASE_URL_ADMIN: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const DATABASE_URL_M3: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_m3"
-);
 
 const ERROR_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
 
@@ -38,19 +25,7 @@ const ERROR_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:Error";
 
 async fn pool() -> PgPool {
     // Base de test dédiée, isolée du seed de dev et de ldap_scim_integ.
-    let admin = PgPool::connect(DATABASE_URL_ADMIN)
-        .await
-        .expect("PostgreSQL doit être joignable (docker compose up)");
-    let _ = sqlx::query("CREATE DATABASE ldap_scim_m3")
-        .execute(&admin)
-        .await;
-    admin.close().await;
-
-    let pool = PgPool::connect(DATABASE_URL_M3)
-        .await
-        .expect("base ldap_scim_m3");
-    MIGRATIONS.run(&pool).await.expect("migrations");
-    pool
+    ldap_scim_testkit::database("ldap_scim_m3").await
 }
 
 async fn app() -> axum::Router {

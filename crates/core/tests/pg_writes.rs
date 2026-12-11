@@ -23,63 +23,22 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_writes"
-);
-
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-/// Installation une seule fois : base dédiée créée si absente (l'erreur
-/// « already exists » est ignorée volontairement), migrations, séquences
-/// POSIX alignées au-delà du seed (comme `pg_crud.rs`).
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_writes")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-
-        let pool = PgPool::connect(TEST_URL)
-            .await
-            .expect("connexion à ldap_scim_writes");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_writes");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-}
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_writes";
 
 /// Pool dédié au test appelant (chaque `#[tokio::test]` a son runtime).
 async fn pool() -> PgPool {
-    setup().await;
-    PgPool::connect(TEST_URL)
-        .await
-        .expect("connexion à ldap_scim_writes")
+    ldap_scim_testkit::database(DATABASE).await
 }
 
 /// Annuaire sur un pool à lui, dont les connexions portent
 /// `application_name = app` : [`wait_blocked`] le repère ainsi.
 async fn named_dir(app: &str) -> PgDirectory {
-    setup().await;
-    let opts: PgConnectOptions = TEST_URL.parse().expect("URL de test");
+    // Installe la base avant d'ouvrir le pool nommé.
+    drop(pool().await);
+    let opts: PgConnectOptions = ldap_scim_testkit::url(DATABASE)
+        .parse()
+        .expect("URL de test");
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .connect_with(opts.application_name(app))

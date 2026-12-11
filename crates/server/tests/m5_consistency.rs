@@ -19,37 +19,23 @@
 //! 7. `uidNumber`/`gidNumber`/`homeDirectory` stables après un
 //!    « redémarrage » (nouvelle instance + nouveau serveur, même base).
 //!
-//! Harnais : un seul `CachedDirectory` partagé entre les deux vues (la
-//! forme de `cmd/serve.rs`), noms uniques par
-//! test (préfixe + UUID) et nettoyage du préfixe du test en début de test.
+//! Harnais : les deux vues sont montées par la fonction d'assemblage de
+//! `cmd/serve.rs` (`Views::assemble`, un seul `CachedDirectory` partagé),
+//! avec des noms uniques par test (préfixe + UUID).
 
-use http_body_util::BodyExt;
-use ldap_scim_core::cache::CachedDirectory;
-use ldap_scim_core::directory::PgDirectory;
-use ldap_scim_ldap::{LdapConfig, serve};
-use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
+mod common;
+
+use common::{Harness, ldap_conn, search};
+use ldap3::{Ldap, Scope, SearchEntry};
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use tower::ServiceExt;
 use uuid::Uuid;
-
-const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
 /// Token Bearer accepté par le router SCIM sous test.
 const TOKEN: &str = "token-de-test-m5";
 
-const ADMIN_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_m5"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_m5";
 
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const GROUPS: &str = "ou=groups,dc=example,dc=org";
@@ -62,140 +48,20 @@ const USER_PW: &str = "mot-de-passe-m5-123";
 
 // ------------------------------------------------------------- harnais
 
-/// Les deux vues sur le même pool : SCIM (HTTP oneshot) + LDAP (TCP).
-struct Harness {
-    app: axum::Router,
-    addr: SocketAddr,
-}
-
-/// Installe la base dédiée si nécessaire, nettoie les résidus du préfixe,
-/// puis monte les deux vues sur un seul pool.
-async fn harness(prefix: &str) -> Harness {
-    let pool = pool(prefix).await;
-
-    // Comme `cmd/serve.rs` : UN `CachedDirectory`, dont les deux vues
-    // partagent l'état. Une écriture SCIM est visible côté LDAP par
-    // l'index RAM, sans passer par PostgreSQL.
-    let directory = CachedDirectory::load(PgDirectory::new(pool.clone()))
-        .await
-        .expect("cache chargé depuis la base de test");
-    let app = ldap_scim_scim::router(directory.clone(), TOKEN);
-
-    // Vue LDAP : serveur réel sur port éphémère, même annuaire.
-    let addr = serve(
-        Arc::new(directory),
-        LdapConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            readonly_dn: RO_DN.into(),
-            readonly_password: RO_PW.into(),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("serveur LDAP démarré sur port éphémère");
-
-    Harness { app, addr }
-}
-
-/// Base dédiée `ldap_scim_m5` : créée si absente (l'erreur « already
-/// exists » est ignorée), migrée, puis nettoyée du préfixe du test.
-async fn pool(prefix: &str) -> PgPool {
-    let admin = PgPool::connect(ADMIN_URL)
-        .await
-        .expect("PostgreSQL doit être joignable (docker compose up)");
-    let _ = sqlx::query("CREATE DATABASE ldap_scim_m5")
-        .execute(&admin)
-        .await;
-    admin.close().await;
-
-    let pool = PgPool::connect(TEST_URL).await.expect("base ldap_scim_m5");
-    MIGRATIONS.run(&pool).await.expect("migrations");
-
-    // Nettoyage des résidus d'une exécution interrompue de CE test
-    // (les membres/appartenances partent en cascade).
-    let like = format!("{prefix}-%");
-    sqlx::query("DELETE FROM groups WHERE display_name LIKE $1")
-        .bind(&like)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM users WHERE user_name LIKE $1")
-        .bind(&like)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    pool
+/// Les deux vues sur la même base : la fonction d'assemblage de
+/// `serve::run` (`common::harness`), SCIM en oneshot, LDAP sur port éphémère.
+async fn harness() -> Harness {
+    common::harness(DATABASE, TOKEN, RO_PW).await
 }
 
 /// Requête SCIM via le router (vue HTTP), avec Bearer et scim+json.
 async fn scim(h: &Harness, method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
-    let mut builder = axum::http::Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("authorization", format!("Bearer {TOKEN}"));
-    let body = match body {
-        Some(json) => {
-            builder = builder.header("content-type", "application/scim+json");
-            axum::body::Body::from(serde_json::to_vec(&json).unwrap())
-        }
-        None => axum::body::Body::empty(),
-    };
-    let response = h
-        .app
-        .clone()
-        .oneshot(builder.body(body).unwrap())
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json: Value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            panic!(
-                "corps doit être du JSON SCIM : {}",
-                String::from_utf8_lossy(&bytes)
-            )
-        })
-    };
-    (status, json)
+    common::scim(&h.app, TOKEN, method, uri, body).await
 }
 
-/// Connexion cliente LDAP fraîche (NON liée).
-async fn ldap_conn(addr: SocketAddr) -> Ldap {
-    let (conn, ldap) = LdapConnAsync::new(&format!("ldap://{addr}"))
-        .await
-        .expect("connexion TCP au serveur LDAP");
-    ldap3::drive!(conn);
-    ldap
-}
-
-/// Connexion liée au compte de service readonly (D2 : recherche anonyme
-/// interdite, un bind réussi est requis avant toute recherche).
+/// Connexion liée au compte de service readonly (D2).
 async fn ro_bound(addr: SocketAddr) -> Ldap {
-    let mut ldap = ldap_conn(addr).await;
-    ldap.simple_bind(RO_DN, RO_PW)
-        .await
-        .expect("bind")
-        .success()
-        .expect("bind readonly");
-    ldap
-}
-
-/// Recherche utilitaire : entrées parsées + code de résultat LDAP.
-async fn search(
-    ldap: &mut Ldap,
-    base: &str,
-    scope: Scope,
-    filter: &str,
-    attrs: &[&str],
-) -> (Vec<SearchEntry>, ldap3::LdapResult) {
-    let sr = ldap
-        .search(base, scope, filter, attrs.to_vec())
-        .await
-        .expect("recherche LDAP sans erreur I/O");
-    (sr.0.into_iter().map(SearchEntry::construct).collect(), sr.1)
+    common::ro_bound(addr, RO_DN, RO_PW).await
 }
 
 /// Simple bind de l'utilisateur `uid=<name>,ou=people,...` : renvoie le code
@@ -235,8 +101,7 @@ fn attr<'a>(e: &'a SearchEntry, name: &str) -> &'a Vec<String> {
 
 #[tokio::test]
 async fn creation_scim_visible_dans_ldap() {
-    let prefix = "m5c";
-    let h = harness(prefix).await;
+    let h = harness().await;
     let name = unique("c1");
 
     // Écriture via la vue SCIM.
@@ -290,8 +155,7 @@ async fn creation_scim_visible_dans_ldap() {
 
 #[tokio::test]
 async fn patch_displayname_refleete_cn_en_ldap() {
-    let prefix = "m5p";
-    let h = harness(prefix).await;
+    let h = harness().await;
     let name = unique("p1");
 
     // Création sans displayName : cn = userName (mapping, repli).
@@ -359,8 +223,7 @@ async fn patch_displayname_refleete_cn_en_ldap() {
 
 #[tokio::test]
 async fn suppression_scim_plus_visible_dans_ldap() {
-    let prefix = "m5s";
-    let h = harness(prefix).await;
+    let h = harness().await;
     let name = unique("s1");
 
     let (status, user) = scim(
@@ -420,8 +283,7 @@ async fn suppression_scim_plus_visible_dans_ldap() {
 
 #[tokio::test]
 async fn membres_group_suivis_par_member_et_memberof() {
-    let prefix = "m5m";
-    let h = harness(prefix).await;
+    let h = harness().await;
     let uname = unique("mu");
     let gname = unique("gr");
 
@@ -542,8 +404,7 @@ async fn membres_group_suivis_par_member_et_memberof() {
 
 #[tokio::test]
 async fn desactivation_refuse_bind_puis_reactivation_reautorise() {
-    let prefix = "m5d";
-    let h = harness(prefix).await;
+    let h = harness().await;
     let name = unique("d1");
 
     let (status, user) = scim(
@@ -639,8 +500,7 @@ async fn desactivation_refuse_bind_puis_reactivation_reautorise() {
 
 #[tokio::test]
 async fn renommage_username_change_dn_mais_pas_entryuuid() {
-    let prefix = "m5r";
-    let h = harness(prefix).await;
+    let h = harness().await;
     let old = unique("r1");
     let new = unique("r2");
 
@@ -717,8 +577,7 @@ async fn renommage_username_change_dn_mais_pas_entryuuid() {
 
 #[tokio::test]
 async fn posix_stable_apres_redemarrage_simule() {
-    let prefix = "m5x";
-    let h = harness(prefix).await;
+    let h = harness().await;
     let name = unique("x1");
 
     let (status, user) = scim(
@@ -757,27 +616,10 @@ async fn posix_stable_apres_redemarrage_simule() {
 
     // « Redémarrage » : NOUVEAU cache chargé depuis la base + NOUVEAU
     // serveur LDAP (nouveau port), sur la MÊME base.
-    let pool = PgPool::connect(TEST_URL)
-        .await
-        .expect("reconnexion à ldap_scim_m5 après redémarrage");
-    let addr2 = serve(
-        Arc::new(
-            CachedDirectory::load(PgDirectory::new(pool))
-                .await
-                .expect("cache rechargé après redémarrage"),
-        ),
-        LdapConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            readonly_dn: RO_DN.into(),
-            readonly_password: RO_PW.into(),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("second serveur LDAP après redémarrage");
+    let restarted = harness().await;
 
     // Relecture via la nouvelle instance : identiques.
-    let mut ldap2 = ro_bound(addr2).await;
+    let mut ldap2 = ro_bound(restarted.addr).await;
     let (entries, _) = search(
         &mut ldap2,
         PEOPLE,

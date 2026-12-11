@@ -23,57 +23,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const LOCK_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_a3_lock"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_a3_lock";
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const RO_DN: &str = "cn=readonly,dc=example,dc=org";
 const RO_PW: &str = "ro-secret-pw";
 
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-/// Installation une seule fois : base dédiée si absente, migrations,
-/// alignement des séquences POSIX (même harnais que ldap_view.rs).
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_a3_lock")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-
-        let pool = PgPool::connect(LOCK_URL)
-            .await
-            .expect("connexion à ldap_scim_a3_lock");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_a3_lock");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-}
-
 async fn pool() -> PgPool {
-    setup().await;
-    PgPool::connect(LOCK_URL)
-        .await
-        .expect("connexion à ldap_scim_a3_lock")
+    ldap_scim_testkit::database(DATABASE).await
 }
 
 fn unique(prefix: &str) -> String {

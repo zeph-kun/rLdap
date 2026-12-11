@@ -28,47 +28,15 @@ const PW: &str = "Mïgration-42!";
 /// Empreinte `slappasswd` de [`PW`] (mêmes vecteurs que `kdf.rs`).
 const SSHA: &str = "{SSHA}1mcrTIeiooqjJJnSYqjw68wxNeOFnhYw";
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_cache_ram"
-);
-
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_cache_ram";
 
 async fn pool() -> PgPool {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL joignable sur LDAP_SCIM_TEST_PG");
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_cache_ram")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-        let pool = PgPool::connect(TEST_URL).await.unwrap();
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-    PgPoolOptions::new()
-        .acquire_timeout(Duration::from_secs(2))
-        .connect(TEST_URL)
-        .await
-        .unwrap()
+    ldap_scim_testkit::database_with(
+        DATABASE,
+        PgPoolOptions::new().acquire_timeout(Duration::from_secs(2)),
+    )
+    .await
 }
 
 /// KDF rapide et instrumenté (les paramètres de production coûtent

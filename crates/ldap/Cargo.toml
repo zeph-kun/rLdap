@@ -46,3 +46,5 @@ ldap_scim_ldap = { workspace = true, features = ["test-support"] }
 rcgen = "0.13"
 # P0 : tirage des annuaires et filtres du test de propriété.
 rand = { workspace = true }
+# Bases PostgreSQL dédiées des tests d'intégration.
+ldap_scim_testkit = { workspace = true }

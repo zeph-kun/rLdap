@@ -18,56 +18,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_ldaps"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_ldaps";
 const RO_DN: &str = "cn=readonly,dc=example,dc=org";
 const RO_PW: &str = "ro-secret-pw";
 
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-/// Installation une seule fois : création de la base dédiée si absente,
-/// migrations, alignement des séquences POSIX (comme ldap_view.rs).
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_ldaps")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-
-        let pool = PgPool::connect(TEST_URL)
-            .await
-            .expect("connexion à ldap_scim_ldaps");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_ldaps");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-}
-
 async fn pool() -> PgPool {
-    setup().await;
-    PgPool::connect(TEST_URL)
-        .await
-        .expect("connexion à ldap_scim_ldaps")
+    ldap_scim_testkit::database(DATABASE).await
 }
 
 /// L'annuaire que reçoit la vue en production : `CachedDirectory`, dont

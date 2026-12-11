@@ -17,48 +17,10 @@ use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::filter::parse_filter;
 use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_core::model::{Email, GroupInput, MemberRef, UserInput};
-use sqlx::PgPool;
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_equiv"
-);
-
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_equiv")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-        let pool = PgPool::connect(TEST_URL)
-            .await
-            .expect("connexion à ldap_scim_equiv");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_equiv");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-}
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_equiv";
 
 // ---------------------------------------------------------------- fixtures
 
@@ -325,9 +287,8 @@ async fn assert_groups_equiv(
 /// Toute la liste blanche des attributs User (+ composés), SQL vs eval.
 #[tokio::test]
 async fn filtres_users_liste_blanche() {
-    setup().await;
     let s = Uuid::new_v4().simple().to_string();
-    let pg = PgDirectory::new(PgPool::connect(TEST_URL).await.unwrap());
+    let pg = PgDirectory::new(ldap_scim_testkit::database(DATABASE).await);
     let fake = InMemoryDirectory::new();
     let pfix = populate(&pg, &s).await;
     let ffix = populate(&fake, &s).await;
@@ -494,9 +455,8 @@ async fn filtres_users_liste_blanche() {
 /// Liste blanche des groupes (+ membres, composés), SQL vs eval.
 #[tokio::test]
 async fn filtres_groups_liste_blanche() {
-    setup().await;
     let s = Uuid::new_v4().simple().to_string();
-    let pg = PgDirectory::new(PgPool::connect(TEST_URL).await.unwrap());
+    let pg = PgDirectory::new(ldap_scim_testkit::database(DATABASE).await);
     let fake = InMemoryDirectory::new();
     let pfix = populate(&pg, &s).await;
     let ffix = populate(&fake, &s).await;
@@ -551,9 +511,8 @@ async fn filtres_groups_liste_blanche() {
 /// inconnu, type impossible, valuePath interdit, sous-attribut inconnu).
 #[tokio::test]
 async fn filtres_invalides_refuses_identiquement() {
-    setup().await;
     let s = Uuid::new_v4().simple().to_string();
-    let pg = PgDirectory::new(PgPool::connect(TEST_URL).await.unwrap());
+    let pg = PgDirectory::new(ldap_scim_testkit::database(DATABASE).await);
     let fake = InMemoryDirectory::new();
     let _ = populate(&pg, &s).await;
     let _ = populate(&fake, &s).await;

@@ -21,17 +21,6 @@ use sqlx::PgPool;
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const SERVER_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/"
-);
-
 static SERIAL: Mutex<()> = Mutex::const_new(());
 
 const ALICE: Uuid = Uuid::from_u128(0x11111111_1111_1111_1111_111111111111);
@@ -39,36 +28,10 @@ const BOB: Uuid = Uuid::from_u128(0x22222222_2222_2222_2222_222222222222);
 const CAROL: Uuid = Uuid::from_u128(0x33333333_3333_3333_3333_333333333333);
 const ENGINEERING: Uuid = Uuid::from_u128(0xaaaa1111_1111_1111_1111_111111111111);
 
-/// Base `name` créée si absente et migrée.
-async fn database(name: &str) -> PgPool {
-    let admin = PgPool::connect(DEV_URL)
-        .await
-        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG");
-    // « already exists » est ignoré volontairement.
-    let _ = sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&admin)
-        .await;
-    admin.close().await;
-    let pool = PgPool::connect(&format!("{SERVER_URL}{name}"))
-        .await
-        .expect("connexion à la base de test");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrations sur la base de test");
-    pool
-}
-
 /// Verrou de sérialisation, pool et annuaire sur `ldap_scim_sync`.
 async fn harness() -> (MutexGuard<'static, ()>, PgPool, PgDirectory) {
     let guard = SERIAL.lock().await;
-    let pool = database("ldap_scim_sync").await;
-    for sql in [
-        "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-        "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-    ] {
-        let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-    }
+    let pool = ldap_scim_testkit::database("ldap_scim_sync").await;
     let dir = PgDirectory::new(pool.clone());
     (guard, pool, dir)
 }
@@ -331,13 +294,7 @@ async fn mesure_snapshot_a_grande_echelle() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(100_000);
-    let admin = PgPool::connect(DEV_URL).await.unwrap();
-    sqlx::query("DROP DATABASE IF EXISTS ldap_scim_sync_bench WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-    let pool = database("ldap_scim_sync_bench").await;
+    let pool = ldap_scim_testkit::fresh_database("ldap_scim_sync_bench").await;
 
     // Des lignes réalistes (hash argon2id, e-mail, POSIX), 100 groupes de
     // taille égale et un groupe qui contient tout le monde.

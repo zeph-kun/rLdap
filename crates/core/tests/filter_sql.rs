@@ -9,16 +9,9 @@ use ldap_scim_core::filter::{SqlBind, compile_group_filter, compile_user_filter,
 use sqlx::{Executor, PgPool, Postgres};
 use uuid::Uuid;
 
-const DATABASE_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-
+/// Base de dev seedée, lue seulement.
 async fn pool() -> PgPool {
-    PgPool::connect(DATABASE_URL)
-        .await
-        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)")
+    ldap_scim_testkit::dev_pool().await
 }
 
 /// Exécute « SELECT COUNT(*) FROM users u WHERE <clause> » avec les binds.

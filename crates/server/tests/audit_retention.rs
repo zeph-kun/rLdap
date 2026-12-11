@@ -14,37 +14,9 @@ use ldap_scim_core::directory::{Directory, PgDirectory};
 use sqlx::PgPool;
 use std::time::{Duration, Instant};
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const A3_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_a3"
-);
-
-/// Création une seule fois : base dédiée + migrations (l'instance de test
-/// est celle du docker compose, la base dev n'est jamais écrite — seul
-/// `CREATE DATABASE` y passe, contre le catalogue du cluster).
+/// Base dédiée `ldap_scim_a3` (la base de dev n'est jamais écrite).
 async fn pool() -> PgPool {
-    let admin = PgPool::connect(DEV_URL)
-        .await
-        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)");
-    let _ = sqlx::query("CREATE DATABASE ldap_scim_a3")
-        .execute(&admin)
-        .await;
-    admin.close().await;
-
-    let pool = PgPool::connect(A3_URL)
-        .await
-        .expect("connexion à ldap_scim_a3");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrations sur ldap_scim_a3");
-    pool
+    ldap_scim_testkit::database("ldap_scim_a3").await
 }
 
 async fn dir() -> PgDirectory {

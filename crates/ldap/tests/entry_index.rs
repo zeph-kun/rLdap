@@ -22,16 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_ldap_index"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_ldap_index";
 const BASE: &str = "dc=example,dc=org";
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const GROUPS: &str = "ou=groups,dc=example,dc=org";
@@ -42,18 +34,7 @@ const RO_PW: &str = "ro-secret-pw";
 async fn exclusive() -> (tokio::sync::MutexGuard<'static, ()>, PgPool) {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let guard = LOCK.lock().await;
-    let admin = PgPool::connect(DEV_URL)
-        .await
-        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG");
-    let _ = sqlx::query("CREATE DATABASE ldap_scim_ldap_index")
-        .execute(&admin)
-        .await;
-    admin.close().await;
-    let pool = PgPool::connect(TEST_URL).await.expect("base de test");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrations");
+    let pool = ldap_scim_testkit::database(DATABASE).await;
     sqlx::query("TRUNCATE memberships, groups, users CASCADE")
         .execute(&pool)
         .await

@@ -27,18 +27,9 @@ use sqlx::postgres::PgPoolOptions;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_sync"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_sync";
 
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 /// Verrou global du fichier : un test tue les connexions LISTEN de la
 /// base partagée (pg_terminate_backend) — les autres tests de ce fichier
 /// ne doivent pas tourner en parallèle.
@@ -48,41 +39,8 @@ async fn locked() -> tokio::sync::MutexGuard<'static, ()> {
     SERIAL.lock().await
 }
 
-/// Installation une seule fois : base dédiée + migrations + séquences
-/// POSIX repositionnées (le seed insère des numéros fixes).
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_sync")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-
-        let pool = PgPool::connect(TEST_URL)
-            .await
-            .expect("connexion à ldap_scim_sync");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_sync");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-}
-
 async fn pool() -> PgPool {
-    setup().await;
-    PgPool::connect(TEST_URL)
-        .await
-        .expect("connexion à ldap_scim_sync")
+    ldap_scim_testkit::database(DATABASE).await
 }
 
 // ---------------------------------------------------------------- helpers
@@ -620,7 +578,7 @@ async fn coupure_de_la_connexion_listen_est_rattrapee_par_le_resync_au_reconnect
     // écriture, et le NOTIFY de B a été perdu pendant la coupure).
     let pool_a = PgPoolOptions::new()
         .max_connections(2)
-        .connect(TEST_URL)
+        .connect(&ldap_scim_testkit::url(DATABASE))
         .await
         .unwrap();
     let a = CachedDirectory::load(PgDirectory::new(pool_a.clone()))
@@ -689,7 +647,7 @@ async fn apply_event_ne_bloque_pas_les_lectures_ram_pendant_la_relecture_pg() {
     // (correctif) SANS tenir le write lock.
     let pool_b = PgPoolOptions::new()
         .max_connections(2)
-        .connect(TEST_URL)
+        .connect(&ldap_scim_testkit::url(DATABASE))
         .await
         .unwrap();
     let a = CachedDirectory::load(PgDirectory::new(pool.clone()))

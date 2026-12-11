@@ -57,11 +57,12 @@ Toolchain figée par `rust-toolchain.toml` (1.99, édition 2024). Clippy sans wa
 ## 2. Organisation du dépôt
 
 ```
-Cargo.toml                workspace de 4 crates
+Cargo.toml                workspace de 4 crates + testkit (dev)
 crates/core/              ldap_scim_core   : modèle, règles, filtres, PATCH, KDF, PostgreSQL, cache, audit
 crates/scim/              ldap_scim_scim   : vue SCIM (axum)
 crates/ldap/              ldap_scim_ldap   : vue LDAP (ldap3_proto), index d'entrées, lockout
-crates/server/            ldap_scim_server : binaire, config, sous-commandes, métriques, santé
+crates/server/            ldap_scim_server : binaire, config, sous-commandes, métriques, santé, assemblage des vues (views.rs)
+crates/testkit/           ldap_scim_testkit : bases PostgreSQL dédiées des tests d'intégration (dev-dependency uniquement)
 migrations/               0001 à 0006 (sqlx migrate, embarquées dans le binaire)
 deploy/ldap-scim.service  unité systemd (Type=notify)
 scripts/backup.sh         sauvegarde pg_dump
@@ -80,7 +81,7 @@ server ──► scim ──► core
    └─────► ldap ──► core
 ```
 
-`scim` et `ldap` ne se connaissent pas et ne contiennent ni SQL ni hachage. `server` les assemble.
+`scim` et `ldap` ne se connaissent pas et ne contiennent ni SQL ni hachage. `server` les assemble. `testkit` ne dépend d'aucune autre crate : seuls les tests d'intégration en dépendent (dev-dependency).
 
 ### Carte des modules du Core (`crates/core/src`)
 
@@ -437,12 +438,12 @@ TLS dès la connexion (D5), `rustls`, couple PEM `LDAP_TLS_CERT`/`LDAP_TLS_KEY` 
 1. Chargement et validation de la configuration (échec explicite si `DATABASE_URL`, token SCIM ou `LDAP_READONLY_PASSWORD` manque).
 2. Migrations (connexion dédiée), puis ouverture du pool.
 3. Tâche de rétention d'audit.
-4. `Kdf`, `AuditSink`, `Metrics`.
-5. `CachedDirectory::load(PgDirectory::with_parts(pool, kdf, audit))` : chargement complet en RAM.
-6. `directory.watch(pool)` : LISTEN puis resync.
-7. Application HTTP (SCIM durci + `/metrics`, `/healthz`, `/readyz`) sur `SCIM_BIND`.
-8. Listener LDAP, puis LDAPS si cert + clé.
-9. `READY=1` vers systemd (no-op hors systemd), watchdog optionnel.
+4. `Views::assemble(pool, config)` (`views.rs`), qui câble les deux vues sans ouvrir de port : `Kdf`, `AuditSink`, `Metrics` ; `CachedDirectory::load(PgDirectory::with_parts(pool, kdf, audit))` (chargement complet en RAM) ; `directory.watch(pool)` (LISTEN puis resync) ; application HTTP (SCIM durci + `/metrics`, `/healthz`, `/readyz`) ; `LdapConfig` de la vue LDAP.
+5. Listener SCIM sur `SCIM_BIND`.
+6. Listener LDAP, puis LDAPS si cert + clé.
+7. `READY=1` vers systemd (no-op hors systemd), watchdog optionnel.
+
+`Views::assemble` est aussi ce que les tests d'intégration appellent (`server/tests/common`) : le câblage sous test est celui de la production, seuls les listeners diffèrent.
 
 ### Arrêt gracieux
 
@@ -538,6 +539,8 @@ cargo fmt --all
 ```
 
 - Les bases de test se créent seules au premier test (`ldap_scim_crud`, `_audit`, `_ldap`, `_ldaps`, `_m3`…) ; la base de dev seedée n'est jamais écrite. L'adresse PostgreSQL est lue **à la compilation** (`LDAP_SCIM_TEST_PG`, défaut dans `.cargo/config.toml`).
+- Le support de test vit dans `crates/testkit` : `database(nom)` (base persistante, installée une fois par processus : création, migrations, séquences POSIX alignées), `fresh_database(nom)` et `fresh_url(nom)` (base recréée vide à chaque appel, pour les comptages exacts et les tests qui lancent le binaire), `dev_pool()` (base de dev, en lecture). Un nouveau fichier de test n'écrit aucune mise en place : il appelle `database("ldap_scim_<nom>")`.
+- Les tests qui montent les deux vues (`m5_consistency`, `cache_consistency`) passent par `server/tests/common` et `Views::assemble`, le câblage de `serve::run`.
 - Les seuils de performance (PATCH de 100 ms sur un gros groupe) ne valent qu'en build optimisé.
 - Familles : `core/tests` (cache, filtres, KDF, PG, sync, audit, équivalences), `scim/tests` (lecture M1, CRUD M2, jetons nommés), `ldap/tests` (vue, index d'entrées, LDAPS, pagination, lockout, sessions, arrêt, pushdown de sous-chaînes), `server/tests` (M1 à M5 de bout en bout, cohérence cache, exploitation, import, rétention d'audit).
 - Tests de propriété / d'équivalence à connaître : `filter_equivalence`, `cache_filter` (RAM ≡ SQL), `patch_equivalence` (PG ≡ mémoire), tests du planificateur LDAP (index ≡ parcours naïf).
@@ -574,9 +577,11 @@ Hors périmètre (SPEC) : `/Bulk`, `/Me`, tri, ETag (`If-Match`), écritures LDA
 | autoriser un nouvel opérateur de filtre | `scim.pest`, `parser.rs`, `compile.rs`, `eval.rs`, tests d'équivalence |
 | ajouter une règle PATCH | `core/src/patch.rs` uniquement (PG et mémoire la partagent) |
 | ajouter un schéma de hash hérité | `kdf/schemes.rs` + test dans `core/tests/kdf.rs` |
-| ajouter un paramètre de config | `server/src/config.rs` (validation), `cmd/serve.rs` (câblage), README, `.env.example` ; un réglage de la vue LDAP (verrouillage, plafonds de session) va dans `LdapLimits` (`ldap/src/config.rs`) : défaut, variable `LDAP_*` et validation s'y écrivent, le binaire l'embarque |
+| ajouter un paramètre de config | `server/src/config.rs` (validation), `views.rs` ou `cmd/serve.rs` (câblage), README, `.env.example` ; un réglage de la vue LDAP (verrouillage, plafonds de session) va dans `LdapLimits` (`ldap/src/config.rs`) : défaut, variable `LDAP_*` et validation s'y écrivent, le binaire l'embarque |
 | ajouter une métrique | `server/src/metrics.rs` (ou `ldap/src/metrics.rs`), README « Métriques d'exploitation » |
 | ajouter une sous-commande | un module dans `server/src/cmd/`, une variante de `Command`, une ligne de `USAGE` |
+| changer le câblage des deux vues (annuaire, audit, métriques, config LDAP) | `server/src/views.rs` : `serve::run` et les tests d'intégration le partagent |
+| écrire un test d'intégration sur PostgreSQL | `ldap_scim_testkit::database("ldap_scim_<nom>")` ; deux vues sur un annuaire : `server/tests/common` |
 | indexer un attribut LDAP | `ldap/src/index.rs` (index + planificateur ; l'attribut doit être au `catalog.rs`), test d'équivalence au parcours naïf |
 | changer la portée, la pagination ou les limites d'une recherche LDAP | `ldap/src/search.rs` (testable sans TCP), SPEC.md si le comportement change |
 

@@ -9,20 +9,18 @@ use serde_json::Value;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-const DATABASE_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
 const ALICE_ID: &str = "11111111-1111-1111-1111-111111111111";
 const ENGINEERING_ID: &str = "aaaa1111-1111-1111-1111-111111111111";
 /// Token Bearer accepté par le router sous test (M3 : exigé partout).
 const TOKEN: &str = "token-de-test-m3";
 
+/// Base de dev seedée, lue seulement.
+async fn dev_pool() -> PgPool {
+    ldap_scim_testkit::dev_pool().await
+}
+
 async fn app() -> axum::Router {
-    let pool = PgPool::connect(DATABASE_URL)
-        .await
-        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432) (docker compose up)");
+    let pool = dev_pool().await;
     ldap_scim_scim::router(PgDirectory::new(pool), TOKEN)
 }
 
@@ -113,7 +111,7 @@ async fn schemas_expose_user_group_et_enterprise() {
 
 #[tokio::test]
 async fn get_users_est_un_list_response_refletant_la_base() {
-    let pool = PgPool::connect(DATABASE_URL).await.unwrap();
+    let pool = dev_pool().await;
     let dir = PgDirectory::new(pool.clone());
     let reference = dir.list_users(PageReq::new(1, 100)).await.unwrap();
 
@@ -212,7 +210,7 @@ async fn pagination_start_index_inferieur_a_1_est_clampe_a_1() {
 
 #[tokio::test]
 async fn pagination_count_zero_renvoie_vide_avec_total_exact() {
-    let pool = PgPool::connect(DATABASE_URL).await.unwrap();
+    let pool = dev_pool().await;
     let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)
         .await
@@ -225,7 +223,7 @@ async fn pagination_count_zero_renvoie_vide_avec_total_exact() {
 
 #[tokio::test]
 async fn pagination_apres_la_fin_renvoie_vide_avec_total_exact() {
-    let pool = PgPool::connect(DATABASE_URL).await.unwrap();
+    let pool = dev_pool().await;
     let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)
         .await
