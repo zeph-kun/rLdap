@@ -21,7 +21,7 @@
 //! l'annuaire et ne passe pas par `verify_bind`.
 
 use crate::bind_lockout::{BindLockout, LockScope};
-use crate::config::{LdapConfig, TlsConfig};
+use crate::config::{LdapConfig, LdapLimits, TlsConfig};
 use crate::dn::{Dn, Target, constant_time_eq};
 use crate::entry::{self, LdapEntry};
 use crate::filter;
@@ -111,28 +111,29 @@ pub struct App {
     busy_notice: BytesMut,
 }
 
-/// Plafonds de session (P2), tirés de [`LdapConfig`] : `None` = désactivé
-/// (valeur 0 dans la configuration).
+/// Plafonds de session (P2), tirés de [`LdapLimits`] : `None` = désactivé
+/// (valeur 0 dans la configuration, sauf les deux plafonds de nombre).
 struct Limits {
-    max_connections: Option<usize>,
+    max_connections: usize,
     idle: Option<Duration>,
     handshake: Option<Duration>,
     write: Option<Duration>,
-    /// Toujours au moins 1 (0 bloquerait la session).
     max_inflight: usize,
     max_search: Option<Duration>,
 }
 
 impl Limits {
-    fn from_config(config: &LdapConfig) -> Self {
+    /// `limits` est déjà validé (`max_connections` et `max_inflight` au
+    /// moins 1, voir [`LdapLimits::validate`]).
+    fn from_config(limits: &LdapLimits) -> Self {
         let secs = |n: u64| (n > 0).then(|| Duration::from_secs(n));
         Limits {
-            max_connections: (config.max_connections > 0).then_some(config.max_connections),
-            idle: secs(config.idle_timeout_secs),
-            handshake: secs(config.tls_handshake_timeout_secs),
-            write: secs(config.write_timeout_secs),
-            max_inflight: config.max_inflight.max(1),
-            max_search: secs(config.max_search_secs),
+            max_connections: limits.max_connections,
+            idle: secs(limits.idle_timeout_secs),
+            handshake: secs(limits.tls_handshake_timeout_secs),
+            write: secs(limits.write_timeout_secs),
+            max_inflight: limits.max_inflight,
+            max_search: secs(limits.max_search_secs),
         }
     }
 }
@@ -149,6 +150,10 @@ impl App {
         config: LdapConfig,
         source: Option<Arc<dyn EntrySource>>,
     ) -> std::io::Result<App> {
+        config
+            .limits
+            .validate()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let base = Dn::parse(&config.base_dn).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -174,12 +179,12 @@ impl App {
             subschema: Arc::new(entry::subschema_entry(&base)),
         };
         let lockout = BindLockout::new(
-            config.bind_lockout_max,
-            config.bind_lockout_max_global,
-            config.bind_lockout_window_secs,
-            config.bind_lockout_seconds,
+            config.limits.bind_lockout_max,
+            config.limits.bind_lockout_max_global,
+            config.limits.bind_lockout_window_secs,
+            config.limits.bind_lockout_seconds,
         );
-        let limits = Limits::from_config(&config);
+        let limits = Limits::from_config(&config.limits);
         let mut busy_notice = BytesMut::new();
         LdapCodec::new(None)
             .encode(
@@ -513,9 +518,7 @@ impl ConnectionSlot {
     /// puis l'incrément ne font pas de course entre eux (les autres
     /// tâches ne font que décrémenter).
     fn acquire(app: &Arc<App>) -> Option<Self> {
-        if let Some(max) = app.limits.max_connections
-            && app.active.load(Ordering::Relaxed) >= max
-        {
+        if app.active.load(Ordering::Relaxed) >= app.limits.max_connections {
             return None;
         }
         app.active.fetch_add(1, Ordering::Relaxed);

@@ -154,19 +154,9 @@ pub async fn run() -> CmdResult {
         base_dn: config.ldap_base_dn.clone(),
         readonly_dn: config.ldap_readonly_dn.clone(),
         readonly_password: config.ldap_readonly_password.clone(),
-        // A3 : lockout du bind (LDAP_BIND_LOCKOUT_*), validés au démarrage.
-        bind_lockout_max: config.ldap_bind_lockout_max,
-        bind_lockout_window_secs: config.ldap_bind_lockout_window_secs,
-        bind_lockout_seconds: config.ldap_bind_lockout_seconds,
         metrics: Some(Arc::clone(&ldap_metrics)),
-        // P1/P2 : palier global du verrouillage, plafonds de session.
-        bind_lockout_max_global: config.ldap_bind_lockout_max_global,
-        max_connections: config.ldap_max_connections,
-        idle_timeout_secs: config.ldap_idle_timeout_secs,
-        tls_handshake_timeout_secs: config.ldap_tls_handshake_timeout_secs,
-        write_timeout_secs: config.ldap_write_timeout_secs,
-        max_inflight: config.ldap_max_inflight,
-        max_search_secs: config.ldap_max_search_secs,
+        // Verrouillage du bind et plafonds de session : validés au démarrage.
+        limits: config.ldap_limits.clone(),
         ..LdapConfig::default()
     };
     let ldap = serve_with_shutdown(Arc::new(directory.clone()), ldap_config.clone()).await?;

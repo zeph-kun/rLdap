@@ -18,6 +18,7 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 ldap3_proto = { workspace = true }
 tracing = { workspace = true }
+serde = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 # Codec BER et streams de la boucle serveur (ldap3_proto expose LdapCodec,

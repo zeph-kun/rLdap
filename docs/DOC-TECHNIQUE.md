@@ -565,7 +565,7 @@ Hors périmètre (SPEC) : `/Bulk`, `/Me`, tri, ETag (`If-Match`), écritures LDA
 | autoriser un nouvel opérateur de filtre | `scim.pest`, `parser.rs`, `compile.rs`, `eval.rs`, tests d'équivalence |
 | ajouter une règle PATCH | `core/src/patch.rs` uniquement (PG et mémoire la partagent) |
 | ajouter un schéma de hash hérité | `kdf/schemes.rs` + test dans `core/tests/kdf.rs` |
-| ajouter un paramètre de config | `server/src/config.rs` (validation), `cmd/serve.rs` (câblage), README, `.env.example` |
+| ajouter un paramètre de config | `server/src/config.rs` (validation), `cmd/serve.rs` (câblage), README, `.env.example` ; un réglage de la vue LDAP (verrouillage, plafonds de session) va dans `LdapLimits` (`ldap/src/config.rs`) : défaut, variable `LDAP_*` et validation s'y écrivent, le binaire l'embarque |
 | ajouter une métrique | `server/src/metrics.rs` (ou `ldap/src/metrics.rs`), README « Métriques d'exploitation » |
 | ajouter une sous-commande | un module dans `server/src/cmd/`, une variante de `Command`, une ligne de `USAGE` |
 | indexer un attribut LDAP | `ldap/src/index.rs` (index + planificateur), test d'équivalence au parcours naïf |

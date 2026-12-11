@@ -113,8 +113,8 @@ scim_bearer_token = "…"          # secret : fichier hors du dépôt
 | `LDAP_BIND_LOCKOUT_MAX` | échecs de bind par (compte, IP) avant verrouillage ; `0` désactive tout | `5` |
 | `LDAP_BIND_LOCKOUT_MAX_GLOBAL` | échecs par compte, toutes IP, avant verrouillage ; `0` désactive ce palier | `50` |
 | `LDAP_BIND_LOCKOUT_WINDOW_SECS` / `LDAP_BIND_LOCKOUT_SECONDS` | fenêtre de comptage / durée du verrou | `60` / `300` |
-| `LDAP_MAX_CONNECTIONS` | connexions simultanées par listener | `10000` |
-| `LDAP_MAX_INFLIGHT` | opérations en attente par connexion avant d'arrêter de lire | `64` |
+| `LDAP_MAX_CONNECTIONS` | connexions simultanées par listener (au moins `1`) | `10000` |
+| `LDAP_MAX_INFLIGHT` | opérations en attente par connexion avant d'arrêter de lire (au moins `1`) | `64` |
 | `LDAP_IDLE_TIMEOUT_SECS` | fermeture d'une connexion inactive ; `0` = jamais | `300` |
 | `LDAP_TLS_HANDSHAKE_TIMEOUT_SECS` | durée maximale du handshake LDAPS | `10` |
 | `LDAP_WRITE_TIMEOUT_SECS` | déconnexion d'un client qui ne lit plus | `30` |

@@ -16,7 +16,7 @@ use ldap_scim_core::cache::CachedDirectory;
 use ldap_scim_core::directory::{Directory, PgDirectory};
 use ldap_scim_core::kdf::Kdf;
 use ldap_scim_core::model::UserInput;
-use ldap_scim_ldap::{LdapConfig, serve};
+use ldap_scim_ldap::{LdapConfig, LdapLimits, serve};
 use ldap3::LdapConnAsync;
 use sqlx::PgPool;
 use std::net::SocketAddr;
@@ -89,9 +89,12 @@ fn config(max: u32, window_secs: u64, lockout_secs: u64) -> LdapConfig {
     LdapConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         readonly_password: RO_PW.into(),
-        bind_lockout_max: max,
-        bind_lockout_window_secs: window_secs,
-        bind_lockout_seconds: lockout_secs,
+        limits: LdapLimits {
+            bind_lockout_max: max,
+            bind_lockout_window_secs: window_secs,
+            bind_lockout_seconds: lockout_secs,
+            ..LdapLimits::default()
+        },
         ..Default::default()
     }
 }

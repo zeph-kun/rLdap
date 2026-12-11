@@ -40,7 +40,7 @@ mod server;
 // scripté pour les tests des sessions.
 mod source;
 
-pub use config::{LdapConfig, TlsConfig};
+pub use config::{LdapConfig, LdapLimits, TlsConfig};
 pub use metrics::LdapMetrics;
 #[cfg(feature = "test-support")]
 pub use server::serve_scripted;
