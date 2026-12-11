@@ -25,6 +25,9 @@
 //! Le DN d'un utilisateur est calculé depuis `userName` ; l'identité stable
 //! d'une entrée est son `entryUUID` (décision D4).
 
+// Le catalogue unique des attributs et classes servis (schéma publié,
+// planificateur, constructeurs d'entrées).
+mod catalog;
 pub mod config;
 pub mod dn;
 pub mod entry;
@@ -35,6 +38,7 @@ mod index;
 // source (le chemin search n'en dépend pas).
 mod bind_lockout;
 mod metrics;
+mod search;
 mod server;
 // Le seam de la recherche : l'index d'entrées en production, un adapter
 // scripté pour les tests des sessions.

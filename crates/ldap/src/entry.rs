@@ -4,6 +4,7 @@
 //! Aucun secret ne sort jamais : ni `userPassword`, ni un hash, ni rien
 //! qui ne figure dans le mapping (invariant sécurité SPEC.md).
 
+use crate::catalog::{self, Kind};
 use crate::dn::{Dn, escape_rdn_value};
 use ldap_scim_core::model::{Group, PosixAccount, User};
 use ldap3_proto::proto::LdapPartialAttribute;
@@ -163,61 +164,9 @@ pub fn ou_entry(ou: &str, base: &Dn) -> LdapEntry {
 
 // -------------------------------------------------- schéma (RFC 4512 §7.2)
 
-/// `attributeTypes` publiés : EXACTEMENT les attributs servis par cette
-/// vue (entrées statiques, utilisateurs, groupes, root DSE, schéma),
-/// avec leurs OIDs et syntaxes canoniques (RFC 4519/4512/2307/2798/4530).
-/// La cohérence est épinglée par un test au seam public : tout attribut
-/// servi doit être déclaré ici.
-const ATTRIBUTE_TYPES: &[&str] = &[
-    "( 2.5.4.0 NAME 'objectClass' DESC 'RFC 4512' EQUALITY objectIdentifierMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.38 )",
-    "( 2.5.4.41 NAME 'name' DESC 'RFC 4519' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15{32768} )",
-    "( 2.5.4.3 NAME ( 'cn' 'commonName' ) DESC 'RFC 4519' SUP name )",
-    "( 2.5.4.4 NAME ( 'sn' 'surname' ) DESC 'RFC 4519' SUP name )",
-    "( 2.5.4.42 NAME ( 'givenName' 'gn' ) DESC 'RFC 4519' SUP name )",
-    "( 2.16.840.1.113730.3.1.2411 NAME 'displayName' DESC 'RFC 2798' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )",
-    "( 0.9.2342.19200300.100.1.1 NAME ( 'uid' 'userId' ) DESC 'RFC 4519' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15{256} )",
-    "( 0.9.2342.19200300.100.1.3 NAME 'mail' DESC 'RFC 4519' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15{256} )",
-    "( 0.9.2342.19200300.100.1.12 NAME 'manager' DESC 'RFC 2798' EQUALITY distinguishedNameMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.12 )",
-    "( 2.5.4.31 NAME 'member' DESC 'RFC 4519' EQUALITY distinguishedNameMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.12 )",
-    "( 1.2.840.113556.1.4.1 NAME 'memberOf' DESC 'appartenance aux groupes (AD-style, lecture seule)' EQUALITY distinguishedNameMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.12 )",
-    "( 2.16.840.1.113730.3.1.3 NAME 'employeeNumber' DESC 'RFC 2798' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )",
-    "( 2.16.840.1.113730.3.1.2 NAME 'departmentNumber' DESC 'RFC 2798' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15{256} )",
-    "( 1.3.6.1.1.1.1.0 NAME 'uidNumber' DESC 'RFC 2307' EQUALITY integerMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.27 )",
-    "( 1.3.6.1.1.1.1.1 NAME 'gidNumber' DESC 'RFC 2307' EQUALITY integerMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.27 )",
-    "( 1.3.6.1.1.1.1.3 NAME 'homeDirectory' DESC 'RFC 2307' EQUALITY caseExactMatch SUBSTR caseExactSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )",
-    "( 0.9.2342.19200300.100.1.25 NAME ( 'dc' 'domainComponent' ) DESC 'RFC 4519' EQUALITY caseIgnoreIA5Match SUBSTR caseIgnoreIA5SubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.26 SINGLE-VALUE )",
-    "( 2.5.4.11 NAME ( 'ou' 'organizationalUnitName' ) DESC 'RFC 2256' SUP name )",
-    "( 1.3.6.1.1.16.1 NAME 'entryUUID' DESC 'RFC 4530' EQUALITY UUIDMatch ORDERING UUIDOrderingMatch SYNTAX 1.3.6.1.1.16.1 SINGLE-VALUE NO-USER-MODIFICATION )",
-    "( 1.3.6.1.4.1.42.2.27.8.1.17 NAME 'pwdAccountLockedTime' DESC 'draft-behera-ldap-password-policy (compte désactivé, mapping SPEC.md active=false)' EQUALITY generalizedTimeMatch ORDERING generalizedTimeOrderingMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.24 SINGLE-VALUE NO-USER-MODIFICATION )",
-    "( 1.3.6.1.4.1.1466.101.120.5 NAME 'namingContexts' DESC 'RFC 4512' EQUALITY distinguishedNameMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.12 NO-USER-MODIFICATION )",
-    "( 1.3.6.1.4.1.1466.101.120.15 NAME 'supportedLDAPVersion' DESC 'RFC 4512' EQUALITY integerMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.27 NO-USER-MODIFICATION )",
-    "( 1.3.6.1.4.1.1466.101.120.13 NAME 'supportedControl' DESC 'RFC 4512' EQUALITY objectIdentifierMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.38 NO-USER-MODIFICATION )",
-    "( 2.5.18.10 NAME 'subschemaSubentry' DESC 'RFC 4512' EQUALITY distinguishedNameMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.12 SINGLE-VALUE NO-USER-MODIFICATION )",
-    "( 2.5.21.5 NAME 'attributeTypes' DESC 'RFC 4512' EQUALITY objectIdentifierFirstComponentMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.3 NO-USER-MODIFICATION )",
-    "( 2.5.21.6 NAME 'objectClasses' DESC 'RFC 4512' EQUALITY objectIdentifierFirstComponentMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.3 NO-USER-MODIFICATION )",
-];
-
-/// `objectClasses` publiées : les classes servies par la vue — les
-/// entrées statiques (`top`, `domain`, `organizationalUnit`), les
-/// utilisateurs (`inetOrgPerson` + `posixAccount`, chaîne SUP complète
-/// `person`/`organizationalPerson`), les groupes (`groupOfNames` +
-/// `posixGroup` RFC 2307) et le schéma lui-même (`subschema`).
-const OBJECT_CLASSES: &[&str] = &[
-    "( 2.5.6.0 NAME 'top' DESC 'RFC 4512' ABSTRACT MUST objectClass )",
-    "( 2.5.20.1 NAME 'subschema' DESC 'RFC 4512' AUXILIARY MAY ( attributeTypes $ objectClasses ) )",
-    "( 0.9.2342.19200300.100.4.13 NAME 'domain' DESC 'RFC 4519' SUP top AUXILIARY MAY dc )",
-    "( 2.5.6.5 NAME 'organizationalUnit' DESC 'RFC 4519' SUP top STRUCTURAL MUST ou )",
-    "( 2.5.6.6 NAME 'person' DESC 'RFC 4519' SUP top STRUCTURAL MUST ( sn $ cn ) )",
-    "( 2.5.6.7 NAME 'organizationalPerson' DESC 'RFC 4519' SUP person STRUCTURAL )",
-    "( 2.16.840.1.113730.3.2.2 NAME 'inetOrgPerson' DESC 'RFC 2798' SUP organizationalPerson STRUCTURAL MAY ( departmentNumber $ displayName $ employeeNumber $ givenName $ mail $ manager $ uid ) )",
-    "( 1.3.6.1.1.1.2.0 NAME 'posixAccount' DESC 'RFC 2307' SUP top AUXILIARY MUST ( cn $ uid $ uidNumber $ gidNumber $ homeDirectory ) MAY ( userPassword $ loginShell $ gecos $ description ) )",
-    "( 2.5.6.9 NAME 'groupOfNames' DESC 'RFC 4519' SUP top STRUCTURAL MUST member MAY ( businessCategory $ seeAlso $ owner $ ou $ cn $ description ) )",
-    "( 1.3.6.1.1.1.2.2 NAME 'posixGroup' DESC 'RFC 2307' SUP top STRUCTURAL MUST ( cn $ gidNumber ) MAY ( userPassword $ memberUid $ description ) )",
-];
-
 /// Entrée `cn=Subschema,<base>` (RFC 4512 §4.2, désignée par
 /// `subschemaSubentry` du root DSE) : les définitions `attributeTypes`
-/// et `objectClasses` ci-dessus, en attributs opérationnels (comme
+/// et `objectClasses` du [`catalog`], en attributs opérationnels (comme
 /// OpenDJ : servis sur demande explicite ou `+`).
 pub fn subschema_entry(base: &Dn) -> LdapEntry {
     LdapEntry {
@@ -225,8 +174,11 @@ pub fn subschema_entry(base: &Dn) -> LdapEntry {
         attrs: vec![
             user_attr("objectClass", ["top", "subschema"]),
             user_attr("cn", ["Subschema"]),
-            op_attr("attributeTypes", ATTRIBUTE_TYPES.iter().copied()),
-            op_attr("objectClasses", OBJECT_CLASSES.iter().copied()),
+            op_attr(
+                "attributeTypes",
+                catalog::ATTRIBUTE_TYPES.iter().map(|t| t.definition),
+            ),
+            op_attr("objectClasses", catalog::OBJECT_CLASSES.iter().copied()),
         ],
     }
 }
@@ -258,7 +210,10 @@ pub(crate) fn build_user_entry(
     manager_name: Option<&str>,
 ) -> LdapEntry {
     let mut attrs = vec![
-        user_attr("objectClass", ["inetOrgPerson", "posixAccount"]),
+        user_attr(
+            "objectClass",
+            catalog::object_classes(Kind::User).iter().copied(),
+        ),
         user_attr("uid", [user.user_name.clone()]),
     ];
 
@@ -341,7 +296,10 @@ pub(crate) fn build_group_entry<'a>(
     member_names: impl Iterator<Item = &'a str>,
 ) -> LdapEntry {
     let mut attrs = vec![
-        user_attr("objectClass", ["groupOfNames", "posixGroup"]),
+        user_attr(
+            "objectClass",
+            catalog::object_classes(Kind::Group).iter().copied(),
+        ),
         user_attr("cn", [group.display_name.clone()]),
     ];
     if let Some(gid) = gid {
@@ -375,7 +333,10 @@ mod tests {
         LdapEntry {
             dn: Dn::parse("uid=alice,ou=people,dc=example,dc=org").unwrap(),
             attrs: vec![
-                user_attr("objectClass", ["inetOrgPerson", "posixAccount"]),
+                user_attr(
+                    "objectClass",
+                    catalog::object_classes(Kind::User).iter().copied(),
+                ),
                 user_attr("uid", ["alice"]),
                 op_attr("entryUUID", ["00000000-0000-0000-0000-000000000000"]),
             ],

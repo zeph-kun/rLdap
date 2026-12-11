@@ -23,23 +23,20 @@
 use crate::bind_lockout::{BindLockout, LockScope};
 use crate::config::{LdapConfig, LdapLimits, TlsConfig};
 use crate::dn::{Dn, Target, constant_time_eq};
-use crate::entry::{self, LdapEntry};
 use crate::filter;
-use crate::index::{Cursor, EntryIndex, Kind, cursor_of};
+use crate::index::EntryIndex;
 use crate::metrics::{LdapMetrics, OpKind};
+use crate::search::{Outcome, Search};
 use crate::source::EntrySource;
 use bytes::BytesMut;
 use futures::StreamExt;
 use ldap_scim_core::directory::Directory;
-#[cfg(test)]
-use ldap_scim_core::directory::{Page, PageReq};
-use ldap_scim_core::error::DirectoryError;
 use ldap3_proto::LdapCodec;
 use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::{
     LdapBindCred, LdapBindRequest, LdapBindResponse, LdapCompareRequest, LdapExtendedRequest,
     LdapExtendedResponse, LdapFilter, LdapMsg, LdapOp, LdapResult, LdapResultCode,
-    LdapSearchRequest, LdapSearchResultEntry, LdapSearchScope,
+    LdapSearchRequest, LdapSearchResultEntry,
 };
 use ldap3_proto::simple::DisconnectionNotice;
 use std::any::Any;
@@ -57,29 +54,14 @@ use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::{Encoder, FramedRead};
-use uuid::Uuid;
 
 /// OID de l'opération étendue Who Am I? (RFC 4532).
 const OID_WHOAMI: &str = "1.3.6.1.4.1.4203.1.11.3";
 
-/// Entrées immuables de l'annuaire, pré-construites UNE FOIS au
-/// démarrage (M7) : elles ne dépendent que de `base_dn`. Avant, chaque
-/// recherche les RECONSTRUISAIT (allocations : parsing DN, chaînes,
-/// vecteurs) alors que le filtre les rejetait presque toujours — un scan
-/// `(uid=x)` sur le suffixe construisait 3 entrées pour les jeter.
-/// Le matching se fait sur la référence, seul un match clone (le clone
-/// part vers le fil, où `select` recopie de toute façon).
-struct StaticEntries {
-    root_dse: Arc<LdapEntry>,
-    base: Arc<LdapEntry>,
-    people: Arc<LdapEntry>,
-    groups: Arc<LdapEntry>,
-    subschema: Arc<LdapEntry>,
-}
-
-/// État partagé : le seam du Core + la configuration. Les DN de la config
-/// (`base_dn`, `readonly_dn` : des `String` publiques) sont convertis en
-/// [`Dn`] UNE FOIS au démarrage ; plus aucune chaîne DN ne circule ensuite.
+/// État partagé : le seam du Core, la recherche + la configuration. Les DN
+/// de la config (`base_dn`, `readonly_dn` : des `String` publiques) sont
+/// convertis en [`Dn`] UNE FOIS au démarrage ; plus aucune chaîne DN ne
+/// circule ensuite.
 pub struct App {
     directory: Arc<dyn Directory>,
     config: LdapConfig,
@@ -89,13 +71,10 @@ pub struct App {
     /// invalide — le compte readonly ne peut alors jamais être lié
     /// (même sémantique que l'ancienne comparaison par parsing).
     readonly: Option<Dn>,
-    /// Root DSE, base, ou=people, ou=groups : immuables, servies par
-    /// clone depuis la mémoire (M7).
-    entries: StaticEntries,
-    /// Où la recherche lit ses entrées : l'index d'entrées tenu par le
-    /// cache du Core (P0) en production, un adapter scripté dans les
-    /// tests des sessions. La vue ne parle qu'à [`EntrySource`].
-    source: Arc<dyn EntrySource>,
+    /// La recherche et ses entrées : l'index d'entrées tenu par le cache
+    /// du Core (P0) en production, un adapter scripté dans les tests des
+    /// sessions (voir [`Search`]).
+    search: Search,
     /// A3/P1 : compteurs d'échecs par compte normalisé et par source
     /// (fenêtre glissante, verrouillage). Partagé par toutes les
     /// sessions ; protège le CPU (aucun argon2 pendant le verrou) et borne
@@ -171,13 +150,12 @@ impl App {
                 "readonly_dn illisible (RFC 4514) : le compte de service ne pourra jamais être lié"
             );
         }
-        let entries = StaticEntries {
-            root_dse: Arc::new(entry::root_dse(&base)),
-            base: Arc::new(entry::base_entry(&base)),
-            people: Arc::new(entry::ou_entry("people", &base)),
-            groups: Arc::new(entry::ou_entry("groups", &base)),
-            subschema: Arc::new(entry::subschema_entry(&base)),
-        };
+        let search = Search::new(
+            base.clone(),
+            source,
+            config.max_results,
+            config.max_filter_depth,
+        );
         let lockout = BindLockout::new(
             config.limits.bind_lockout_max,
             config.limits.bind_lockout_max_global,
@@ -200,8 +178,7 @@ impl App {
             config,
             base,
             readonly,
-            entries,
-            source,
+            search,
             lockout,
             limits,
             active: AtomicUsize::new(0),
@@ -251,17 +228,6 @@ impl App {
     /// Le DN de requête (déjà parsé) est-il exactement le compte readonly ?
     fn readonly_match(&self, dn: &Option<Dn>) -> bool {
         matches!((dn, self.readonly.as_ref()), (Some(d), Some(ro)) if d == ro)
-    }
-
-    /// Classe un DN de requête brut contre la base parsée : base vide =
-    /// root DSE, DN illisible = `Unknown`.
-    fn classify_request(&self, raw: &str) -> Target {
-        if raw.trim().is_empty() {
-            return Target::RootDse;
-        }
-        Dn::parse(raw)
-            .map(|dn| dn.classify(&self.base))
-            .unwrap_or(Target::Unknown)
     }
 }
 
@@ -671,22 +637,6 @@ struct Session {
     peer: IpAddr,
 }
 
-/// Erreur de recherche : code + message, prêts pour le SearchResultDone.
-type SearchError = (LdapResultCode, &'static str);
-
-/// Le détail d'une erreur interne du Core ne sort jamais du serveur.
-/// Parcours d'une recherche, dans l'ordre de service (voir `segments`).
-#[derive(Default)]
-struct Segments {
-    statics: Vec<Arc<LdapEntry>>,
-    users: bool,
-    groups: bool,
-}
-
-fn internal(_: DirectoryError) -> SearchError {
-    (LdapResultCode::Other, "erreur interne")
-}
-
 /// Fin d'une opération concurrente, remise à l'écrivain de la session.
 struct Done {
     /// Numéro de l'opération dans la connexion (unique, contrairement au
@@ -1074,84 +1024,6 @@ where
 
 // ------------------------------------------------------------- primitives
 
-// ------------------------------------------------------- paged (RFC 2696)
-
-/// Magic des cookies à curseur : « LK », puis l'étape, puis la position.
-/// Avec l'index d'entrées, la page suivante reprend juste après la
-/// dernière entrée servie : le coût d'une page ne dépend plus de son rang.
-///
-/// ```text
-/// LK 00 <n: u64 BE>                  n entrées statiques déjà servies
-/// LK 01|02 00                        début des utilisateurs | des groupes
-/// LK 01|02 01 <id: 16 octets> <clé>  après (clé, id) : nom du RDN, entryUUID
-/// ```
-const CURSOR_COOKIE_MAGIC: [u8; 2] = *b"LK";
-
-/// Où reprendre un parcours paginé. Un parcours sert dans l'ordre les
-/// entrées statiques (base, OU), les utilisateurs, puis les groupes.
-enum Resume {
-    /// Entrées statiques : nombre déjà servies.
-    Statics(usize),
-    /// Utilisateurs situés après le curseur (`None` : depuis le début).
-    Users(Option<Cursor>),
-    /// Groupes situés après le curseur (`None` : depuis le début).
-    Groups(Option<Cursor>),
-}
-
-impl Resume {
-    fn encode(&self) -> Vec<u8> {
-        let (stage, after) = match self {
-            Resume::Statics(served) => {
-                let mut out = CURSOR_COOKIE_MAGIC.to_vec();
-                out.push(0);
-                out.extend_from_slice(&(*served as u64).to_be_bytes());
-                return out;
-            }
-            Resume::Users(after) => (1, after),
-            Resume::Groups(after) => (2, after),
-        };
-        let mut out = CURSOR_COOKIE_MAGIC.to_vec();
-        out.push(stage);
-        match after {
-            None => out.push(0),
-            Some((key, id)) => {
-                out.push(1);
-                out.extend_from_slice(id.as_bytes());
-                out.extend_from_slice(key.as_bytes());
-            }
-        }
-        out
-    }
-
-    /// `None` : cookie illisible (refus, jamais interprété en silence : pas
-    /// de page faussée sur un cookie forgé). Le cookie vide, qui est le
-    /// début, n'est pas décodé : l'appelant le traite avant.
-    fn decode(cookie: &[u8]) -> Option<Resume> {
-        let body = cookie.strip_prefix(&CURSOR_COOKIE_MAGIC)?;
-        let (&stage, rest) = body.split_first()?;
-        if stage == 0 {
-            let served: [u8; 8] = rest.try_into().ok()?;
-            return Some(Resume::Statics(u64::from_be_bytes(served) as usize));
-        }
-        let after = match rest.split_first()? {
-            (0, []) => None,
-            (1, tail) if tail.len() >= 16 => {
-                let (id, key) = tail.split_at(16);
-                Some((
-                    String::from_utf8(key.to_vec()).ok()?,
-                    Uuid::from_slice(id).ok()?,
-                ))
-            }
-            _ => return None,
-        };
-        match stage {
-            1 => Some(Resume::Users(after)),
-            2 => Some(Resume::Groups(after)),
-            _ => None,
-        }
-    }
-}
-
 fn result(code: LdapResultCode, message: &str) -> LdapResult {
     LdapResult {
         code,
@@ -1172,6 +1044,36 @@ fn bind_response(msgid: i32, code: LdapResultCode, message: &str) -> LdapMsg {
     }
 }
 
+/// Les messages d'une recherche : une `SearchResultEntry` par entrée, avec
+/// les attributs demandés, puis le `SearchResultDone`. En paginé, le done
+/// porte le contrôle (RFC 2696) et le cookie de la page suivante (vide =
+/// fin) ; `size = 0` : pas d'estimation de la taille totale (le protocole
+/// l'autorise, et nous n'en avons pas de bonne).
+fn search_reply(msgid: i32, req: &LdapSearchRequest, outcome: Outcome) -> Vec<LdapMsg> {
+    let mut msgs: Vec<LdapMsg> = outcome
+        .entries
+        .iter()
+        .map(|e| LdapMsg {
+            msgid,
+            op: LdapOp::SearchResultEntry(LdapSearchResultEntry {
+                dn: e.dn.to_string(),
+                attributes: e.select(&req.attrs, req.typesonly),
+            }),
+            ctrl: Vec::new(),
+        })
+        .collect();
+    msgs.push(LdapMsg {
+        msgid,
+        op: LdapOp::SearchResultDone(result(outcome.code, outcome.message)),
+        ctrl: outcome
+            .cookie
+            .map(|cookie| LdapControl::SimplePagedResults { size: 0, cookie })
+            .into_iter()
+            .collect(),
+    });
+    msgs
+}
+
 impl Session {
     /// Traite une opération concurrente (R3) et renvoie son lot de
     /// réponses. Bind, unbind et abandon n'arrivent jamais ici : ils
@@ -1185,15 +1087,16 @@ impl Session {
                 // LDAP_MAX_SEARCH_SECS). La recherche coupée est
                 // abandonnée (future droppée) : `timeLimitExceeded`.
                 match self.app.search_time_limit(req.timelimit) {
-                    None => self.do_search(msgid, req, ctrl).await,
+                    None => self.do_search(msgid, &req, &ctrl).await,
                     Some(limit) => {
-                        let res = timeout_if_pending(limit, self.do_search(msgid, req, ctrl)).await;
+                        let res =
+                            timeout_if_pending(limit, self.do_search(msgid, &req, &ctrl)).await;
                         res.unwrap_or_else(|_| {
-                            vec![self.search_done(
-                                msgid,
+                            let timed_out = Outcome::refused(
                                 LdapResultCode::TimeLimitExceeded,
                                 "limite de temps de recherche atteinte",
-                            )]
+                            );
+                            search_reply(msgid, &req, timed_out)
                         })
                     }
                 }
@@ -1432,7 +1335,7 @@ impl Session {
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "verify_bind");
-                        bind_response(msgid, internal(err).0, "erreur interne")
+                        bind_response(msgid, LdapResultCode::Other, "erreur interne")
                     }
                 }
             }
@@ -1442,409 +1345,24 @@ impl Session {
 
     // ---------------------------------------------------------- RECHERCHE
 
-    fn search_done(&self, msgid: i32, code: LdapResultCode, message: &str) -> LdapMsg {
-        LdapMsg {
-            msgid,
-            op: LdapOp::SearchResultDone(result(code, message)),
-            ctrl: Vec::new(),
-        }
-    }
-
-    /// SearchResultDone PORTANT le contrôle paged (RFC 2696) : le client
-    /// y lit le cookie de la page suivante (vide = fin).
-    fn search_done_paged(
-        &self,
-        msgid: i32,
-        code: LdapResultCode,
-        message: &str,
-        cookie: Vec<u8>,
-    ) -> LdapMsg {
-        LdapMsg {
-            msgid,
-            op: LdapOp::SearchResultDone(result(code, message)),
-            // size = 0 : pas d'estimation de la taille totale (le
-            // protocole l'autorise, et nous n'en avons pas de bonne).
-            ctrl: vec![LdapControl::SimplePagedResults { size: 0, cookie }],
-        }
-    }
-
-    /// Recherche paginée (RFC 2696). La page REMPLACE `max_results` : le
-    /// client pagine légitimement au-delà de la limite serveur pour
-    /// énumérer toute la plage, page par page, dans l'ordre stable du
-    /// parcours (entrées statiques, puis utilisateurs et groupes dans
-    /// l'ordre du Core — ordre byte de l'index). Le cookie est SANS ÉTAT :
-    /// avec l'index d'entrées il porte la dernière clé servie et la page
-    /// suivante reprend juste après (coût indépendant du rang de la page,
-    /// et une écriture entre deux pages ne décale plus rien : une entrée
-    /// créée avant le curseur n'est pas rejouée, une supprimée ne fait pas
-    /// sauter sa voisine). Aucun état serveur à purger ni à faire
-    /// expirer.
-    async fn do_search_paged(
-        &mut self,
-        msgid: i32,
-        req: LdapSearchRequest,
-        size: i64,
-        cookie: Vec<u8>,
-    ) -> Vec<LdapMsg> {
-        // size = 0 : sans cookie => paging sans page, comportement non
-        // paginé (contrat inchangé) ; avec cookie valide => abandon de
-        // l'énumération (RFC 2696 §2), page vide, cookie vide.
-        if size <= 0 {
-            if cookie.is_empty() {
-                return self.do_search_unpaged(msgid, req).await;
-            }
-            if Resume::decode(&cookie).is_some() {
-                return vec![self.search_done_paged(
-                    msgid,
-                    LdapResultCode::Success,
-                    "",
-                    Vec::new(),
-                )];
-            }
-            return vec![self.search_done(
-                msgid,
-                LdapResultCode::UnwillingToPerform,
-                "cookie de pagination invalide",
-            )];
-        }
-
-        let resume = if cookie.is_empty() {
-            Some(Resume::Statics(0))
-        } else {
-            Resume::decode(&cookie)
-        };
-        let Some(resume) = resume else {
-            return vec![self.search_done(
-                msgid,
-                LdapResultCode::UnwillingToPerform,
-                "cookie de pagination invalide",
-            )];
-        };
-        self.do_search_cursor(msgid, req, size as usize, resume)
-            .await
-    }
-
-    /// Page suivante par curseur (index d'entrées) : la page elle-même et
-    /// une entrée de plus, qui prouve qu'il en reste.
-    async fn do_search_cursor(
-        &mut self,
-        msgid: i32,
-        req: LdapSearchRequest,
-        page: usize,
-        resume: Resume,
-    ) -> Vec<LdapMsg> {
-        let (entries, next) = match self.collect_page(&req, page, resume).await {
-            Ok(found) => found,
-            Err((code, message)) => return vec![self.search_done(msgid, code, message)],
-        };
-        let mut msgs: Vec<LdapMsg> = entries
-            .iter()
-            .map(|e| LdapMsg {
-                msgid,
-                op: LdapOp::SearchResultEntry(LdapSearchResultEntry {
-                    dn: e.dn.to_string(),
-                    attributes: e.select(&req.attrs, req.typesonly),
-                }),
-                ctrl: Vec::new(),
-            })
-            .collect();
-        let cookie = next.map(|r| r.encode()).unwrap_or_default();
-        msgs.push(self.search_done_paged(msgid, LdapResultCode::Success, "", cookie));
-        msgs
-    }
-
-    /// Les `page` entrées à partir de `resume`, et où reprendre s'il en
-    /// reste.
-    async fn collect_page(
-        &self,
-        req: &LdapSearchRequest,
-        page: usize,
-        resume: Resume,
-    ) -> Result<(Vec<Arc<LdapEntry>>, Option<Resume>), SearchError> {
-        let prepared = filter::prepare(&req.filter);
-        let segments = self.segments(req, &prepared)?;
-        let (skipped, users_after, groups_after, users) = match resume {
-            Resume::Statics(served) => (served, None, None, true),
-            Resume::Users(after) => (usize::MAX, after, None, true),
-            Resume::Groups(after) => (usize::MAX, None, after, false),
-        };
-        // `out` se remplit dans l'ordre ; `statics_end` et `users_end`
-        // disent à quelle étape appartient chaque entrée.
-        let mut out: Vec<Arc<LdapEntry>> = segments
-            .statics
-            .iter()
-            .skip(skipped)
-            .take(page + 1)
-            .cloned()
-            .collect();
-        let statics_end = out.len();
-        if users && segments.users && out.len() <= page {
-            self.app
-                .source
-                .search(Kind::User, &prepared, users_after, page, &mut out)
-                .await;
-        }
-        let users_end = out.len();
-        if segments.groups && out.len() <= page {
-            self.app
-                .source
-                .search(Kind::Group, &prepared, groups_after, page, &mut out)
-                .await;
-        }
-        if out.len() <= page {
-            return Ok((out, None));
-        }
-        out.truncate(page);
-        // Reprise : juste après la dernière entrée de la page.
-        let last = page - 1;
-        let next = if last < statics_end {
-            Resume::Statics(skipped.min(segments.statics.len()) + last + 1)
-        } else {
-            let cursor = cursor_of(&out[last]).ok_or((LdapResultCode::Other, "erreur interne"))?;
-            if last < users_end {
-                Resume::Users(Some(cursor))
-            } else {
-                Resume::Groups(Some(cursor))
-            }
-        };
-        Ok((out, Some(next)))
-    }
-
+    /// Recherche (RFC 4511 §4.5). La session exige le bind (D2) ; le reste,
+    /// des contrôles aux limites et à la pagination, est l'affaire de
+    /// [`Search`], qui rend l'issue : ici elle devient des messages.
     async fn do_search(
         &mut self,
         msgid: i32,
-        req: LdapSearchRequest,
-        ctrl: Vec<LdapControl>,
+        req: &LdapSearchRequest,
+        ctrl: &[LdapControl],
     ) -> Vec<LdapMsg> {
-        if self.bound_dn.is_none() {
-            return vec![self.search_done(
-                msgid,
+        let outcome = if self.bound_dn.is_none() {
+            Outcome::refused(
                 LdapResultCode::UnwillingToPerform,
                 "bind requis : accès anonyme refusé (D2)",
-            )];
-        }
-        if filter::depth(&req.filter) > self.app.config.max_filter_depth {
-            return vec![self.search_done(
-                msgid,
-                LdapResultCode::UnwillingToPerform,
-                "filtre trop profond",
-            )];
-        }
-        if filter::has_unsupported(&req.filter) {
-            return vec![self.search_done(
-                msgid,
-                LdapResultCode::UnwillingToPerform,
-                "type de filtre non supporté (>=, <=, ~=, extensible)",
-            )];
-        }
-
-        // Contrôles (RFC 4511 §4.1.11) : Simple Paged Results (RFC 2696)
-        // est le seul supporté. Toute autre contrôle NON critique est
-        // ignorée (contrat figé : sans contrôle supporté, comportement
-        // inchangé) ; CRITIQUE et non supportée =>
-        // `unavailableCriticalExtension`. Le scan est O(contrôles),
-        // vide sur le chemin chaud sans contrôle.
-        let mut paged: Option<(i64, Vec<u8>)> = None;
-        for c in &ctrl {
-            match c {
-                LdapControl::SimplePagedResults { size, cookie } => {
-                    // Un seul contrôle de paging par message ; un second
-                    // est ignoré (comportement indéfini par la RFC 2696).
-                    if paged.is_none() {
-                        paged = Some((*size, cookie.clone()));
-                    }
-                }
-                LdapControl::Unknown {
-                    criticality: true, ..
-                }
-                | LdapControl::SyncRequest {
-                    criticality: true, ..
-                }
-                | LdapControl::ManageDsaIT { criticality: true }
-                | LdapControl::PasswordPolicyRequest { criticality: true }
-                | LdapControl::SearchOptions {
-                    criticality: true, ..
-                }
-                | LdapControl::ShowDeleted { criticality: true }
-                | LdapControl::SdFlags {
-                    criticality: true, ..
-                }
-                | LdapControl::ExtendedDn {
-                    criticality: true, ..
-                } => {
-                    return vec![self.search_done(
-                        msgid,
-                        LdapResultCode::UnavailableCriticalExtension,
-                        "contrôle non supporté marqué critique",
-                    )];
-                }
-                // Non critique (ou codec sans criticalité) : ignoré.
-                _ => {}
-            }
-        }
-        if let Some((size, cookie)) = paged {
-            return self.do_search_paged(msgid, req, size, cookie).await;
-        }
-        self.do_search_unpaged(msgid, req).await
-    }
-
-    /// Recherche NON paginée (chemin historique, contrat figé) : limite
-    /// effective = min(max_results, sizeLimit client), troncaturée avec
-    /// `sizeLimitExceeded`.
-    async fn do_search_unpaged(&mut self, msgid: i32, req: LdapSearchRequest) -> Vec<LdapMsg> {
-        // Limite effective : le plus petit de config.max_results et du
-        // sizeLimit du client quand il est > 0 (RFC 4511 §4.5.1.3).
-        let client_limit = usize::try_from(req.sizelimit.max(0)).unwrap_or(0);
-        let limit = if client_limit > 0 {
-            self.app.config.max_results.min(client_limit)
-        } else {
-            self.app.config.max_results
-        };
-
-        let matched = match self.collect(&req, limit).await {
-            Ok(entries) => entries,
-            Err((code, message)) => return vec![self.search_done(msgid, code, message)],
-        };
-
-        // Troncature : les entrées déjà collectées partent AVANT le done
-        // sizeLimitExceeded (RFC 4511 §4.5.1.4 appliqué avec notre limite).
-        let truncated = matched.len() > limit;
-        let keep = matched.len().min(limit);
-        let mut msgs: Vec<LdapMsg> = matched[..keep]
-            .iter()
-            .map(|e| LdapMsg {
-                msgid,
-                op: LdapOp::SearchResultEntry(LdapSearchResultEntry {
-                    dn: e.dn.to_string(),
-                    attributes: e.select(&req.attrs, req.typesonly),
-                }),
-                ctrl: Vec::new(),
-            })
-            .collect();
-        msgs.push(if truncated {
-            self.search_done(
-                msgid,
-                LdapResultCode::SizeLimitExceeded,
-                "limite de résultats atteinte",
             )
         } else {
-            self.search_done(msgid, LdapResultCode::Success, "")
-        });
-        msgs
-    }
-
-    /// Collecte les entrées matchantes pour la base/scope demandés, en
-    /// s'arrêtant dès que `limit + 1` entrées matchent (le +1 sert à
-    /// détecter la troncature sans dépasser la limite).
-    ///
-    /// M7 : le filtre est PRÉPARÉ une fois ici (clés minusculeées une
-    /// bonne fois). Les entrées sont partagées (`Arc`), jamais recopiées.
-    async fn collect(
-        &self,
-        req: &LdapSearchRequest,
-        limit: usize,
-    ) -> Result<Vec<Arc<LdapEntry>>, SearchError> {
-        let prepared = filter::prepare(&req.filter);
-        let segments = self.segments(req, &prepared)?;
-        let mut out = segments.statics;
-        if segments.users && out.len() <= limit {
-            self.app
-                .source
-                .search(Kind::User, &prepared, None, limit, &mut out)
-                .await;
-        }
-        if segments.groups && out.len() <= limit {
-            self.app
-                .source
-                .search(Kind::Group, &prepared, None, limit, &mut out)
-                .await;
-        }
-        Ok(out)
-    }
-
-    /// Ce qu'une recherche parcourt, dans l'ordre de service : les
-    /// entrées statiques (déjà filtrées), puis les utilisateurs, puis les
-    /// groupes de l'annuaire.
-    fn segments(
-        &self,
-        req: &LdapSearchRequest,
-        prepared: &filter::PreparedFilter,
-    ) -> Result<Segments, SearchError> {
-        let mut seg = Segments::default();
-        let entries = &self.app.entries;
-        let mut push_static = |e: &Arc<LdapEntry>| {
-            if prepared.matches(e) {
-                seg.statics.push(Arc::clone(e));
-            }
+            self.app.search.run(req, ctrl).await
         };
-        let (mut users, mut groups) = (false, false);
-        let target = self.app.classify_request(&req.base);
-
-        use LdapSearchScope::{Base, Children, OneLevel, Subtree};
-        match target {
-            Target::RootDse => match req.scope {
-                Base => push_static(&entries.root_dse),
-                // Décision M4 : base vide hors scope base = tout le suffixe
-                // (les clients suffix-less sont rares ; on les sert).
-                OneLevel | Subtree | Children => {
-                    for e in [&entries.base, &entries.people, &entries.groups] {
-                        push_static(e);
-                    }
-                    (users, groups) = (true, true);
-                }
-            },
-            Target::Base => match req.scope {
-                Base => push_static(&entries.base),
-                OneLevel => {
-                    for e in [&entries.people, &entries.groups] {
-                        push_static(e);
-                    }
-                }
-                Subtree | Children => {
-                    for e in [&entries.base, &entries.people, &entries.groups] {
-                        push_static(e);
-                    }
-                    (users, groups) = (true, true);
-                }
-            },
-            Target::PeopleOu => match req.scope {
-                Base => push_static(&entries.people),
-                OneLevel => users = true,
-                Subtree | Children => {
-                    push_static(&entries.people);
-                    users = true;
-                }
-            },
-            Target::GroupsOu => match req.scope {
-                Base => push_static(&entries.groups),
-                OneLevel => groups = true,
-                Subtree | Children => {
-                    push_static(&entries.groups);
-                    groups = true;
-                }
-            },
-            // Entrée de schéma (RFC 4512 §4.2) : servie en scope base
-            // (et subtree : elle n'a pas d'enfant, scope one = rien).
-            Target::Subschema => match req.scope {
-                Base | Subtree | Children => push_static(&entries.subschema),
-                OneLevel => {}
-            },
-            // Un utilisateur ou un groupe n'a pas d'enfant : scope one =
-            // rien.
-            Target::User(_) | Target::Group(_) => match req.scope {
-                OneLevel => {}
-                Base | Subtree | Children => {
-                    let Some(e) = self.entry_for_target(&target) else {
-                        return Err((LdapResultCode::NoSuchObject, "base inexistante"));
-                    };
-                    push_static(&e);
-                }
-            },
-            Target::Unknown => return Err((LdapResultCode::NoSuchObject, "base inexistante")),
-        }
-        seg.users = users;
-        seg.groups = groups;
-        Ok(seg)
+        search_reply(msgid, req, outcome)
     }
 
     // ------------------------------------------------------------ COMPARE
@@ -1868,8 +1386,7 @@ impl Session {
             );
         }
         let value = String::from_utf8_lossy(&req.val).into_owned();
-        let target = self.app.classify_request(&req.dn);
-        let Some(entry) = self.entry_for_target(&target) else {
+        let Some(entry) = self.app.search.entry_at(&req.dn) else {
             return self.compare_done(msgid, LdapResultCode::NoSuchObject, "entrée inexistante");
         };
         let matched = filter::matches(&LdapFilter::Equality(req.atype.clone(), value), &entry);
@@ -1882,22 +1399,6 @@ impl Session {
             },
             "",
         )
-    }
-
-    /// L'entrée (unique) désignée par une cible de DN, ou `None` si elle
-    /// n'existe pas (utilisateur/groupe inconnu).
-    fn entry_for_target(&self, target: &Target) -> Option<Arc<LdapEntry>> {
-        let entries = &self.app.entries;
-        match target {
-            Target::RootDse => Some(Arc::clone(&entries.root_dse)),
-            Target::Base => Some(Arc::clone(&entries.base)),
-            Target::PeopleOu => Some(Arc::clone(&entries.people)),
-            Target::GroupsOu => Some(Arc::clone(&entries.groups)),
-            Target::Subschema => Some(Arc::clone(&entries.subschema)),
-            Target::User(user_name) => self.app.source.by_name(Kind::User, user_name),
-            Target::Group(display) => self.app.source.by_name(Kind::Group, display),
-            Target::Unknown => None,
-        }
     }
 
     // ------------------------------------------------------------- EXTENDED
@@ -1929,116 +1430,6 @@ impl Session {
             msgid,
             op: LdapOp::ExtendedResponse(resp),
             ctrl: Vec::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ldap_scim_core::model::{Group, User};
-
-    /// Directory vide : App::new ne l'interroge pas, il pré-construit
-    /// les entrées statiques depuis la seule `base_dn`.
-    struct NoDirectory;
-
-    #[async_trait::async_trait]
-    impl Directory for NoDirectory {
-        async fn list_users(&self, _: PageReq) -> Result<Page<User>, DirectoryError> {
-            Ok(Page {
-                total_results: 0,
-                items: vec![],
-            })
-        }
-        async fn get_user(&self, _: Uuid) -> Result<Option<User>, DirectoryError> {
-            Ok(None)
-        }
-        async fn list_groups(&self, _: PageReq) -> Result<Page<Group>, DirectoryError> {
-            Ok(Page {
-                total_results: 0,
-                items: vec![],
-            })
-        }
-        async fn get_group(&self, _: Uuid) -> Result<Option<Group>, DirectoryError> {
-            Ok(None)
-        }
-    }
-
-    /// Source vide : `App::new` ne l'interroge pas.
-    struct NoSource;
-
-    #[async_trait::async_trait]
-    impl EntrySource for NoSource {
-        async fn search(
-            &self,
-            _: Kind,
-            _: &filter::PreparedFilter,
-            _: Option<Cursor>,
-            _: usize,
-            _: &mut Vec<Arc<LdapEntry>>,
-        ) {
-        }
-        fn by_name(&self, _: Kind, _: &str) -> Option<Arc<LdapEntry>> {
-            None
-        }
-    }
-
-    async fn app(base_dn: &str) -> App {
-        App::new(
-            Arc::new(NoDirectory),
-            LdapConfig {
-                base_dn: base_dn.into(),
-                ..Default::default()
-            },
-            Some(Arc::new(NoSource)),
-        )
-        .await
-        .expect("App::new")
-    }
-
-    /// Deux entrées sont-elles identiques (DN + attributs) ?
-    fn same(a: &LdapEntry, b: &LdapEntry) -> bool {
-        a.dn == b.dn
-            && a.attrs.len() == b.attrs.len()
-            && a.attrs.iter().zip(&b.attrs).all(|(x, y)| {
-                x.name == y.name && x.vals == y.vals && x.operational == y.operational
-            })
-    }
-
-    /// Les entrées statiques pré-construites au démarrage sont
-    /// EXACTEMENT celles des constructeurs de `entry` (aucune dérive) :
-    /// root DSE, base, ou=people, ou=groups — servies par clone à
-    /// chaque recherche au lieu d'être reconstruites.
-    #[tokio::test]
-    async fn entrees_statiques_identiques_aux_constructeurs() {
-        for base_dn in ["dc=example,dc=org", "dc=test", "o=exemple,c=fr"] {
-            let app = app(base_dn).await;
-            let base = Dn::parse(base_dn).expect("base de test valide");
-            assert!(
-                same(&app.entries.root_dse, &entry::root_dse(&base)),
-                "{base_dn}"
-            );
-            assert!(
-                same(&app.entries.base, &entry::base_entry(&base)),
-                "{base_dn}"
-            );
-            assert!(
-                same(&app.entries.people, &entry::ou_entry("people", &base)),
-                "{base_dn}"
-            );
-            assert!(
-                same(&app.entries.groups, &entry::ou_entry("groups", &base)),
-                "{base_dn}"
-            );
-            // DN servis : formes canoniques attendues.
-            assert_eq!(
-                app.entries.people.dn.to_string(),
-                format!("ou=people,{base_dn}")
-            );
-            assert_eq!(
-                app.entries.groups.dn.to_string(),
-                format!("ou=groups,{base_dn}")
-            );
         }
     }
 }

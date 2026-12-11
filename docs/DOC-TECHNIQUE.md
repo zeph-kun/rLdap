@@ -380,13 +380,21 @@ Une connexion = une session avec son état d'authentification. Les opérations h
 
 Résultats : `max_results` = 100 (non configurable par l'environnement) combiné au `sizeLimit` client → `sizeLimitExceeded`. Profondeur de filtre max : 10. Taille de message : 32 Kio BER, plafond du codec `ldap3_proto`, non configurable.
 
+### Recherche (`search.rs`)
+
+Le module `Search` porte la recherche sans la connexion : de la requête décodée et de ses contrôles à une `Outcome` (les entrées à servir, le code de fin, le cookie de pagination). Ni socket ni message BER : la session (`server.rs`) exige le bind (D2), applique la limite de durée (R3, la recherche coupée est droppée), puis traduit l'`Outcome` en `SearchResultEntry` et `SearchResultDone`. Trois points d'entrée : `Search::new`, `run` (recherche paginée ou non) et `entry_at` (une entrée par son DN, pour compare).
+
+Il tient seul les contrôles (Simple Paged Results, un autre contrôle critique est refusé), la table portée × cible (quelles entrées statiques, quelles branches de l'index), les limites (`max_results` et `sizeLimit` en non paginé, taille de page en paginé, profondeur et types de filtre) et le cookie. Les entrées viennent de l'`EntrySource` ; les entrées statiques (root DSE, base, OU, schéma) sont construites une fois au démarrage. Ses tests (`search::tests`) tournent sans TCP ni PostgreSQL, sur une source en mémoire qui tient le contrat de `EntrySource`.
+
 ### DN (`dn.rs`)
 
-Newtype `Dn` (RFC 4514) : noms d'attributs en minuscules, valeurs exactes, échappement `, + " \ < > ;`, `#` initial, espaces de bord. Un utilisateur : `uid=<userName>,ou=people,<base>` ; un groupe : `cn=<displayName>,ou=groups,<base>`. `classify_request` ramène un DN à une cible (`RootDse`, `Base`, `PeopleOu`, `GroupsOu`, `Subschema`, `User`, `Group`, `Unknown`). Le DN suit le `userName` (D4), l'identité stable est `entryUUID`.
+Newtype `Dn` (RFC 4514) : noms d'attributs en minuscules, valeurs exactes, échappement `, + " \ < > ;`, `#` initial, espaces de bord. Un utilisateur : `uid=<userName>,ou=people,<base>` ; un groupe : `cn=<displayName>,ou=groups,<base>`. `Dn::classify` ramène un DN à une cible (`RootDse`, `Base`, `PeopleOu`, `GroupsOu`, `Subschema`, `User`, `Group`, `Unknown`). Le DN suit le `userName` (D4), l'identité stable est `entryUUID`.
 
-### Entrées (`entry.rs`) et mapping
+### Catalogue (`catalog.rs`), entrées (`entry.rs`) et mapping
 
-Construites une fois, déjà résolues (`member`, `memberOf`, `manager` en DN) :
+Le **catalogue** déclare une seule fois les attributs et les classes servis : chaque attribut avec sa définition `attributeTypes` et les branches (utilisateurs, groupes) dont les entrées le portent, plus les `objectClasses` publiées. Il alimente le schéma publié, le planificateur de l'index (un attribut absent d'une branche l'écarte) et les `objectClass` des constructeurs. Un test (`catalog::tests`) construit un utilisateur et un groupe complets et exige que leurs attributs soient exactement ceux du catalogue.
+
+Les entrées sont construites une fois, déjà résolues (`member`, `memberOf`, `manager` en DN) :
 
 - utilisateur : `inetOrgPerson` + `posixAccount` ; `uid`, `cn` (formatted > displayName > userName), `sn` (familyName > userName), `givenName`, `displayName`, `mail`, `employeeNumber`, `departmentNumber`, `manager`, `memberOf`, `uidNumber`, `gidNumber`, `homeDirectory` ; opérationnels `entryUUID` et `pwdAccountLockedTime: 000001010000Z` si inactif ;
 - groupe : `groupOfNames` + `posixGroup` (auxiliaire, rfc2307bis, D3) ; `cn`, `gidNumber`, `member` (omis si le groupe est vide : écart assumé), `entryUUID` ;
@@ -398,7 +406,7 @@ Construites une fois, déjà résolues (`member`, `memberOf`, `manager` en DN) :
 
 Une `LdapEntry` précalculée par utilisateur et groupe, tenue par le cache via `CacheObserver`, sous un `RwLock` propre jamais tenu à travers un `.await`. La recherche par branche (utilisateurs / groupes) :
 
-1. réduit le filtre avec le schéma de la branche (un attribut jamais présent ou un `objectClass` se décide sans lire d'entrée : souvent la branche entière est écartée) ;
+1. réduit le filtre avec le catalogue de la branche (un attribut jamais présent ou un `objectClass` se décide sans lire d'entrée : souvent la branche entière est écartée) ;
 2. obtient un sur-ensemble de candidats par les index d'égalité et de préfixe (utilisateurs : `uid`, `cn`, `mail`, `memberOf`, `entryUUID`, `uidNumber`, `gidNumber`, `employeeNumber` ; groupes : `cn`, `member`, `entryUUID`, `gidNumber`) ; sinon parcours de la branche ;
 3. vérifie chaque candidat contre le filtre complet.
 
@@ -562,13 +570,14 @@ Hors périmètre (SPEC) : `/Bulk`, `/Me`, tri, ETag (`If-Match`), écritures LDA
 
 | Je veux… | Je modifie |
 |---|---|
-| ajouter un attribut utilisateur | migration SQL, `model.rs`, `pg/rows.rs` (`USER_COLUMNS`), `pg/write.rs`, `patch.rs`, `filter/compile.rs` **et** `filter/eval.rs`, `cache.rs` (si indexé), `scim/payload.rs`, `scim/defs.rs` (schéma), `ldap/entry.rs` (+ `index.rs` si filtrable), SPEC.md (mapping) |
+| ajouter un attribut utilisateur | migration SQL, `model.rs`, `pg/rows.rs` (`USER_COLUMNS`), `pg/write.rs`, `patch.rs`, `filter/compile.rs` **et** `filter/eval.rs`, `cache.rs` (si indexé), `scim/payload.rs`, `scim/defs.rs` (schéma), `ldap/entry.rs` **et** `ldap/catalog.rs` (+ `index.rs` si filtrable), SPEC.md (mapping) |
 | autoriser un nouvel opérateur de filtre | `scim.pest`, `parser.rs`, `compile.rs`, `eval.rs`, tests d'équivalence |
 | ajouter une règle PATCH | `core/src/patch.rs` uniquement (PG et mémoire la partagent) |
 | ajouter un schéma de hash hérité | `kdf/schemes.rs` + test dans `core/tests/kdf.rs` |
 | ajouter un paramètre de config | `server/src/config.rs` (validation), `cmd/serve.rs` (câblage), README, `.env.example` ; un réglage de la vue LDAP (verrouillage, plafonds de session) va dans `LdapLimits` (`ldap/src/config.rs`) : défaut, variable `LDAP_*` et validation s'y écrivent, le binaire l'embarque |
 | ajouter une métrique | `server/src/metrics.rs` (ou `ldap/src/metrics.rs`), README « Métriques d'exploitation » |
 | ajouter une sous-commande | un module dans `server/src/cmd/`, une variante de `Command`, une ligne de `USAGE` |
-| indexer un attribut LDAP | `ldap/src/index.rs` (index + planificateur), test d'équivalence au parcours naïf |
+| indexer un attribut LDAP | `ldap/src/index.rs` (index + planificateur ; l'attribut doit être au `catalog.rs`), test d'équivalence au parcours naïf |
+| changer la portée, la pagination ou les limites d'une recherche LDAP | `ldap/src/search.rs` (testable sans TCP), SPEC.md si le comportement change |
 
 Conventions (CLAUDE.md) : commentaires, docs et messages de commit en français, identifiants en anglais ; commit `Crate : ce qui change (ID du chantier)` ; toute évolution de comportement ou d'exploitation met à jour SPEC.md ou README.md dans le même commit ; toute écriture passe par le Core avec auteur et source et émet un événement `tracing` ; deux implémentations d'une même sémantique (SQL / RAM, PG / mémoire) restent liées par un test d'équivalence.
