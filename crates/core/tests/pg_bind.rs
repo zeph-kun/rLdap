@@ -1,10 +1,12 @@
 //! Bind et audit de bind (A2) contre PostgreSQL.
 //!
-//! - exactement un calcul KDF par bind, quel que soit le cas ;
 //! - un hash hérité est re-haché au premier bind réussi, et la ligne
 //!   avance (`version`, `changes_since`) ;
 //! - l'écrivain d'audit ne perd rien : en volume, puis pendant une panne
 //!   PostgreSQL (base fermée aux connexions).
+//!
+//! La décision du bind (un calcul KDF par tentative, `active` après) est
+//! testée une fois pour tous les adapters dans `bind_policy`.
 //!
 //! Bases dédiées `ldap_scim_bind` et `ldap_scim_outage`.
 
@@ -103,30 +105,6 @@ async fn stored(pool: &PgPool, id: Uuid) -> (String, i64) {
         .fetch_one(pool)
         .await
         .unwrap()
-}
-
-#[tokio::test]
-async fn un_seul_calcul_kdf_par_bind_quel_que_soit_le_cas() {
-    let (dir, _pool) = directory().await;
-    let (_, inactive) = create(&dir, Some(PW), false).await;
-    let (_, no_hash) = create(&dir, None, true).await;
-    let (_, known) = create(&dir, Some(PW), true).await;
-    let unknown = format!("absent-{}", Uuid::new_v4().simple());
-
-    for (label, name, password) in [
-        ("inconnu", &unknown, PW),
-        ("inactif", &inactive, PW),
-        ("sans hash", &no_hash, PW),
-        ("mauvais mot de passe", &known, "faux"),
-    ] {
-        let before = dir.kdf().stats();
-        let user = dir.verify_bind(name, password).await.unwrap();
-        let after = dir.kdf().stats();
-        assert!(user.is_none(), "{label}");
-        assert_eq!(after.verifications - before.verifications, 1, "{label}");
-        assert_eq!(after.hashes, before.hashes, "{label} : aucun hachage");
-    }
-    dir.audit_sink().shutdown().await;
 }
 
 #[tokio::test]

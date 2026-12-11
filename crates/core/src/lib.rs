@@ -7,6 +7,7 @@
 
 pub mod actor;
 pub mod audit_sink;
+mod bind_policy;
 pub mod cache;
 pub mod directory;
 pub mod error;

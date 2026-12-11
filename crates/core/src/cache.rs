@@ -31,10 +31,10 @@
 //! [`Directory::verify_bind`] le lit sous le verrou lecture, le vérifie sur
 //! le pool du KDF, puis audite par l'écrivain asynchrone : aucun
 //! aller-retour PostgreSQL, et l'authentification survit à une panne de la
-//! base. Les règles de `pg::bind` sont reprises à l'identique : un seul
-//! calcul KDF quel que soit le cas, `active` testé après la vérification.
-//! Le re-hachage d'un hash hérité part en tâche de fond. Le hash ne sort
-//! ni par une lecture, ni par la [`CacheView`].
+//! base. La décision (un seul calcul KDF quel que soit le cas, `active`
+//! testé après la vérification) est celle de `bind_policy`, commune avec
+//! `pg::bind`. Le re-hachage d'un hash hérité part en tâche de fond. Le
+//! hash ne sort ni par une lecture, ni par la [`CacheView`].
 //!
 //! # Concurrence : écritures sans verrou, garde de version
 //!
@@ -119,6 +119,7 @@
 //! diverger de l'ordre SQL pour des noms mélangant les cas — les tests
 //! d'équivalence l'attraperaient immédiatement.
 
+use crate::bind_policy::{self, Credential, Verdict};
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
 use crate::filter::fold::fold;
@@ -1489,50 +1490,42 @@ impl Directory for CachedDirectory {
         })
     }
 
-    /// Bind servi depuis la RAM (voir l'en-tête du module) : mêmes issues
-    /// et même coût que `pg::bind`, sans aller-retour PostgreSQL. Chaque
-    /// tentative est auditée par l'écrivain asynchrone.
+    /// Bind servi depuis la RAM (voir l'en-tête du module) : la décision est
+    /// celle de [`crate::bind_policy`], comme pour `pg::bind` ; seule la
+    /// lecture du compte change (l'index, sans aller-retour PostgreSQL).
+    /// Chaque tentative est auditée par l'écrivain asynchrone.
     async fn verify_bind(
         &self,
         user_name: &str,
         password: &str,
     ) -> Result<Option<User>, DirectoryError> {
         let pg = &self.inner.pg;
-        // Mot de passe vide : refusé sans consulter de compte ni le KDF
-        // (RFC 4513 §5.1.2), comme `pg::bind`.
-        if password.is_empty() {
-            pg.audit_bind(user_name, false, None).await?;
-            return Ok(None);
-        }
-        let account = {
+        let verdict = bind_policy::decide(pg.kdf(), password, async || {
+            // Verrou relâché avant le KDF : il ne couvre que cette lecture.
             let state = self.inner.state.read().await;
-            state
+            Ok(state
                 .uid_index
                 .get(&fold(user_name))
                 .and_then(|id| state.users.get(id))
-                .map(|c| (c.user.id, c.user.active, c.password_hash.clone()))
+                .map(|c| Credential {
+                    id: c.user.id,
+                    active: c.user.active,
+                    hash: c.password_hash.clone(),
+                }))
+        })
+        .await?;
+        let (user, resource_id) = match verdict {
+            Verdict::Rejected { target } => (None, target),
+            Verdict::Accepted { id, rehash_from } => {
+                if let Some(old) = rehash_from {
+                    self.spawn_rehash(id, old, password);
+                }
+                // Supprimé pendant la vérification : échec.
+                (self.inner.state.read().await.user_with_groups(id), Some(id))
+            }
         };
-        let stored = account.as_ref().and_then(|(_, _, hash)| hash.as_deref());
-        // TOUJOURS un calcul : compte inconnu ou sans hash => vérification
-        // factice aux paramètres courants.
-        let verdict = pg.kdf().verify(stored, password).await;
-        let Some((id, active, hash)) = account else {
-            pg.audit_bind(user_name, false, None).await?;
-            return Ok(None);
-        };
-        // `active` APRÈS la vérification : même coût pour un compte inactif.
-        if !(verdict.ok && active) {
-            pg.audit_bind(user_name, false, Some(id)).await?;
-            return Ok(None);
-        }
-        if verdict.needs_rehash
-            && let Some(old) = hash
-        {
-            self.spawn_rehash(id, old, password);
-        }
-        // Supprimé pendant la vérification : échec.
-        let user = self.inner.state.read().await.user_with_groups(id);
-        pg.audit_bind(user_name, user.is_some(), Some(id)).await?;
+        pg.audit_bind(user_name, user.is_some(), resource_id)
+            .await?;
         Ok(user)
     }
 

@@ -1,14 +1,14 @@
-//! Bind LDAP (M4) : vérification du mot de passe SANS divulgation (toutes
-//! les issues — utilisateur inconnu, compte inactif, hash absent, mot de
-//! passe erroné — renvoient le même résultat, AU MÊME COÛT). L'audit de la
-//! tentative (M6) part par l'écrivain asynchrone (`audit::audit_bind`).
+//! Bind LDAP (M4) côté PostgreSQL : l'adapter lit le compte, puis persiste
+//! le re-hachage et l'audit. La DÉCISION (mot de passe vide, un seul
+//! `kdf.verify`, `active` après, besoin de re-hachage) est celle de
+//! [`crate::bind_policy`], commune avec le bind servi depuis la RAM. L'audit
+//! de la tentative (M6) part par l'écrivain asynchrone
+//! (`audit::audit_bind`).
 //!
-//! A2 : exactement UN `kdf.verify` par bind, quel que soit le cas — hash
-//! factice si le compte est inconnu ou sans hash — et `active` testé APRÈS
-//! la vérification : ni la latence ni le résultat ne révèlent l'existence
-//! ou l'état du compte. Un bind réussi sur un hash hérité (`{SSHA}`, …) ou
-//! à d'anciens paramètres re-hache le mot de passe en argon2id (au mieux).
+//! Un bind réussi sur un hash hérité (`{SSHA}`, …) ou à d'anciens
+//! paramètres re-hache le mot de passe en argon2id (au mieux).
 
+use crate::bind_policy::{self, Credential, Verdict};
 use crate::directory::Directory;
 use crate::error::DirectoryError;
 use crate::model::User;
@@ -19,23 +19,9 @@ use super::PgDirectory;
 use super::write::notify;
 
 impl PgDirectory {
-    /// Vérifie un simple bind SANS écrire l'audit : renvoie l'utilisateur
-    /// (`Some` si succès) et l'id visé quand il existe. Mêmes issues que
-    /// [`Directory::verify_bind`] (rien n'est divulgué au client) ;
-    /// l'audit interne, lui, sait qui a été visé.
-    pub(super) async fn check_bind(
-        &self,
-        user_name: &str,
-        password: &str,
-    ) -> Result<(Option<User>, Option<Uuid>), DirectoryError> {
-        // Mot de passe vide : refusé sans consultation de la base ni KDF
-        // (la vue LDAP le rejette en amont, RFC 4513 §5.1.2 : aucun compte
-        // n'est consulté, il n'y a donc rien à masquer).
-        if password.is_empty() {
-            return Ok((None, None));
-        }
-        // Une seule requête : utilisateur (insensible à la casse) + état +
-        // hash.
+    /// Lit le compte visé : une seule requête, utilisateur (insensible à
+    /// la casse) + état + hash.
+    async fn credential(&self, user_name: &str) -> Result<Option<Credential>, DirectoryError> {
         let row = sqlx::query(
             "SELECT id, active, password_hash FROM users \
              WHERE lower(user_name) = lower($1)",
@@ -43,31 +29,11 @@ impl PgDirectory {
         .bind(user_name)
         .fetch_optional(&self.pool)
         .await?;
-        let (id, active, hash) = match &row {
-            Some(row) => (
-                Some(row.get::<Uuid, _>("id")),
-                row.get::<bool, _>("active"),
-                row.get::<Option<String>, _>("password_hash"),
-            ),
-            None => (None, false, None),
-        };
-        // TOUJOURS un calcul : compte inconnu ou sans hash => vérification
-        // factice aux paramètres courants (même coût qu'un vrai compte).
-        let verdict = self.kdf.verify(hash.as_deref(), password).await;
-        // `active` APRÈS la vérification : un compte inactif coûte autant
-        // qu'un compte actif.
-        let Some(id) = id else {
-            return Ok((None, None));
-        };
-        if !(verdict.ok && active) {
-            return Ok((None, Some(id)));
-        }
-        if verdict.needs_rehash
-            && let Some(old) = hash.as_deref()
-        {
-            self.rehash(id, old, password).await;
-        }
-        Ok((self.get_user(id).await?, Some(id)))
+        Ok(row.map(|row| Credential {
+            id: row.get("id"),
+            active: row.get("active"),
+            hash: row.get("password_hash"),
+        }))
     }
 
     /// Re-hachage au premier bind réussi (migration depuis un schéma
@@ -124,10 +90,20 @@ pub(super) async fn verify_bind(
     user_name: &str,
     password: &str,
 ) -> Result<Option<User>, DirectoryError> {
+    let verdict =
+        bind_policy::decide(&dir.kdf, password, async || dir.credential(user_name).await).await?;
+    let (user, resource_id) = match verdict {
+        Verdict::Rejected { target } => (None, target),
+        Verdict::Accepted { id, rehash_from } => {
+            if let Some(old) = rehash_from {
+                dir.rehash(id, &old, password).await;
+            }
+            (dir.get_user(id).await?, Some(id))
+        }
+    };
     // M6 : chaque tentative de bind (réussie OU échouée) est auditée.
     // L'actor est le userName tenté, le `detail` reste NULL : le mot de
     // passe n'y transite jamais, et l'échec ne divulgue rien non plus.
-    let (user, resource_id) = dir.check_bind(user_name, password).await?;
     dir.audit_bind(user_name, user.is_some(), resource_id)
         .await?;
     Ok(user)

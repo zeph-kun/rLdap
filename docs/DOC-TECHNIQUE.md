@@ -93,6 +93,7 @@ server ──► scim ──► core
 | `filter.rs`, `filter/{scim.pest,parser,compile,eval}.rs` | grammaire, AST, SQL, évaluation RAM |
 | `patch.rs` | sémantique PATCH pure (partagée par tous les adapters) |
 | `kdf.rs`, `kdf/schemes.rs` | argon2id, schémas hérités, pool de calcul borné |
+| `bind_policy.rs` | décision du bind, une seule fois pour les deux adapters : mot de passe vide refusé, un seul calcul KDF quel que soit le cas, `active` testé après, besoin de re-hachage. L'adapter lit le compte, puis persiste le re-hachage et l'audit |
 | `pg/{mod,rows,write,patch,bind,audit,sync}.rs` | adapter PostgreSQL `PgDirectory` |
 | `audit_sink.rs` | écrivain asynchrone tamponné de l'audit des binds |
 | `cache.rs` | `CachedDirectory` : index RAM, garde de version, NOTIFY, resync |
@@ -258,7 +259,7 @@ DELETE FROM directory_purge_horizon;
 
 ### Bind servi depuis la RAM
 
-`verify_bind` lit le hash sous verrou lecture, vérifie sur le pool KDF, audite par le sink asynchrone : **zéro aller-retour PostgreSQL**. L'authentification survit à une base injoignable (testé avec pool fermé). Règles identiques à `pg/bind.rs` (un seul calcul KDF quel que soit le cas ; `active` testé après). Le re-hachage d'un hash hérité part en tâche de fond.
+`verify_bind` lit le hash sous verrou lecture, vérifie sur le pool KDF, audite par le sink asynchrone : **zéro aller-retour PostgreSQL**. L'authentification survit à une base injoignable (testé avec pool fermé). La décision est celle de `bind_policy.rs`, la même que pour `pg/bind.rs` : seule la lecture du compte diffère (un seul calcul KDF quel que soit le cas ; `active` testé après). Le re-hachage d'un hash hérité part en tâche de fond.
 
 ### Filtrage SCIM en RAM
 

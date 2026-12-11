@@ -3,8 +3,8 @@
 //!
 //! - une écriture bloquée dans PostgreSQL ne retarde ni les lectures ni
 //!   les binds ;
-//! - le bind ne fait qu'un calcul KDF par tentative, quel que soit le cas,
-//!   et survit à une base fermée ;
+//! - le bind lit le compte dans l'index et survit à une base fermée (la
+//!   décision est testée dans `bind_policy`) ;
 //! - un hash hérité est re-haché en tâche de fond, l'index suit ;
 //! - le resync incrémental rattrape les écritures d'une autre instance,
 //!   et un filigrane expiré bascule sur un snapshot complet ;
@@ -216,9 +216,9 @@ async fn cached_with_kdf(pool: &PgPool) -> (CachedDirectory, Kdf) {
 }
 
 #[tokio::test]
-async fn le_bind_ram_fait_un_calcul_kdf_par_tentative_et_survit_a_une_base_fermee() {
+async fn le_bind_ram_lit_l_index_et_survit_a_une_base_fermee() {
     let pool = pool().await;
-    let (cache, kdf) = cached_with_kdf(&pool).await;
+    let (cache, _kdf) = cached_with_kdf(&pool).await;
     let (inactive, no_hash, known) = (unique("ram-off"), unique("ram-nohash"), unique("ram-ok"));
     cache
         .create_user(user_input(&inactive, Some(PW), false))
@@ -234,6 +234,9 @@ async fn le_bind_ram_fait_un_calcul_kdf_par_tentative_et_survit_a_une_base_ferme
         .unwrap();
     let unknown = unique("ram-absent");
 
+    // La décision elle-même (un calcul KDF par tentative, `active` après,
+    // mot de passe vide) est testée dans `bind_policy` ; ici, la lecture du
+    // compte dans l'index.
     for (label, name, password, ok) in [
         ("inconnu", unknown.as_str(), PW, false),
         ("inactif", inactive.as_str(), PW, false),
@@ -242,18 +245,8 @@ async fn le_bind_ram_fait_un_calcul_kdf_par_tentative_et_survit_a_une_base_ferme
         ("vide", known.as_str(), "", false),
         ("casse différente", &known.to_uppercase(), PW, true),
     ] {
-        let before = kdf.stats();
         let user = cache.verify_bind(name, password).await.unwrap();
-        let after = kdf.stats();
         assert_eq!(user.is_some(), ok, "{label}");
-        // Mot de passe vide : refusé sans KDF (RFC 4513 §5.1.2).
-        let expected = u64::from(!password.is_empty());
-        assert_eq!(
-            after.verifications - before.verifications,
-            expected,
-            "{label}"
-        );
-        assert_eq!(after.hashes, before.hashes, "{label} : aucun hachage");
     }
 
     // Base fermée pour ce cache : le bind et les lectures continuent.
