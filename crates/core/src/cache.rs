@@ -121,6 +121,7 @@
 
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
+use crate::filter::fold::fold;
 use crate::filter::{AttrPath, ScimFilter, ScimValue, eval};
 use crate::model::{
     Group, GroupInput, GroupRef, MemberRef, PatchOp, PosixAccount, User, UserInput,
@@ -423,15 +424,11 @@ impl State {
                 let id = Uuid::parse_str(v).ok()?;
                 Some(HashSet::from([id]))
             }
-            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "username", None) => Some(
-                self.uid_index
-                    .get(&v.to_lowercase())
-                    .copied()
-                    .into_iter()
-                    .collect(),
-            ),
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "username", None) => {
+                Some(self.uid_index.get(&fold(v)).copied().into_iter().collect())
+            }
             ScimFilter::Sw(p, ScimValue::Str(v)) if is_plain(p, "username", None) => {
-                Some(prefix_range(&self.uid_index, &v.to_lowercase()).collect())
+                Some(prefix_range(&self.uid_index, &fold(v)).collect())
             }
             ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "groups", Some("value")) => {
                 let gid = Uuid::parse_str(v).ok()?;
@@ -492,13 +489,13 @@ impl State {
             }
             ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "displayname", None) => Some(
                 self.group_lower_index
-                    .get(&v.to_lowercase())
+                    .get(&fold(v))
                     .copied()
                     .into_iter()
                     .collect(),
             ),
             ScimFilter::Sw(p, ScimValue::Str(v)) if is_plain(p, "displayname", None) => {
-                Some(prefix_range(&self.group_lower_index, &v.to_lowercase()).collect())
+                Some(prefix_range(&self.group_lower_index, &fold(v)).collect())
             }
             ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "members", Some("value")) => {
                 let uid = Uuid::parse_str(v).ok()?;
@@ -561,8 +558,7 @@ impl State {
         if let Some(manager) = manager_of(&user) {
             self.reports.entry(manager).or_default().insert(user.id);
         }
-        self.uid_index
-            .insert(user.user_name.to_lowercase(), user.id);
+        self.uid_index.insert(fold(&user.user_name), user.id);
         self.user_order.insert(user.user_name.clone(), user.id);
         user.groups = Vec::new();
         self.users.insert(
@@ -642,7 +638,7 @@ impl State {
         if let Some(cached) = self.users.remove(&id) {
             self.drop_report(manager_of(&cached.user), id);
             let name = cached.user.user_name.clone();
-            self.uid_index.remove(&name.to_lowercase());
+            self.uid_index.remove(&fold(&name));
             self.user_order.remove(&name);
         }
         if let Some(gids) = self.memberships.remove(&id) {
@@ -656,7 +652,7 @@ impl State {
 
     /// Retire les clés d'index d'un ancien `userName` après renommage.
     fn drop_user_name(&mut self, old: &str) {
-        self.uid_index.remove(&old.to_lowercase());
+        self.uid_index.remove(&fold(old));
         self.user_order.remove(old);
     }
 
@@ -693,7 +689,7 @@ impl State {
         self.group_order
             .insert(group.display_name.clone(), group.id);
         self.group_lower_index
-            .insert(group.display_name.to_lowercase(), group.id);
+            .insert(fold(&group.display_name), group.id);
         self.groups.insert(group.id, CachedGroup { group, gid });
     }
 
@@ -743,13 +739,12 @@ impl State {
         if old.as_ref().map(|s| s.display_name.as_str()) != Some(group.display_name.as_str()) {
             if let Some(s) = &old {
                 self.group_order.remove(&s.display_name);
-                self.group_lower_index
-                    .remove(&s.display_name.to_lowercase());
+                self.group_lower_index.remove(&fold(&s.display_name));
             }
             self.group_order
                 .insert(group.display_name.clone(), group.id);
             self.group_lower_index
-                .insert(group.display_name.to_lowercase(), group.id);
+                .insert(fold(&group.display_name), group.id);
         }
         self.groups.insert(group.id, CachedGroup { group, gid });
     }
@@ -771,8 +766,7 @@ impl State {
                 self.remove_membership(*uid, id);
             }
             self.group_order.remove(&s.display_name);
-            self.group_lower_index
-                .remove(&s.display_name.to_lowercase());
+            self.group_lower_index.remove(&fold(&s.display_name));
         }
         self.groups.remove(&id);
     }
@@ -1426,7 +1420,7 @@ impl Directory for CachedDirectory {
     /// comme l'unicité en base.
     async fn get_user_by_user_name(&self, user_name: &str) -> Result<Option<User>, DirectoryError> {
         let state = self.inner.state.read().await;
-        let id = state.uid_index.get(&user_name.to_lowercase()).copied();
+        let id = state.uid_index.get(&fold(user_name)).copied();
         Ok(id.and_then(|id| state.user_with_groups(id)))
     }
 
@@ -1514,7 +1508,7 @@ impl Directory for CachedDirectory {
             let state = self.inner.state.read().await;
             state
                 .uid_index
-                .get(&user_name.to_lowercase())
+                .get(&fold(user_name))
                 .and_then(|id| state.users.get(id))
                 .map(|c| (c.user.id, c.user.active, c.password_hash.clone()))
         };

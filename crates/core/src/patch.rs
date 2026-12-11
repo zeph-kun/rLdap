@@ -26,6 +26,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::DirectoryError;
+use crate::filter::fold;
 use crate::filter::{AttrPath, ScimFilter, ScimValue};
 use crate::model::{Email, Name, PatchOp};
 
@@ -250,10 +251,10 @@ fn email_field(email: &Email, attr: &str) -> Option<ScimValue> {
 }
 
 /// `eq` sur les attributs `caseIgnore` (RFC 7643 §2.2) : chaînes comparées
-/// sans la casse.
+/// sans la casse, avec la règle de [`fold`] (la même que la lecture).
 fn scim_eq(a: &ScimValue, b: &ScimValue) -> bool {
     match (a, b) {
-        (ScimValue::Str(x), ScimValue::Str(y)) => x.eq_ignore_ascii_case(y),
+        (ScimValue::Str(x), ScimValue::Str(y)) => fold::ci_eq(x, y),
         (ScimValue::Bool(x), ScimValue::Bool(y)) => x == y,
         (ScimValue::Number(x), ScimValue::Number(y)) => x == y,
         _ => false,
@@ -262,14 +263,14 @@ fn scim_eq(a: &ScimValue, b: &ScimValue) -> bool {
 
 fn scim_co(a: &ScimValue, b: &ScimValue) -> bool {
     match (a, b) {
-        (ScimValue::Str(x), ScimValue::Str(y)) => x.to_lowercase().contains(&y.to_lowercase()),
+        (ScimValue::Str(x), ScimValue::Str(y)) => fold::ci_co(x, y),
         _ => false,
     }
 }
 
 fn scim_sw(a: &ScimValue, b: &ScimValue) -> bool {
     match (a, b) {
-        (ScimValue::Str(x), ScimValue::Str(y)) => x.to_lowercase().starts_with(&y.to_lowercase()),
+        (ScimValue::Str(x), ScimValue::Str(y)) => fold::ci_sw(x, y),
         _ => false,
     }
 }
@@ -305,11 +306,9 @@ fn eval_member_filter(member: Uuid, filter: &ScimFilter) -> Result<bool, Directo
         }
     };
     match filter {
-        ScimFilter::Eq(p, v) => compare(p, v, &|a, b| a.eq_ignore_ascii_case(b)),
-        ScimFilter::Co(p, v) => compare(p, v, &|a, b| a.to_lowercase().contains(&b.to_lowercase())),
-        ScimFilter::Sw(p, v) => compare(p, v, &|a, b| {
-            a.to_lowercase().starts_with(&b.to_lowercase())
-        }),
+        ScimFilter::Eq(p, v) => compare(p, v, &fold::ci_eq),
+        ScimFilter::Co(p, v) => compare(p, v, &fold::ci_co),
+        ScimFilter::Sw(p, v) => compare(p, v, &fold::ci_sw),
         ScimFilter::And(a, b) => {
             Ok(eval_member_filter(member, a)? && eval_member_filter(member, b)?)
         }
