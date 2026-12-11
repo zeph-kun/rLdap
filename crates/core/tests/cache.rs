@@ -31,18 +31,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_cache"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_cache";
 
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Verrou global du fichier (voir l'en-tête du module).
@@ -50,41 +41,8 @@ async fn locked() -> tokio::sync::MutexGuard<'static, ()> {
     SERIAL.lock().await
 }
 
-/// Installation une seule fois : base dédiée + migrations + séquences POSIX
-/// repositionnées (le seed insère des numéros fixes sans les consommer).
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_cache")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-
-        let pool = PgPool::connect(TEST_URL)
-            .await
-            .expect("connexion à ldap_scim_cache");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_cache");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-}
-
 async fn pool() -> PgPool {
-    setup().await;
-    PgPool::connect(TEST_URL)
-        .await
-        .expect("connexion à ldap_scim_cache")
+    ldap_scim_testkit::database(DATABASE).await
 }
 
 /// Cache chargé depuis la base (eager load) + pool nu pour les lectures

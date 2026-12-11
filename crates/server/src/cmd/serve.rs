@@ -24,15 +24,10 @@
 use super::CmdResult;
 use crate::config::Config;
 use crate::db;
-use crate::health::{AlwaysFresh, Readiness};
 use crate::http::serve_http;
-use crate::metrics::{HttpOptions, Metrics, http_app_with};
-use ldap_scim_core::audit_sink::{AuditSink, AuditSinkConfig};
+use crate::views::Views;
 use ldap_scim_core::directory::PgDirectory;
-use ldap_scim_core::kdf::Kdf;
-use ldap_scim_ldap::{
-    LdapConfig, LdapMetrics, TlsConfig, serve_tls_with_shutdown, serve_with_shutdown,
-};
+use ldap_scim_ldap::{LdapConfig, TlsConfig, serve_tls_with_shutdown, serve_with_shutdown};
 use sd_notify::NotifyState;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,59 +75,12 @@ pub async fn run() -> CmdResult {
         config.audit_retention_days,
     );
 
-    // Hook métriques (M6) partagé : la vue LDAP incrémente, /metrics lit.
-    let ldap_metrics = Arc::new(LdapMetrics::new());
+    // Les deux vues autour d'UN annuaire en RAM, câblées comme les
+    // harnais de test les câblent (`views.rs`).
+    let views = Views::assemble(&pool, &config).await?;
 
-    // Index en RAM (comme OpenDJ) : les lectures des deux vues sont servies
-    // depuis les index B-tree/HashMap du CachedDirectory ; PostgreSQL reste
-    // la source de vérité, chaque écriture y passe (write-through). Le clone
-    // PARTAGE l'état : une écriture SCIM est visible immédiatement côté LDAP.
-    // Cohérent par construction tant que tout passe par ce processus.
-    //
-    // A2 : KDF des mots de passe sur pool bloquant borné (paramètres
-    // PASSWORD_ARGON2_* validés par Config::validate) ; audit des binds par
-    // l'écrivain asynchrone, dont on garde un handle pour le vider à
-    // l'arrêt.
-    let kdf = Kdf::new(config.kdf_params())?;
-    tracing::info!(params = ?kdf.params(), "KDF des mots de passe : argon2id");
-    let audit = AuditSink::new(pool.clone(), AuditSinkConfig::default());
-    let metrics =
-        Arc::new(Metrics::new(Arc::clone(&ldap_metrics)).with_core(kdf.clone(), audit.clone()));
-    let directory = ldap_scim_core::cache::CachedDirectory::load(PgDirectory::with_parts(
-        pool.clone(),
-        kdf,
-        audit.clone(),
-    ))
-    .await?;
-    tracing::info!("directory cache loaded");
-    metrics.attach_cache(directory.clone());
-    metrics.attach_pool(pool.clone());
-
-    // A2 (sync multi-instances) : écoute ldap_scim_cache — une écriture
-    // commitée par une AUTRE instance met à jour notre index en temps
-    // réel (~1–6 ms mesurés). Le handle vit aussi longtemps que le
-    // processus : LISTEN d'abord, snapshot ensuite (aucun trou au
-    // branchement ; une instance démarrée en retard est resynchronisée
-    // par son eager load).
-    let cache_watch = directory.watch(pool.clone()).await?;
-
-    // Vue SCIM (HTTP) + /metrics + /healthz + /readyz (endpoints
-    // d'infrastructure, sans Bearer : voir metrics.rs). A4 : servie par
-    // serve_http, qui accepte un canal d'arrêt pour le drain gracieux.
-    // Readiness : PostgreSQL (SELECT 1 < 1 s) ; la fraîcheur du cache est
-    // un seam — AlwaysFresh tant que le cache n'expose pas son âge de
-    // synchro.
-    let options = HttpOptions {
-        limits: config.scim_http.clone(),
-        readiness: Readiness::postgres(pool.clone()).with_freshness(AlwaysFresh),
-        named_tokens: config.named_tokens()?,
-    };
-    let scim_app = http_app_with(
-        directory.clone(),
-        &config.scim_bearer_token,
-        Arc::clone(&metrics),
-        options,
-    );
+    // Vue SCIM (HTTP) : A4, servie par serve_http, qui accepte un canal
+    // d'arrêt pour le drain gracieux.
     let scim_listener = tokio::net::TcpListener::bind(&config.scim_bind).await?;
     let scim_addr = scim_listener.local_addr()?;
     tracing::info!(
@@ -142,34 +90,12 @@ pub async fn run() -> CmdResult {
         "SCIM view listening on {scim_addr}"
     );
     let (drain_scim, drain_rx) = watch::channel(false);
-    let mut scim = tokio::spawn(serve_http(scim_listener, scim_app, drain_rx));
+    let mut scim = tokio::spawn(serve_http(scim_listener, views.scim.clone(), drain_rx));
 
-    // Vue LDAP (TCP, D2 : compte de service readonly exigé). A4 : le
-    // handle permet de refermer proprement les listeners à l'arrêt.
-    let ldap_config = LdapConfig {
-        bind: config
-            .ldap_bind
-            .parse()
-            .map_err(|e| format!("LDAP_BIND invalide ({}) : {e}", config.ldap_bind))?,
-        base_dn: config.ldap_base_dn.clone(),
-        readonly_dn: config.ldap_readonly_dn.clone(),
-        readonly_password: config.ldap_readonly_password.clone(),
-        // A3 : lockout du bind (LDAP_BIND_LOCKOUT_*), validés au démarrage.
-        bind_lockout_max: config.ldap_bind_lockout_max,
-        bind_lockout_window_secs: config.ldap_bind_lockout_window_secs,
-        bind_lockout_seconds: config.ldap_bind_lockout_seconds,
-        metrics: Some(Arc::clone(&ldap_metrics)),
-        // P1/P2 : palier global du verrouillage, plafonds de session.
-        bind_lockout_max_global: config.ldap_bind_lockout_max_global,
-        max_connections: config.ldap_max_connections,
-        idle_timeout_secs: config.ldap_idle_timeout_secs,
-        tls_handshake_timeout_secs: config.ldap_tls_handshake_timeout_secs,
-        write_timeout_secs: config.ldap_write_timeout_secs,
-        max_inflight: config.ldap_max_inflight,
-        max_search_secs: config.ldap_max_search_secs,
-        ..LdapConfig::default()
-    };
-    let ldap = serve_with_shutdown(Arc::new(directory.clone()), ldap_config.clone()).await?;
+    // Vue LDAP (TCP). A4 : le handle permet de refermer proprement les
+    // listeners à l'arrêt.
+    let ldap_config = views.ldap.clone();
+    let ldap = serve_with_shutdown(Arc::new(views.directory.clone()), ldap_config.clone()).await?;
     tracing::info!("LDAP view listening on {}", ldap.addr());
 
     // Vue LDAPS (D5 : TLS natif dès la connexion), uniquement si le
@@ -191,7 +117,7 @@ pub async fn run() -> CmdResult {
             .parse()
             .map_err(|e| format!("LDAP_TLS_BIND invalide ({}) : {e}", config.ldap_tls_bind))?;
         let server = serve_tls_with_shutdown(
-            Arc::new(directory.clone()),
+            Arc::new(views.directory.clone()),
             LdapConfig {
                 bind,
                 tls: Some(tls),
@@ -245,16 +171,16 @@ pub async fn run() -> CmdResult {
     // Une base injoignable ne retient pas l'arrêt au-delà de la deadline,
     // mais les lignes abandonnées sont comptées et journalisées : jamais
     // de perte silencieuse.
-    match tokio::time::timeout(AUDIT_DRAIN_DEADLINE, audit.shutdown()).await {
-        Ok(()) => tracing::info!(stats = ?audit.stats(), "audit : file vidée"),
+    match tokio::time::timeout(AUDIT_DRAIN_DEADLINE, views.audit.shutdown()).await {
+        Ok(()) => tracing::info!(stats = ?views.audit.stats(), "audit : file vidée"),
         Err(_) => tracing::error!(
-            lost = audit.stats().pending(),
+            lost = views.audit.stats().pending(),
             "audit : PostgreSQL injoignable, lignes d'audit non écrites à l'arrêt"
         ),
     }
     // L'écouteur NOTIFY s'arrête avant le pool (sinon il signale à tort une
     // interruption) ; 1 s au plus, pour rester sous `TimeoutStopSec=20`.
-    let _ = tokio::time::timeout(Duration::from_secs(1), cache_watch.stop()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), views.cache_watch.stop()).await;
     pool.close().await;
     tracing::info!("arrêt propre (code 0)");
     Ok(())

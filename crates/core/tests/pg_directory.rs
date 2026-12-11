@@ -10,16 +10,9 @@ use ldap_scim_core::model::{Email, EnterpriseUser, GroupRef, Name};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DATABASE_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-
+/// Base de dev seedée, lue seulement.
 async fn pool() -> PgPool {
-    PgPool::connect(DATABASE_URL)
-        .await
-        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)")
+    ldap_scim_testkit::dev_pool().await
 }
 
 async fn count_users(pool: &PgPool) -> i64 {

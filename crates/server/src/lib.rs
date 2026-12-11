@@ -19,3 +19,4 @@ pub mod import;
 pub mod ldif;
 pub mod metrics;
 pub mod process_metrics;
+pub mod views;

@@ -6,7 +6,8 @@
 
 use ldap_scim_core::directory::{Directory, PgDirectory};
 use ldap_scim_core::model::UserInput;
-use sqlx::{Connection, PgConnection, PgPool, Row};
+use ldap_scim_testkit::fresh_url as fresh_database;
+use sqlx::{PgPool, Row};
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ldap_scim_server");
@@ -14,29 +15,6 @@ const BIN: &str = env!("CARGO_BIN_EXE_ldap_scim_server");
 /// `kdf.rs`).
 const PW: &str = "Mïgration-42!";
 const SSHA: &str = "{SSHA}1mcrTIeiooqjJJnSYqjw68wxNeOFnhYw";
-
-fn url(db: &str) -> String {
-    format!(
-        "postgresql://ldap_scim:ldap_scim@{}/{db}",
-        env!("LDAP_SCIM_TEST_PG")
-    )
-}
-
-async fn fresh_database(name: &str) -> String {
-    let mut admin = PgConnection::connect(&url("postgres"))
-        .await
-        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG");
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    admin.close().await.unwrap();
-    url(name)
-}
 
 /// Lance `import-ldif` (environnement vidé hors `PATH`), rend le code de
 /// sortie et la sortie standard. `database` : `None` pour ne rien donner.

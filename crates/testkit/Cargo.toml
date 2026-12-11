@@ -1,0 +1,11 @@
+[package]
+name = "ldap_scim_testkit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Support des tests d'intégration : bases PostgreSQL dédiées (dev-dependency uniquement)."
+
+[dependencies]
+sqlx = { workspace = true }
+tokio = { workspace = true }

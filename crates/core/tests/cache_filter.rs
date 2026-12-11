@@ -21,40 +21,9 @@ use rand::{Rng, SeedableRng};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_cache_filter"
-);
-
 /// Base recréée à chaque exécution : un seul test dans ce fichier.
 async fn fresh_pool() -> PgPool {
-    let admin = PgPool::connect(DEV_URL)
-        .await
-        .expect("PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)");
-    sqlx::query("DROP DATABASE IF EXISTS ldap_scim_cache_filter WITH (FORCE)")
-        .execute(&admin)
-        .await
-        .unwrap();
-    sqlx::query("CREATE DATABASE ldap_scim_cache_filter")
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-    let pool = PgPool::connect(TEST_URL).await.unwrap();
-    sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
-    for sql in [
-        "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-        "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-    ] {
-        let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-    }
-    pool
+    ldap_scim_testkit::fresh_database("ldap_scim_cache_filter").await
 }
 
 const STEMS: &[&str] = &[

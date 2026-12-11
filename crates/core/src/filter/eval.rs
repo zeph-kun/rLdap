@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::error::DirectoryError;
 use crate::model::{Email, Group, User};
 
-use super::{AttrPath, ScimFilter, ScimValue};
+use super::{AttrPath, ScimFilter, ScimValue, fold};
 
 fn invalid(msg: &str) -> DirectoryError {
     DirectoryError::Invalid(msg.to_string())
@@ -48,18 +48,11 @@ impl FVal {
                 let ScimValue::Str(s) = value else {
                     return Err(invalid(&format!("valeur chaîne attendue pour {label}")));
                 };
-                // `lower()` de PostgreSQL abaisse aussi l'hors-ASCII
-                // (`É` → `é`) : même repli que `co` et `sw`.
+                // Même repli que le SQL (`lower()`), défini dans `fold`.
                 Ok(match op {
-                    FOp::Eq => field
-                        .as_deref()
-                        .is_some_and(|f| f.to_lowercase() == s.to_lowercase()),
-                    FOp::Co => field
-                        .as_deref()
-                        .is_some_and(|f| f.to_lowercase().contains(&s.to_lowercase())),
-                    FOp::Sw => field
-                        .as_deref()
-                        .is_some_and(|f| f.to_lowercase().starts_with(&s.to_lowercase())),
+                    FOp::Eq => field.as_deref().is_some_and(|f| fold::ci_eq(f, s)),
+                    FOp::Co => field.as_deref().is_some_and(|f| fold::ci_co(f, s)),
+                    FOp::Sw => field.as_deref().is_some_and(|f| fold::ci_sw(f, s)),
                 })
             }
             FVal::ExactText(field) => {

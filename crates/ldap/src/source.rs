@@ -13,9 +13,10 @@
 //!   (concurrence, abandon, plafonds, arrêt). Elle ne sert aucune entrée
 //!   mais retient ou fait paniquer une recherche, sans PostgreSQL.
 
+use crate::catalog::Kind;
 use crate::entry::LdapEntry;
 use crate::filter::PreparedFilter;
-use crate::index::{Cursor, Kind};
+use crate::index::Cursor;
 use std::sync::Arc;
 
 #[async_trait::async_trait]

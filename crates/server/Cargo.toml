@@ -49,6 +49,8 @@ mimalloc = { version = "0.1", optional = true, default-features = false }
 libc = "0.2"
 
 [dev-dependencies]
+# Bases PostgreSQL dédiées des tests d'intégration.
+ldap_scim_testkit = { workspace = true }
 # Exploitation : corps de requête qui n'arrive jamais (tests de délestage
 # et de timeout).
 http-body = "1"

@@ -3,8 +3,8 @@
 //!
 //! - une écriture bloquée dans PostgreSQL ne retarde ni les lectures ni
 //!   les binds ;
-//! - le bind ne fait qu'un calcul KDF par tentative, quel que soit le cas,
-//!   et survit à une base fermée ;
+//! - le bind lit le compte dans l'index et survit à une base fermée (la
+//!   décision est testée dans `bind_policy`) ;
 //! - un hash hérité est re-haché en tâche de fond, l'index suit ;
 //! - le resync incrémental rattrape les écritures d'une autre instance,
 //!   et un filigrane expiré bascule sur un snapshot complet ;
@@ -28,47 +28,15 @@ const PW: &str = "Mïgration-42!";
 /// Empreinte `slappasswd` de [`PW`] (mêmes vecteurs que `kdf.rs`).
 const SSHA: &str = "{SSHA}1mcrTIeiooqjJJnSYqjw68wxNeOFnhYw";
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_cache_ram"
-);
-
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_cache_ram";
 
 async fn pool() -> PgPool {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL)
-            .await
-            .expect("PostgreSQL joignable sur LDAP_SCIM_TEST_PG");
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_cache_ram")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-        let pool = PgPool::connect(TEST_URL).await.unwrap();
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-    PgPoolOptions::new()
-        .acquire_timeout(Duration::from_secs(2))
-        .connect(TEST_URL)
-        .await
-        .unwrap()
+    ldap_scim_testkit::database_with(
+        DATABASE,
+        PgPoolOptions::new().acquire_timeout(Duration::from_secs(2)),
+    )
+    .await
 }
 
 /// KDF rapide et instrumenté (les paramètres de production coûtent
@@ -216,9 +184,9 @@ async fn cached_with_kdf(pool: &PgPool) -> (CachedDirectory, Kdf) {
 }
 
 #[tokio::test]
-async fn le_bind_ram_fait_un_calcul_kdf_par_tentative_et_survit_a_une_base_fermee() {
+async fn le_bind_ram_lit_l_index_et_survit_a_une_base_fermee() {
     let pool = pool().await;
-    let (cache, kdf) = cached_with_kdf(&pool).await;
+    let (cache, _kdf) = cached_with_kdf(&pool).await;
     let (inactive, no_hash, known) = (unique("ram-off"), unique("ram-nohash"), unique("ram-ok"));
     cache
         .create_user(user_input(&inactive, Some(PW), false))
@@ -234,6 +202,9 @@ async fn le_bind_ram_fait_un_calcul_kdf_par_tentative_et_survit_a_une_base_ferme
         .unwrap();
     let unknown = unique("ram-absent");
 
+    // La décision elle-même (un calcul KDF par tentative, `active` après,
+    // mot de passe vide) est testée dans `bind_policy` ; ici, la lecture du
+    // compte dans l'index.
     for (label, name, password, ok) in [
         ("inconnu", unknown.as_str(), PW, false),
         ("inactif", inactive.as_str(), PW, false),
@@ -242,18 +213,8 @@ async fn le_bind_ram_fait_un_calcul_kdf_par_tentative_et_survit_a_une_base_ferme
         ("vide", known.as_str(), "", false),
         ("casse différente", &known.to_uppercase(), PW, true),
     ] {
-        let before = kdf.stats();
         let user = cache.verify_bind(name, password).await.unwrap();
-        let after = kdf.stats();
         assert_eq!(user.is_some(), ok, "{label}");
-        // Mot de passe vide : refusé sans KDF (RFC 4513 §5.1.2).
-        let expected = u64::from(!password.is_empty());
-        assert_eq!(
-            after.verifications - before.verifications,
-            expected,
-            "{label}"
-        );
-        assert_eq!(after.hashes, before.hashes, "{label} : aucun hachage");
     }
 
     // Base fermée pour ce cache : le bind et les lectures continuent.

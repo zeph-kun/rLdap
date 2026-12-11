@@ -8,7 +8,9 @@ use ldap_scim_core::directory::{Directory, Page, PageReq};
 use ldap_scim_core::error::DirectoryError;
 use ldap_scim_core::memory::InMemoryDirectory;
 use ldap_scim_core::model::{Group, User, UserInput};
-use ldap_scim_ldap::{LdapConfig, LdapMetrics, ScriptedSource, TlsConfig, serve, serve_scripted};
+use ldap_scim_ldap::{
+    LdapConfig, LdapLimits, LdapMetrics, ScriptedSource, TlsConfig, serve, serve_scripted,
+};
 use ldap3_proto::LdapCodec;
 use ldap3_proto::proto::{
     LdapBindCred, LdapBindRequest, LdapDerefAliases, LdapFilter, LdapMsg, LdapOp, LdapResultCode,
@@ -101,6 +103,30 @@ async fn start(cfg: LdapConfig) -> (SocketAddr, Arc<FakeDir>) {
     (addr, dir)
 }
 
+/// La bibliothèque applique la règle du binaire : un plafond nul est refusé
+/// au démarrage, plus lu comme « sans plafond ».
+#[tokio::test]
+async fn un_plafond_nul_refuse_le_demarrage() {
+    for limits in [
+        LdapLimits {
+            max_connections: 0,
+            ..LdapLimits::default()
+        },
+        LdapLimits {
+            max_inflight: 0,
+            ..LdapLimits::default()
+        },
+    ] {
+        let dir = FakeDir::new().await;
+        let cfg = LdapConfig { limits, ..config() };
+        let err = match serve_scripted(dir.clone(), dir.source(), cfg).await {
+            Ok(_) => panic!("un plafond nul doit refuser le démarrage"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
 struct Client(Framed<TcpStream, LdapCodec>);
 
 impl Client {
@@ -181,7 +207,10 @@ const OK: LdapResultCode = LdapResultCode::Success;
 #[tokio::test]
 async fn le_verrouillage_confond_les_variantes_de_casse() {
     let cfg = LdapConfig {
-        bind_lockout_max: 3,
+        limits: LdapLimits {
+            bind_lockout_max: 3,
+            ..LdapLimits::default()
+        },
         ..config()
     };
     let (addr, _) = start(cfg).await;
@@ -245,7 +274,10 @@ async fn abandon_annule_l_operation_sans_reponse() {
 #[tokio::test]
 async fn au_plafond_d_operations_en_vol_la_session_cesse_de_lire() {
     let cfg = LdapConfig {
-        max_inflight: 1,
+        limits: LdapLimits {
+            max_inflight: 1,
+            ..LdapLimits::default()
+        },
         ..config()
     };
     let (addr, dir) = start(cfg).await;
@@ -263,7 +295,10 @@ async fn la_limite_de_temps_est_la_plus_petite_des_deux() {
     // (limite serveur, limite client) : chacune coupe à son tour.
     for (server, client) in [(1, 0), (60, 1)] {
         let cfg = LdapConfig {
-            max_search_secs: server,
+            limits: LdapLimits {
+                max_search_secs: server,
+                ..LdapLimits::default()
+            },
             ..config()
         };
         let (addr, _) = start(cfg).await;
@@ -284,7 +319,10 @@ async fn une_operation_qui_panique_ferme_la_session() {
 #[tokio::test]
 async fn inactivite_fermee_mais_pas_pendant_une_operation() {
     let cfg = LdapConfig {
-        idle_timeout_secs: 1,
+        limits: LdapLimits {
+            idle_timeout_secs: 1,
+            ..LdapLimits::default()
+        },
         ..config()
     };
     let (addr, dir) = start(cfg).await;
@@ -300,7 +338,10 @@ async fn inactivite_fermee_mais_pas_pendant_une_operation() {
 async fn au_dela_du_maximum_de_connexions_avis_busy() {
     let metrics = Arc::new(LdapMetrics::new());
     let cfg = LdapConfig {
-        max_connections: 1,
+        limits: LdapLimits {
+            max_connections: 1,
+            ..LdapLimits::default()
+        },
         metrics: Some(metrics.clone()),
         ..config()
     };
@@ -341,7 +382,10 @@ async fn un_handshake_tls_muet_est_coupe() {
             cert_path: cert_path.to_str().unwrap().into(),
             key_path: key_path.to_str().unwrap().into(),
         }),
-        tls_handshake_timeout_secs: 1,
+        limits: LdapLimits {
+            tls_handshake_timeout_secs: 1,
+            ..LdapLimits::default()
+        },
         ..config()
     };
     let fake = FakeDir::new().await;

@@ -18,56 +18,12 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_audit"
-);
-
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-/// Installation une seule fois : création de la base dédiée si absente
-/// (l'erreur « already exists » est ignorée volontairement), migrations,
-/// puis alignement des séquences POSIX (comme pg_crud.rs).
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_audit")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-
-        let pool = PgPool::connect(TEST_URL)
-            .await
-            .expect("connexion à ldap_scim_audit");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_audit");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-}
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_audit";
 
 /// Pool dédié au test appelant (chaque `#[tokio::test]` a son runtime).
 async fn pool() -> PgPool {
-    setup().await;
-    PgPool::connect(TEST_URL)
-        .await
-        .expect("connexion à ldap_scim_audit")
+    ldap_scim_testkit::database(DATABASE).await
 }
 
 // ---------------------------------------------------------------- helpers

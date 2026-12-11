@@ -1,6 +1,6 @@
 # ldap_scim
 
-Annuaire d'identités : une vue SCIM 2.0 (HTTP) et une vue LDAP v3 (TCP) sur un même Core PostgreSQL. Rust, workspace de 4 crates.
+Annuaire d'identités : une vue SCIM 2.0 (HTTP) et une vue LDAP v3 (TCP) sur un même Core PostgreSQL. Rust, workspace de 4 crates (plus `crates/testkit`, support des tests).
 
 ## Où chercher
 
@@ -16,6 +16,7 @@ Annuaire d'identités : une vue SCIM 2.0 (HTTP) et une vue LDAP v3 (TCP) sur un 
 - `crates/core` est le seul à toucher PostgreSQL et `audit_log`. `crates/scim` et `crates/ldap` traduisent leur protocole vers le Core, sans SQL ni hachage.
 - Les lectures sont servies par `CachedDirectory` (`core/src/cache.rs`), un index en RAM tenu en write-through. PostgreSQL reste la source de vérité.
 - `crates/server` est le binaire : config TOML/env, sous-commandes (`src/cmd/` : serve, migrate, healthcheck), métriques.
+- `src/views.rs` assemble les deux vues autour d'un `CachedDirectory` : `serve::run` et les tests d'intégration (`server/tests/common`) l'appellent. `crates/testkit` crée les bases de test (`database("ldap_scim_<nom>")`) : un test n'écrit pas sa propre mise en place.
 
 ## Commandes
 

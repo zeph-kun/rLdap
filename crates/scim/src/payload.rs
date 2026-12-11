@@ -365,6 +365,8 @@ impl PatchRequest {
     /// - `op` requis, dans {add, remove, replace} sans la casse ;
     /// - `path` parsé par `parse_path` → 400 `invalidPath` si mal formé ;
     /// - `value` requis pour add/replace ;
+    /// - `remove` d'un attribut nu avec une liste en `value` : voir
+    ///   [`removes_by_value`] ;
     /// - `Operations` non vide.
     pub(crate) fn into_patch_ops(self) -> Result<Vec<ldap_scim_core::PatchOp>, ScimError> {
         if self.operations.is_empty() {
@@ -372,7 +374,8 @@ impl PatchRequest {
                 "Operations is required and must not be empty.",
             ));
         }
-        self.operations
+        let ops: Vec<Vec<ldap_scim_core::PatchOp>> = self
+            .operations
             .into_iter()
             .map(|operation| {
                 let kind = operation
@@ -389,25 +392,80 @@ impl PatchRequest {
                     None => None,
                 };
                 match kind.as_deref() {
-                    Some("remove") => Ok(ldap_scim_core::PatchOp::Remove { path }),
-                    Some("add") => Ok(ldap_scim_core::PatchOp::Add {
+                    Some("remove") => match (path, operation.value) {
+                        (Some(path), Some(Json::Array(items)))
+                            if path.value_filter.is_none() && path.sub_attr.is_none() =>
+                        {
+                            removes_by_value(path, items)
+                        }
+                        (path, _) => Ok(vec![ldap_scim_core::PatchOp::Remove { path }]),
+                    },
+                    Some("add") => Ok(vec![ldap_scim_core::PatchOp::Add {
                         path,
                         value: operation.value.ok_or_else(|| {
                             ScimError::invalid_value("value is required for add.")
                         })?,
-                    }),
-                    Some("replace") => Ok(ldap_scim_core::PatchOp::Replace {
+                    }]),
+                    Some("replace") => Ok(vec![ldap_scim_core::PatchOp::Replace {
                         path,
                         value: operation.value.ok_or_else(|| {
                             ScimError::invalid_value("value is required for replace.")
                         })?,
-                    }),
+                    }]),
                     _ => Err(ScimError::invalid_value(format!(
                         "op must be one of add, remove, replace (case-insensitive), got {:?}.",
                         operation.op
                     ))),
                 }
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok(ops.into_iter().flatten().collect())
     }
+}
+
+/// `remove` d'un attribut multivalué nu, avec en `value` la liste des
+/// valeurs à retirer : `{"op":"Remove","path":"members","value":[{"value":id}]}`.
+/// C'est la forme qu'Entra ID envoie pour retirer un membre tant que le
+/// drapeau `aadOptscim062020` n'est pas posé. RFC 7644 §3.5.2.2 ne prévoit
+/// pas de `value` pour `remove` : lu à la lettre, le chemin nu viderait
+/// l'attribut, et un départ du groupe côté IdP en retirerait tous les
+/// membres. On retire donc chaque valeur listée, exactement comme
+/// `members[value eq "id"]` (absente : rien à retirer). Une liste vide ou
+/// un élément sans `value` textuel est refusé, jamais ramené à « tout
+/// retirer ».
+fn removes_by_value(
+    path: ldap_scim_core::AttrPath,
+    items: Vec<Json>,
+) -> Result<Vec<ldap_scim_core::PatchOp>, ScimError> {
+    use ldap_scim_core::{AttrPath, PatchOp, ScimFilter, ScimValue};
+    if items.is_empty() {
+        return Err(ScimError::invalid_value(
+            "value of remove must list the values to remove.",
+        ));
+    }
+    items
+        .iter()
+        .map(|item| {
+            let value = item.get("value").and_then(Json::as_str).ok_or_else(|| {
+                ScimError::invalid_value(
+                    "each value of remove must be an object with a string \"value\".",
+                )
+            })?;
+            let same_value = ScimFilter::Eq(
+                AttrPath {
+                    attr: "value".into(),
+                    sub_attr: None,
+                    value_filter: None,
+                },
+                ScimValue::Str(value.to_string()),
+            );
+            Ok(PatchOp::Remove {
+                path: Some(AttrPath {
+                    attr: path.attr.clone(),
+                    sub_attr: None,
+                    value_filter: Some(Box::new(same_value)),
+                }),
+            })
+        })
+        .collect()
 }

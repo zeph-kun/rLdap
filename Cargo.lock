@@ -1066,6 +1066,7 @@ dependencies = [
  "bcrypt",
  "chrono",
  "futures-util",
+ "ldap_scim_testkit",
  "pbkdf2",
  "pest",
  "pest_derive",
@@ -1096,9 +1097,11 @@ dependencies = [
  "ldap3_proto",
  "ldap_scim_core",
  "ldap_scim_ldap",
+ "ldap_scim_testkit",
  "rand 0.9.5",
  "rcgen",
  "rustls",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",
@@ -1139,6 +1142,7 @@ dependencies = [
  "ldap_scim_core",
  "ldap_scim_ldap",
  "ldap_scim_scim",
+ "ldap_scim_testkit",
  "libc",
  "mimalloc",
  "sd-notify",
@@ -1151,6 +1155,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "ldap_scim_testkit"
+version = "0.1.0"
+dependencies = [
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]

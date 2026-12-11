@@ -17,23 +17,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_a1"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_a1";
 /// Base du seul scan générique : il exige un annuaire qu'aucun autre test
 /// ne modifie pendant l'énumération (pagination par offset).
-const SCAN_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_scan"
-);
+const SCAN_DATABASE: &str = "ldap_scim_scan";
 const BASE: &str = "dc=example,dc=org";
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const SUBSCHEMA: &str = "cn=Subschema,dc=example,dc=org";
@@ -42,36 +30,8 @@ const RO_PW: &str = "ro-secret-pw";
 /// OID du contrôle Simple Paged Results (RFC 2696).
 const OID_PAGED: &str = "1.2.840.113556.1.4.319";
 
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-/// Installation une seule fois : base dédiée créée si absente (l'erreur
-/// « already exists » est ignorée volontairement), migrations embarquées.
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_a1")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-        let pool = PgPool::connect(TEST_URL)
-            .await
-            .expect("connexion à ldap_scim_a1");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_a1");
-        pool.close().await;
-    })
-    .await;
-}
-
 async fn pool() -> PgPool {
-    setup().await;
-    PgPool::connect(TEST_URL)
-        .await
-        .expect("connexion à ldap_scim_a1")
+    ldap_scim_testkit::database(DATABASE).await
 }
 
 /// L'annuaire que reçoit la vue en production : `CachedDirectory`, dont
@@ -86,22 +46,7 @@ async fn cached(pool: PgPool) -> Arc<CachedDirectory> {
 }
 
 async fn scan_pool() -> PgPool {
-    setup().await;
-    let admin = PgPool::connect(DEV_URL)
-        .await
-        .expect("connexion à ldap_scim");
-    let _ = sqlx::query("CREATE DATABASE ldap_scim_scan")
-        .execute(&admin)
-        .await;
-    admin.close().await;
-    let pool = PgPool::connect(SCAN_URL)
-        .await
-        .expect("connexion à ldap_scim_scan");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrations sur ldap_scim_scan");
-    pool
+    ldap_scim_testkit::database(SCAN_DATABASE).await
 }
 
 fn unique(prefix: &str) -> String {

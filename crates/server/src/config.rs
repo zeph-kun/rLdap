@@ -16,6 +16,7 @@
 //! passe readonly => erreur de démarrage claire.
 
 use ldap_scim_core::kdf::{Kdf, KdfParams};
+use ldap_scim_ldap::LdapLimits;
 use serde::{Deserialize, Serialize};
 
 /// Erreur de configuration : message destiné à l'opérateur au démarrage.
@@ -418,12 +419,6 @@ pub struct Config {
     /// Limites HTTP de la vue SCIM (`SCIM_*` numériques), clés à plat.
     #[serde(flatten)]
     pub scim_http: ScimHttpConfig,
-    /// Nombre d'échecs de bind qui déclenchent le lockout (A3).
-    pub ldap_bind_lockout_max: u32,
-    /// Fenêtre glissante (secondes) dans laquelle les échecs comptent (A3).
-    pub ldap_bind_lockout_window_secs: u64,
-    /// Durée du lockout une fois déclenché, en secondes (A3).
-    pub ldap_bind_lockout_seconds: u64,
     /// Rétention du journal d'audit, en jours (A3, purge quotidienne).
     pub audit_retention_days: i64,
     /// KDF des mots de passe (A2) : mémoire argon2id en Kio (défaut
@@ -452,28 +447,11 @@ pub struct Config {
     /// défaut : format texte inchangé.
     #[serde(default)]
     pub log_json: bool,
-    /// P1 : échecs de bind tolérés pour un compte, toutes sources
-    /// confondues, avant verrouillage pour toutes les sources
-    /// (`LDAP_BIND_LOCKOUT_MAX_GLOBAL`, défaut 50 ; 0 = palier désactivé).
-    pub ldap_bind_lockout_max_global: u32,
-    /// P2 : connexions LDAP simultanées par listener
-    /// (`LDAP_MAX_CONNECTIONS`, défaut 10 000).
-    pub ldap_max_connections: usize,
-    /// P2 : inactivité tolérée d'une connexion LDAP, en secondes
-    /// (`LDAP_IDLE_TIMEOUT_SECS`, défaut 300 ; 0 = jamais fermée).
-    pub ldap_idle_timeout_secs: u64,
-    /// P2 : durée maximale du handshake LDAPS, en secondes
-    /// (`LDAP_TLS_HANDSHAKE_TIMEOUT_SECS`, défaut 10 ; 0 = sans limite).
-    pub ldap_tls_handshake_timeout_secs: u64,
-    /// P2 : durée maximale d'écriture d'un lot de réponses LDAP, en
-    /// secondes (`LDAP_WRITE_TIMEOUT_SECS`, défaut 30 ; 0 = sans limite).
-    pub ldap_write_timeout_secs: u64,
-    /// P2 / R3 : opérations LDAP en vol par connexion
-    /// (`LDAP_MAX_INFLIGHT`, défaut 64).
-    pub ldap_max_inflight: usize,
-    /// P2 : durée maximale d'une recherche LDAP, en secondes
-    /// (`LDAP_MAX_SEARCH_SECS`, défaut 60 ; 0 = seule la limite du client).
-    pub ldap_max_search_secs: u64,
+    /// Verrouillage du bind et plafonds de session LDAP (`LDAP_*`
+    /// numériques), clés TOML à plat : défauts, environnement et validation
+    /// vivent dans la crate `ldap`.
+    #[serde(flatten)]
+    pub ldap_limits: LdapLimits,
 }
 
 impl Default for Config {
@@ -490,9 +468,6 @@ impl Default for Config {
             scim_bearer_token: String::new(),
             scim_named_tokens: String::new(),
             scim_http: ScimHttpConfig::default(),
-            ldap_bind_lockout_max: 5,
-            ldap_bind_lockout_window_secs: 60,
-            ldap_bind_lockout_seconds: 300,
             audit_retention_days: 90,
             password_argon2_m_kib: KdfParams::default().m_kib,
             password_argon2_t: KdfParams::default().t,
@@ -503,13 +478,7 @@ impl Default for Config {
             log_level: None,
             log_json: false,
             config_errors: Vec::new(),
-            ldap_bind_lockout_max_global: 50,
-            ldap_max_connections: 10_000,
-            ldap_idle_timeout_secs: 300,
-            ldap_tls_handshake_timeout_secs: 10,
-            ldap_write_timeout_secs: 30,
-            ldap_max_inflight: 64,
-            ldap_max_search_secs: 60,
+            ldap_limits: LdapLimits::default(),
         }
     }
 }
@@ -554,6 +523,7 @@ impl Config {
         // Exploitation : pool PostgreSQL et limites HTTP SCIM.
         self.db.apply_env(&get, &mut self.config_errors);
         self.scim_http.apply_env(&get, &mut self.config_errors);
+        self.ldap_limits.apply_env(&get, &mut self.config_errors);
         if let Some(v) = get("LDAP_TLS_CERT") {
             self.ldap_tls_cert = Some(v);
         }
@@ -572,69 +542,8 @@ impl Config {
         // enregistrée ici et rejetée par `validate` au démarrage.
         set_num(
             &get,
-            "LDAP_BIND_LOCKOUT_MAX",
-            &mut self.ldap_bind_lockout_max,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
-            "LDAP_BIND_LOCKOUT_WINDOW_SECS",
-            &mut self.ldap_bind_lockout_window_secs,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
-            "LDAP_BIND_LOCKOUT_SECONDS",
-            &mut self.ldap_bind_lockout_seconds,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
             "AUDIT_RETENTION_DAYS",
             &mut self.audit_retention_days,
-            &mut self.config_errors,
-        );
-        // P1/P2 : verrouillage par palier et plafonds de session LDAP.
-        set_num(
-            &get,
-            "LDAP_BIND_LOCKOUT_MAX_GLOBAL",
-            &mut self.ldap_bind_lockout_max_global,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
-            "LDAP_MAX_CONNECTIONS",
-            &mut self.ldap_max_connections,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
-            "LDAP_IDLE_TIMEOUT_SECS",
-            &mut self.ldap_idle_timeout_secs,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
-            "LDAP_TLS_HANDSHAKE_TIMEOUT_SECS",
-            &mut self.ldap_tls_handshake_timeout_secs,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
-            "LDAP_WRITE_TIMEOUT_SECS",
-            &mut self.ldap_write_timeout_secs,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
-            "LDAP_MAX_INFLIGHT",
-            &mut self.ldap_max_inflight,
-            &mut self.config_errors,
-        );
-        set_num(
-            &get,
-            "LDAP_MAX_SEARCH_SECS",
-            &mut self.ldap_max_search_secs,
             &mut self.config_errors,
         );
         // A2 : paramètres du KDF des mots de passe.
@@ -815,14 +724,8 @@ impl Config {
             ));
         }
         // P2 : un plafond nul bloquerait toute connexion ou toute
-        // opération — c'est une erreur de configuration, pas un réglage.
-        if self.ldap_max_connections < 1 || self.ldap_max_inflight < 1 {
-            return Err(ConfigError(
-                "LDAP_MAX_CONNECTIONS et LDAP_MAX_INFLIGHT doivent valoir au \
-                 moins 1 (défauts : 10000 et 64)."
-                    .to_string(),
-            ));
-        }
+        // opération ; la règle est celle de la crate `ldap`.
+        self.ldap_limits.validate().map_err(ConfigError)?;
         match (&self.ldap_tls_cert, &self.ldap_tls_key) {
             (Some(_), None) => {
                 return Err(ConfigError(
@@ -1045,13 +948,16 @@ mod tests {
     #[test]
     fn lockout_et_retention_ont_les_defauts_du_contrat() {
         let config = Config::default();
-        assert_eq!(config.ldap_bind_lockout_max, 5, "LDAP_BIND_LOCKOUT_MAX");
         assert_eq!(
-            config.ldap_bind_lockout_window_secs, 60,
+            config.ldap_limits.bind_lockout_max, 5,
+            "LDAP_BIND_LOCKOUT_MAX"
+        );
+        assert_eq!(
+            config.ldap_limits.bind_lockout_window_secs, 60,
             "LDAP_BIND_LOCKOUT_WINDOW_SECS"
         );
         assert_eq!(
-            config.ldap_bind_lockout_seconds, 300,
+            config.ldap_limits.bind_lockout_seconds, 300,
             "LDAP_BIND_LOCKOUT_SECONDS"
         );
         assert_eq!(config.audit_retention_days, 90, "AUDIT_RETENTION_DAYS");
@@ -1070,9 +976,9 @@ mod tests {
         .into_iter()
         .collect();
         config.apply_env_overrides(|k| env.get(k).cloned());
-        assert_eq!(config.ldap_bind_lockout_max, 3);
-        assert_eq!(config.ldap_bind_lockout_window_secs, 120);
-        assert_eq!(config.ldap_bind_lockout_seconds, 600);
+        assert_eq!(config.ldap_limits.bind_lockout_max, 3);
+        assert_eq!(config.ldap_limits.bind_lockout_window_secs, 120);
+        assert_eq!(config.ldap_limits.bind_lockout_seconds, 600);
         assert_eq!(config.audit_retention_days, 30);
         config.validate().unwrap();
     }
@@ -1203,13 +1109,13 @@ mod tests {
     #[test]
     fn plafonds_ldap_ont_les_defauts_du_contrat() {
         let config = Config::default();
-        assert_eq!(config.ldap_bind_lockout_max_global, 50);
-        assert_eq!(config.ldap_max_connections, 10_000);
-        assert_eq!(config.ldap_idle_timeout_secs, 300);
-        assert_eq!(config.ldap_tls_handshake_timeout_secs, 10);
-        assert_eq!(config.ldap_write_timeout_secs, 30);
-        assert_eq!(config.ldap_max_inflight, 64);
-        assert_eq!(config.ldap_max_search_secs, 60);
+        assert_eq!(config.ldap_limits.bind_lockout_max_global, 50);
+        assert_eq!(config.ldap_limits.max_connections, 10_000);
+        assert_eq!(config.ldap_limits.idle_timeout_secs, 300);
+        assert_eq!(config.ldap_limits.tls_handshake_timeout_secs, 10);
+        assert_eq!(config.ldap_limits.write_timeout_secs, 30);
+        assert_eq!(config.ldap_limits.max_inflight, 64);
+        assert_eq!(config.ldap_limits.max_search_secs, 60);
     }
 
     #[test]
@@ -1228,13 +1134,25 @@ mod tests {
         .collect();
         config.apply_env_overrides(|k| env.get(k).cloned());
         config.validate().unwrap();
-        assert_eq!(config.ldap_bind_lockout_max_global, 20);
-        assert_eq!(config.ldap_max_connections, 500);
-        assert_eq!(config.ldap_idle_timeout_secs, 0, "0 = désactivé");
-        assert_eq!(config.ldap_tls_handshake_timeout_secs, 5);
-        assert_eq!(config.ldap_write_timeout_secs, 15);
-        assert_eq!(config.ldap_max_inflight, 8);
-        assert_eq!(config.ldap_max_search_secs, 120);
+        assert_eq!(config.ldap_limits.bind_lockout_max_global, 20);
+        assert_eq!(config.ldap_limits.max_connections, 500);
+        assert_eq!(config.ldap_limits.idle_timeout_secs, 0, "0 = désactivé");
+        assert_eq!(config.ldap_limits.tls_handshake_timeout_secs, 5);
+        assert_eq!(config.ldap_limits.write_timeout_secs, 15);
+        assert_eq!(config.ldap_limits.max_inflight, 8);
+        assert_eq!(config.ldap_limits.max_search_secs, 120);
+    }
+
+    #[test]
+    fn les_reglages_ldap_se_lisent_en_cles_toml_a_plat() {
+        let config = Config::from_toml_str(
+            "ldap_max_connections = 42\nldap_max_inflight = 7\nldap_bind_lockout_max = 9\n",
+        )
+        .unwrap();
+        assert_eq!(config.ldap_limits.max_connections, 42);
+        assert_eq!(config.ldap_limits.max_inflight, 7);
+        assert_eq!(config.ldap_limits.bind_lockout_max, 9);
+        assert_eq!(config.ldap_limits.max_search_secs, 60, "défaut conservé");
     }
 
     #[test]

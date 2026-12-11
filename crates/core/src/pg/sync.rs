@@ -54,10 +54,8 @@
 //! DELETE FROM directory_purge_horizon;
 //! ```
 
-use std::fmt;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Postgres, Row, Transaction};
@@ -66,91 +64,9 @@ use uuid::Uuid;
 use super::PgDirectory;
 use super::rows::{GROUP_COLUMNS, USER_COLUMNS, group_from_row, posix_from_row, user_from_row};
 use crate::error::DirectoryError;
-use crate::model::{Group, PosixAccount, User};
-
-/// Filigrane de resynchronisation : le `xmin` (xid 64 bits, jamais
-/// recyclé) du snapshot de la lecture qui l'a produit. Opaque pour le
-/// consommateur, qui le repasse tel quel à
-/// [`PgDirectory::changes_since`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Watermark(pub u64);
-
-impl fmt::Display for Watermark {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-/// Type de ressource d'une pierre tombale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ResourceKind {
-    User,
-    Group,
-}
-
-/// Un utilisateur tel que le cache le charge : `user.groups` est VIDE
-/// (l'appartenance arrive par [`GroupRecord::member_ids`]), plus les
-/// attributs POSIX et le hash du mot de passe (décision R1 : le bind est
-/// servi depuis la RAM). `user.meta.version` porte la version de la ligne.
-///
-/// `user.enterprise.manager.display` est le userName du manager AU MOMENT
-/// de la lecture : renommer le manager ne change pas cette ligne-ci, le
-/// consommateur le résout donc depuis son propre index.
-#[derive(Debug, Clone)]
-pub struct UserRecord {
-    pub user: User,
-    pub posix: Option<PosixAccount>,
-    pub password_hash: Option<String>,
-}
-
-/// Un groupe tel que le cache le charge : `group.members` est VIDE, les
-/// membres arrivent par ids seuls (`member_ids`, 16 octets par membre ;
-/// le consommateur résout les DN et `display` depuis son index).
-#[derive(Debug, Clone)]
-pub struct GroupRecord {
-    pub group: Group,
-    pub member_ids: Vec<Uuid>,
-    pub gid_number: Option<i64>,
-}
-
-/// Trace d'une suppression. Une pierre tombale dont l'id existe de
-/// nouveau (ressource recréée avec le même id) n'est pas renvoyée : la
-/// ligne visible l'emporte.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tombstone {
-    pub kind: ResourceKind,
-    pub id: Uuid,
-    pub deleted_at: DateTime<Utc>,
-}
-
-/// Tout l'annuaire, lu dans un seul snapshot, et le filigrane à passer au
-/// premier [`PgDirectory::changes_since`].
-#[derive(Debug)]
-pub struct Snapshot {
-    pub users: Vec<UserRecord>,
-    pub groups: Vec<GroupRecord>,
-    pub watermark: Watermark,
-}
-
-/// Lignes écrites et suppressions depuis un filigrane, lues dans un seul
-/// snapshot, et le filigrane suivant. Peut contenir des lignes déjà vues
-/// (voir l'en-tête du module) : à appliquer de façon idempotente.
-#[derive(Debug)]
-pub struct Changes {
-    pub users: Vec<UserRecord>,
-    pub groups: Vec<GroupRecord>,
-    pub tombstones: Vec<Tombstone>,
-    pub watermark: Watermark,
-}
-
-/// Réponse de [`PgDirectory::changes_since`].
-#[derive(Debug)]
-pub enum ChangesSince {
-    Changes(Changes),
-    /// Des pierres tombales postérieures au filigrane ont été purgées : des
-    /// suppressions ont pu être perdues, refaire un snapshot.
-    Expired,
-}
+use crate::source::{
+    Changes, ChangesSince, GroupRecord, ResourceKind, Snapshot, Tombstone, UserRecord, Watermark,
+};
 
 /// Erreur de décodage d'un xid8 lu en texte (ne doit jamais arriver :
 /// PostgreSQL l'écrit en décimal).

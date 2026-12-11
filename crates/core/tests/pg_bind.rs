@@ -1,10 +1,12 @@
 //! Bind et audit de bind (A2) contre PostgreSQL.
 //!
-//! - exactement un calcul KDF par bind, quel que soit le cas ;
 //! - un hash hérité est re-haché au premier bind réussi, et la ligne
 //!   avance (`version`, `changes_since`) ;
 //! - l'écrivain d'audit ne perd rien : en volume, puis pendant une panne
 //!   PostgreSQL (base fermée aux connexions).
+//!
+//! La décision du bind (un calcul KDF par tentative, `active` après) est
+//! testée une fois pour tous les adapters dans `bind_policy`.
 //!
 //! Bases dédiées `ldap_scim_bind` et `ldap_scim_outage`.
 
@@ -24,54 +26,18 @@ use uuid::Uuid;
 const PW: &str = "Mïgration-42!";
 const SSHA: &str = "{SSHA}1mcrTIeiooqjJJnSYqjw68wxNeOFnhYw";
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-
-fn url(database: &str) -> String {
-    let base = DEV_URL.trim_end_matches("ldap_scim");
-    format!("{base}{database}")
-}
-
-/// Crée la base si besoin (l'erreur « already exists » est ignorée),
-/// applique les migrations et renvoie un pool.
+/// Base `name` (créée si besoin, migrée, séquences alignées) ; le délai
+/// d'acquisition court rend le test de panne rapide.
 async fn database(name: &str) -> PgPool {
-    static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = SETUP.lock().await;
-    let admin = PgPool::connect(DEV_URL)
-        .await
-        .expect("PostgreSQL joignable");
-    let _ = sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&admin)
-        .await;
-    // Une exécution interrompue a pu laisser la base fermée.
-    sqlx::query(&format!("ALTER DATABASE {name} ALLOW_CONNECTIONS true"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(500))
-        .connect(&url(name))
-        .await
-        .expect("connexion à la base de test");
-    sqlx::migrate!("../../migrations")
-        .run(&pool)
-        .await
-        .expect("migrations");
-    pool
+    ldap_scim_testkit::database_with(
+        name,
+        PgPoolOptions::new().acquire_timeout(Duration::from_millis(500)),
+    )
+    .await
 }
 
 async fn directory() -> (PgDirectory, PgPool) {
     let pool = database("ldap_scim_bind").await;
-    for sql in [
-        "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-        "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-    ] {
-        let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-    }
     let kdf = Kdf::new(KdfParams {
         m_kib: 64,
         t: 1,
@@ -103,30 +69,6 @@ async fn stored(pool: &PgPool, id: Uuid) -> (String, i64) {
         .fetch_one(pool)
         .await
         .unwrap()
-}
-
-#[tokio::test]
-async fn un_seul_calcul_kdf_par_bind_quel_que_soit_le_cas() {
-    let (dir, _pool) = directory().await;
-    let (_, inactive) = create(&dir, Some(PW), false).await;
-    let (_, no_hash) = create(&dir, None, true).await;
-    let (_, known) = create(&dir, Some(PW), true).await;
-    let unknown = format!("absent-{}", Uuid::new_v4().simple());
-
-    for (label, name, password) in [
-        ("inconnu", &unknown, PW),
-        ("inactif", &inactive, PW),
-        ("sans hash", &no_hash, PW),
-        ("mauvais mot de passe", &known, "faux"),
-    ] {
-        let before = dir.kdf().stats();
-        let user = dir.verify_bind(name, password).await.unwrap();
-        let after = dir.kdf().stats();
-        assert!(user.is_none(), "{label}");
-        assert_eq!(after.verifications - before.verifications, 1, "{label}");
-        assert_eq!(after.hashes, before.hashes, "{label} : aucun hachage");
-    }
-    dir.audit_sink().shutdown().await;
 }
 
 #[tokio::test]
@@ -236,7 +178,7 @@ async fn une_panne_postgresql_ne_perd_aucune_ligne() {
     let actor = format!("panne-{}", Uuid::new_v4().simple());
 
     // Panne : la base refuse les connexions et les existantes sont tuées.
-    let admin = PgPool::connect(DEV_URL).await.unwrap();
+    let admin = ldap_scim_testkit::dev_pool().await;
     sqlx::query("ALTER DATABASE ldap_scim_outage ALLOW_CONNECTIONS false")
         .execute(&admin)
         .await

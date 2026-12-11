@@ -21,61 +21,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const DEV_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim"
-);
-const TEST_URL: &str = concat!(
-    "postgresql://ldap_scim:ldap_scim@",
-    env!("LDAP_SCIM_TEST_PG"),
-    "/ldap_scim_ldap"
-);
+/// Base dédiée de ce fichier de test (voir `ldap_scim_testkit`).
+const DATABASE: &str = "ldap_scim_ldap";
 const BASE: &str = "dc=example,dc=org";
 const PEOPLE: &str = "ou=people,dc=example,dc=org";
 const GROUPS: &str = "ou=groups,dc=example,dc=org";
 const RO_DN: &str = "cn=readonly,dc=example,dc=org";
 const RO_PW: &str = "ro-secret-pw";
 
-static INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-
-/// Installation une seule fois : création de la base dédiée si absente
-/// (l'erreur « already exists » est ignorée volontairement), migrations,
-/// puis alignement des séquences POSIX (comme pg_crud.rs).
-async fn setup() {
-    INIT.get_or_init(|| async {
-        let admin = PgPool::connect(DEV_URL).await.expect(
-            "PostgreSQL doit être joignable sur LDAP_SCIM_TEST_PG (défaut localhost:55432)",
-        );
-        let _ = sqlx::query("CREATE DATABASE ldap_scim_ldap")
-            .execute(&admin)
-            .await;
-        admin.close().await;
-
-        let pool = PgPool::connect(TEST_URL)
-            .await
-            .expect("connexion à ldap_scim_ldap");
-        sqlx::migrate!("../../migrations")
-            .run(&pool)
-            .await
-            .expect("migrations sur ldap_scim_ldap");
-        for sql in [
-            "SELECT setval('uid_number_seq', (SELECT COALESCE(MAX(uid_number), 1) FROM users))",
-            "SELECT setval('gid_number_seq', (SELECT COALESCE(MAX(gid_number), 1) FROM groups))",
-        ] {
-            let _: (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
-        }
-        pool.close().await;
-    })
-    .await;
-}
-
 /// Pool dédié au test appelant (chaque `#[tokio::test]` a son runtime).
 async fn pool() -> PgPool {
-    setup().await;
-    PgPool::connect(TEST_URL)
-        .await
-        .expect("connexion à ldap_scim_ldap")
+    ldap_scim_testkit::database(DATABASE).await
 }
 
 /// L'annuaire que reçoit la vue en production : `CachedDirectory`, dont
@@ -802,6 +758,56 @@ async fn filtres_and_or_not() {
     cleanup(&dir, &[ua.id, ub.id], &[]).await;
 }
 
+/// Les clients filtrent souvent sur une superclasse (`person` pour
+/// Keycloak, `top` partout) : chaque entrée porte toute sa chaîne SUP
+/// (RFC 4512 §2.4.1), pas seulement ses classes les plus dérivées.
+#[tokio::test]
+async fn les_superclasses_d_objectclass_sont_servies() {
+    let dir = cached(pool().await).await;
+    let name = unique("alice");
+    let display = unique("groupe");
+    let u = create_user(&dir, &name, Some("s3cret!")).await;
+    let g = dir
+        .create_group(GroupInput {
+            display_name: display.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("création groupe via le Core");
+    let addr = start_server(dir.clone()).await;
+    let mut ldap = bound(addr).await;
+
+    for class in ["person", "organizationalPerson", "top"] {
+        let (entries, res) = search(
+            &mut ldap,
+            BASE,
+            Scope::Subtree,
+            &format!("(&(objectClass={class})(uid={name}))"),
+            &["objectClass"],
+        )
+        .await;
+        assert_eq!(res.rc, 0);
+        assert_eq!(entries.len(), 1, "utilisateur trouvé par {class}");
+        assert!(
+            attr(&entries[0], "objectClass").iter().any(|c| c == class),
+            "{class} servie dans objectClass"
+        );
+    }
+
+    let (entries, res) = search(
+        &mut ldap,
+        BASE,
+        Scope::Subtree,
+        &format!("(&(objectClass=top)(cn={display}))"),
+        &["objectClass"],
+    )
+    .await;
+    assert_eq!(res.rc, 0);
+    assert_eq!(entries.len(), 1, "groupe trouvé par top");
+
+    cleanup(&dir, &[u.id], &[g.id]).await;
+}
+
 // ==================================================== SÉLECTION D'ATTRIBUTS
 
 #[tokio::test]
@@ -1019,7 +1025,15 @@ async fn entree_utilisateur_complete() {
     let e = &entries[0];
     assert_eq!(
         attr(e, "objectClass"),
-        &vec!["inetOrgPerson".to_string(), "posixAccount".to_string()]
+        &[
+            "top",
+            "person",
+            "organizationalPerson",
+            "inetOrgPerson",
+            "posixAccount"
+        ]
+        .map(String::from)
+        .to_vec()
     );
     assert_eq!(attr(e, "uid"), &vec![alice_name.clone()]);
     assert_eq!(
@@ -1188,7 +1202,9 @@ async fn groupe_avec_membres_member_est_les_dn() {
     classes.sort();
     assert_eq!(
         classes,
-        vec!["groupOfNames".to_string(), "posixGroup".to_string()],
+        ["groupOfNames", "posixGroup", "top"]
+            .map(String::from)
+            .to_vec(),
         "classes de groupe (D3, rfc2307bis)"
     );
     assert_eq!(attr(e, "cn"), &vec![display.clone()]);

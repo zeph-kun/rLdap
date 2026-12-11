@@ -4,8 +4,9 @@
 //! [`CachedDirectory::load`] charge TOUT l'annuaire en RAM (un snapshot
 //! PostgreSQL, deux requêtes lues en flux), puis les lectures non filtrées
 //! et les binds sont servis depuis des index en mémoire, sans aller-retour
-//! SQL. Les écritures traversent le [`PgDirectory`] interne (source de
-//! vérité), puis l'état RAM est mis à jour depuis la valeur écrite.
+//! SQL. Les écritures traversent la [`CacheSource`] interne (PostgreSQL
+//! en production, source de vérité), puis l'état RAM est mis à jour depuis
+//! la valeur écrite.
 //!
 //! # Pourquoi eager et pas lazy
 //!
@@ -31,10 +32,10 @@
 //! [`Directory::verify_bind`] le lit sous le verrou lecture, le vérifie sur
 //! le pool du KDF, puis audite par l'écrivain asynchrone : aucun
 //! aller-retour PostgreSQL, et l'authentification survit à une panne de la
-//! base. Les règles de `pg::bind` sont reprises à l'identique : un seul
-//! calcul KDF quel que soit le cas, `active` testé après la vérification.
-//! Le re-hachage d'un hash hérité part en tâche de fond. Le hash ne sort
-//! ni par une lecture, ni par la [`CacheView`].
+//! base. La décision (un seul calcul KDF quel que soit le cas, `active`
+//! testé après la vérification) est celle de `bind_policy`, commune avec
+//! `pg::bind`. Le re-hachage d'un hash hérité part en tâche de fond. Le
+//! hash ne sort ni par une lecture, ni par la [`CacheView`].
 //!
 //! # Concurrence : écritures sans verrou, garde de version
 //!
@@ -78,7 +79,7 @@
 //! Resynchronisation incrémentale (décision R2) : le chargement est un
 //! snapshot PostgreSQL qui rend un filigrane, et chaque resync
 //! ([`CachedDirectory::resync`]) ne relit que les lignes écrites et les
-//! pierres tombales depuis ce filigrane (`PgDirectory::changes_since`).
+//! pierres tombales depuis ce filigrane (`CacheSource::changes_since`).
 //! Elle sert au branchement de `watch()` (LISTEN d'abord, puis resync :
 //! aucun trou), après une perte de la connexion LISTEN (PostgreSQL ne file
 //! pas les NOTIFY), et périodiquement
@@ -119,14 +120,16 @@
 //! diverger de l'ordre SQL pour des noms mélangant les cas — les tests
 //! d'équivalence l'attraperaient immédiatement.
 
+use crate::bind_policy::{self, Credential, Verdict};
 use crate::directory::{Directory, Page, PageReq};
 use crate::error::DirectoryError;
+use crate::filter::fold::fold;
 use crate::filter::{AttrPath, ScimFilter, ScimValue, eval};
 use crate::model::{
     Group, GroupInput, GroupRef, MemberRef, PatchOp, PosixAccount, User, UserInput,
 };
-use crate::pg::{
-    Changes, ChangesSince, GroupRecord, PgDirectory, ResourceKind, Snapshot, UserRecord, Watermark,
+use crate::source::{
+    CacheSource, Changes, ChangesSince, GroupRecord, ResourceKind, Snapshot, UserRecord, Watermark,
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -423,15 +426,11 @@ impl State {
                 let id = Uuid::parse_str(v).ok()?;
                 Some(HashSet::from([id]))
             }
-            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "username", None) => Some(
-                self.uid_index
-                    .get(&v.to_lowercase())
-                    .copied()
-                    .into_iter()
-                    .collect(),
-            ),
+            ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "username", None) => {
+                Some(self.uid_index.get(&fold(v)).copied().into_iter().collect())
+            }
             ScimFilter::Sw(p, ScimValue::Str(v)) if is_plain(p, "username", None) => {
-                Some(prefix_range(&self.uid_index, &v.to_lowercase()).collect())
+                Some(prefix_range(&self.uid_index, &fold(v)).collect())
             }
             ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "groups", Some("value")) => {
                 let gid = Uuid::parse_str(v).ok()?;
@@ -492,13 +491,13 @@ impl State {
             }
             ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "displayname", None) => Some(
                 self.group_lower_index
-                    .get(&v.to_lowercase())
+                    .get(&fold(v))
                     .copied()
                     .into_iter()
                     .collect(),
             ),
             ScimFilter::Sw(p, ScimValue::Str(v)) if is_plain(p, "displayname", None) => {
-                Some(prefix_range(&self.group_lower_index, &v.to_lowercase()).collect())
+                Some(prefix_range(&self.group_lower_index, &fold(v)).collect())
             }
             ScimFilter::Eq(p, ScimValue::Str(v)) if is_plain(p, "members", Some("value")) => {
                 let uid = Uuid::parse_str(v).ok()?;
@@ -561,8 +560,7 @@ impl State {
         if let Some(manager) = manager_of(&user) {
             self.reports.entry(manager).or_default().insert(user.id);
         }
-        self.uid_index
-            .insert(user.user_name.to_lowercase(), user.id);
+        self.uid_index.insert(fold(&user.user_name), user.id);
         self.user_order.insert(user.user_name.clone(), user.id);
         user.groups = Vec::new();
         self.users.insert(
@@ -642,7 +640,7 @@ impl State {
         if let Some(cached) = self.users.remove(&id) {
             self.drop_report(manager_of(&cached.user), id);
             let name = cached.user.user_name.clone();
-            self.uid_index.remove(&name.to_lowercase());
+            self.uid_index.remove(&fold(&name));
             self.user_order.remove(&name);
         }
         if let Some(gids) = self.memberships.remove(&id) {
@@ -656,7 +654,7 @@ impl State {
 
     /// Retire les clés d'index d'un ancien `userName` après renommage.
     fn drop_user_name(&mut self, old: &str) {
-        self.uid_index.remove(&old.to_lowercase());
+        self.uid_index.remove(&fold(old));
         self.user_order.remove(old);
     }
 
@@ -693,7 +691,7 @@ impl State {
         self.group_order
             .insert(group.display_name.clone(), group.id);
         self.group_lower_index
-            .insert(group.display_name.to_lowercase(), group.id);
+            .insert(fold(&group.display_name), group.id);
         self.groups.insert(group.id, CachedGroup { group, gid });
     }
 
@@ -743,13 +741,12 @@ impl State {
         if old.as_ref().map(|s| s.display_name.as_str()) != Some(group.display_name.as_str()) {
             if let Some(s) = &old {
                 self.group_order.remove(&s.display_name);
-                self.group_lower_index
-                    .remove(&s.display_name.to_lowercase());
+                self.group_lower_index.remove(&fold(&s.display_name));
             }
             self.group_order
                 .insert(group.display_name.clone(), group.id);
             self.group_lower_index
-                .insert(group.display_name.to_lowercase(), group.id);
+                .insert(fold(&group.display_name), group.id);
         }
         self.groups.insert(group.id, CachedGroup { group, gid });
     }
@@ -771,8 +768,7 @@ impl State {
                 self.remove_membership(*uid, id);
             }
             self.group_order.remove(&s.display_name);
-            self.group_lower_index
-                .remove(&s.display_name.to_lowercase());
+            self.group_lower_index.remove(&fold(&s.display_name));
         }
         self.groups.remove(&id);
     }
@@ -959,7 +955,8 @@ fn manager_of(user: &User) -> Option<Uuid> {
 type Observers = std::sync::RwLock<Vec<Arc<dyn CacheObserver>>>;
 
 struct Inner {
-    pg: PgDirectory,
+    /// La source de vérité (PostgreSQL en production) : voir [`CacheSource`].
+    source: Arc<dyn CacheSource>,
     state: tokio::sync::RwLock<State>,
     /// Abonnements : modifiés seulement sous le verrou écriture de
     /// `state`.
@@ -1121,14 +1118,14 @@ impl CachedDirectory {
     /// Eager load de tout l'annuaire (voir l'en-tête du module) : un
     /// snapshot PostgreSQL (utilisateurs avec POSIX, hash et version,
     /// groupes avec les ids de leurs membres) et son filigrane.
-    pub async fn load(pg: PgDirectory) -> Result<Self, DirectoryError> {
-        let state = State::from_snapshot(pg.snapshot().await?);
+    pub async fn load(source: impl CacheSource + 'static) -> Result<Self, DirectoryError> {
+        let state = State::from_snapshot(source.snapshot().await?);
         let stats = Counters::default();
         stats.count_entries(&state);
         stats.synced();
         Ok(Self {
             inner: Arc::new(Inner {
-                pg,
+                source: Arc::new(source),
                 state: tokio::sync::RwLock::new(state),
                 observers: Observers::default(),
                 clock: Clock::default(),
@@ -1201,7 +1198,7 @@ impl CachedDirectory {
         // Le journal est ouvert AVANT le ticket : toute écriture appliquée
         // après le début de la lecture y figure.
         let ticket = self.inner.clock.ticket();
-        let mut state = State::from_snapshot(self.inner.pg.snapshot().await?);
+        let mut state = State::from_snapshot(self.inner.source.snapshot().await?);
         // Les index dérivés se construisent HORS verrou, comme l'état.
         let observers = self.inner.observers();
         let late;
@@ -1260,7 +1257,7 @@ impl CachedDirectory {
             return self.reload_serialized().await;
         };
         let ticket = self.inner.clock.ticket();
-        match self.inner.pg.changes_since(since).await? {
+        match self.inner.source.changes_since(since).await? {
             ChangesSince::Expired => {
                 drop(ticket);
                 tracing::info!(watermark = %since, "filigrane expiré : snapshot complet");
@@ -1293,7 +1290,7 @@ impl CachedDirectory {
     /// et du re-hachage.
     async fn refresh_user(&self, id: Uuid) -> Result<(), DirectoryError> {
         let ticket = self.inner.clock.ticket();
-        let record = self.inner.pg.user_record(id).await?;
+        let record = self.inner.source.user_record(id).await?;
         let mut state = self.mutate().await;
         match record {
             Some(record) => state.apply_user(record, ticket.start),
@@ -1306,7 +1303,7 @@ impl CachedDirectory {
     /// n'existe plus.
     async fn refresh_group(&self, id: Uuid) -> Result<(), DirectoryError> {
         let ticket = self.inner.clock.ticket();
-        let record = self.inner.pg.group_record(id).await?;
+        let record = self.inner.source.group_record(id).await?;
         let mut state = self.mutate().await;
         match record {
             Some(record) => state.apply_group_record(record, ticket.start),
@@ -1341,7 +1338,7 @@ impl CachedDirectory {
             Some(gid) => Ok(gid),
             None => self
                 .inner
-                .pg
+                .source
                 .group_record(group.id)
                 .await
                 .map(|record| record.and_then(|r| r.gid_number)),
@@ -1360,7 +1357,11 @@ impl CachedDirectory {
         let directory = self.clone();
         let password = Zeroizing::new(password.to_owned());
         tokio::spawn(async move {
-            directory.inner.pg.rehash(id, &old_hash, &password).await;
+            directory
+                .inner
+                .source
+                .rehash(id, &old_hash, &password)
+                .await;
             if let Err(err) = directory.refresh_user(id).await {
                 tracing::debug!(id = %id, error = %err, "relecture après re-hachage");
             }
@@ -1426,7 +1427,7 @@ impl Directory for CachedDirectory {
     /// comme l'unicité en base.
     async fn get_user_by_user_name(&self, user_name: &str) -> Result<Option<User>, DirectoryError> {
         let state = self.inner.state.read().await;
-        let id = state.uid_index.get(&user_name.to_lowercase()).copied();
+        let id = state.uid_index.get(&fold(user_name)).copied();
         Ok(id.and_then(|id| state.user_with_groups(id)))
     }
 
@@ -1495,50 +1496,43 @@ impl Directory for CachedDirectory {
         })
     }
 
-    /// Bind servi depuis la RAM (voir l'en-tête du module) : mêmes issues
-    /// et même coût que `pg::bind`, sans aller-retour PostgreSQL. Chaque
-    /// tentative est auditée par l'écrivain asynchrone.
+    /// Bind servi depuis la RAM (voir l'en-tête du module) : la décision est
+    /// celle de [`crate::bind_policy`], comme pour `pg::bind` ; seule la
+    /// lecture du compte change (l'index, sans aller-retour PostgreSQL).
+    /// Chaque tentative est auditée par l'écrivain asynchrone.
     async fn verify_bind(
         &self,
         user_name: &str,
         password: &str,
     ) -> Result<Option<User>, DirectoryError> {
-        let pg = &self.inner.pg;
-        // Mot de passe vide : refusé sans consulter de compte ni le KDF
-        // (RFC 4513 §5.1.2), comme `pg::bind`.
-        if password.is_empty() {
-            pg.audit_bind(user_name, false, None).await?;
-            return Ok(None);
-        }
-        let account = {
+        let source = &self.inner.source;
+        let verdict = bind_policy::decide(source.kdf(), password, async || {
+            // Verrou relâché avant le KDF : il ne couvre que cette lecture.
             let state = self.inner.state.read().await;
-            state
+            Ok(state
                 .uid_index
-                .get(&user_name.to_lowercase())
+                .get(&fold(user_name))
                 .and_then(|id| state.users.get(id))
-                .map(|c| (c.user.id, c.user.active, c.password_hash.clone()))
+                .map(|c| Credential {
+                    id: c.user.id,
+                    active: c.user.active,
+                    hash: c.password_hash.clone(),
+                }))
+        })
+        .await?;
+        let (user, resource_id) = match verdict {
+            Verdict::Rejected { target } => (None, target),
+            Verdict::Accepted { id, rehash_from } => {
+                if let Some(old) = rehash_from {
+                    self.spawn_rehash(id, old, password);
+                }
+                // Supprimé pendant la vérification : échec.
+                (self.inner.state.read().await.user_with_groups(id), Some(id))
+            }
         };
-        let stored = account.as_ref().and_then(|(_, _, hash)| hash.as_deref());
-        // TOUJOURS un calcul : compte inconnu ou sans hash => vérification
-        // factice aux paramètres courants.
-        let verdict = pg.kdf().verify(stored, password).await;
-        let Some((id, active, hash)) = account else {
-            pg.audit_bind(user_name, false, None).await?;
-            return Ok(None);
-        };
-        // `active` APRÈS la vérification : même coût pour un compte inactif.
-        if !(verdict.ok && active) {
-            pg.audit_bind(user_name, false, Some(id)).await?;
-            return Ok(None);
-        }
-        if verdict.needs_rehash
-            && let Some(old) = hash
-        {
-            self.spawn_rehash(id, old, password);
-        }
-        // Supprimé pendant la vérification : échec.
-        let user = self.inner.state.read().await.user_with_groups(id);
-        pg.audit_bind(user_name, user.is_some(), Some(id)).await?;
+        source
+            .audit_bind(user_name, user.is_some(), resource_id)
+            .await?;
         Ok(user)
     }
 
@@ -1548,11 +1542,14 @@ impl Directory for CachedDirectory {
         success: bool,
         detail: &str,
     ) -> Result<(), DirectoryError> {
-        self.inner.pg.audit_bind_attempt(dn, success, detail).await
+        self.inner
+            .source
+            .audit_bind_attempt(dn, success, detail)
+            .await
     }
 
     async fn audit_service_bind(&self, actor: &str, success: bool) -> Result<(), DirectoryError> {
-        self.inner.pg.audit_service_bind(actor, success).await
+        self.inner.source.audit_service_bind(actor, success).await
     }
 
     // --------------------------------------------------------- écritures
@@ -1562,52 +1559,52 @@ impl Directory for CachedDirectory {
     // En cas d'erreur PostgreSQL, la RAM est intacte.
 
     async fn create_user(&self, input: UserInput) -> Result<User, DirectoryError> {
-        let user = self.inner.pg.create_user(input).await?;
+        let user = self.inner.source.create_user(input).await?;
         self.after_user_write(user.id).await;
         Ok(user)
     }
 
     async fn replace_user(&self, id: Uuid, input: UserInput) -> Result<User, DirectoryError> {
-        let user = self.inner.pg.replace_user(id, input).await?;
+        let user = self.inner.source.replace_user(id, input).await?;
         self.after_user_write(id).await;
         Ok(user)
     }
 
     async fn patch_user(&self, id: Uuid, ops: Vec<PatchOp>) -> Result<User, DirectoryError> {
-        let user = self.inner.pg.patch_user(id, ops).await?;
+        let user = self.inner.source.patch_user(id, ops).await?;
         self.after_user_write(id).await;
         Ok(user)
     }
 
     async fn delete_user(&self, id: Uuid) -> Result<(), DirectoryError> {
-        self.inner.pg.delete_user(id).await?;
+        self.inner.source.delete_user(id).await?;
         self.mutate().await.delete_user(id);
         Ok(())
     }
 
     async fn create_group(&self, input: GroupInput) -> Result<Group, DirectoryError> {
         let ticket = self.inner.clock.ticket();
-        let group = self.inner.pg.create_group(input).await?;
+        let group = self.inner.source.create_group(input).await?;
         self.after_group_write(&group, ticket.start).await;
         Ok(group)
     }
 
     async fn replace_group(&self, id: Uuid, input: GroupInput) -> Result<Group, DirectoryError> {
         let ticket = self.inner.clock.ticket();
-        let group = self.inner.pg.replace_group(id, input).await?;
+        let group = self.inner.source.replace_group(id, input).await?;
         self.after_group_write(&group, ticket.start).await;
         Ok(group)
     }
 
     async fn patch_group(&self, id: Uuid, ops: Vec<PatchOp>) -> Result<Group, DirectoryError> {
         let ticket = self.inner.clock.ticket();
-        let group = self.inner.pg.patch_group(id, ops).await?;
+        let group = self.inner.source.patch_group(id, ops).await?;
         self.after_group_write(&group, ticket.start).await;
         Ok(group)
     }
 
     async fn delete_group(&self, id: Uuid) -> Result<(), DirectoryError> {
-        self.inner.pg.delete_group(id).await?;
+        self.inner.source.delete_group(id).await?;
         self.mutate().await.delete_group(id);
         Ok(())
     }

@@ -21,6 +21,7 @@
 //! ni pendant un accès PostgreSQL. Une écriture SCIM en cours ne retarde
 //! donc aucune recherche LDAP.
 
+use crate::catalog::{self, Kind};
 use crate::dn::Dn;
 use crate::entry::{LdapAttr, LdapEntry, build_group_entry, build_user_entry};
 use crate::filter::{Node, PreparedFilter};
@@ -39,40 +40,17 @@ const SCAN_CHUNK: usize = if cfg!(test) { 7 } else { 4096 };
 /// branche dans son ordre (arrêt dès la limite) coûte moins que trier.
 const CANDIDATE_FLOOR: usize = if cfg!(test) { 3 } else { 256 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    User,
-    Group,
-}
-
-/// Ce que les entrées d'une branche peuvent contenir (mapping SPEC.md,
-/// noms en minuscules). Tout attribut construit doit y figurer.
+/// Ce que l'index sait d'une branche : laquelle (le catalogue dit ce que
+/// ses entrées contiennent, [`catalog::holds`]) et les attributs qu'il
+/// indexe, en minuscules. Tout attribut indexé figure au catalogue de la
+/// branche (test `les_index_sont_des_attributs_du_catalogue`).
 struct Schema {
-    classes: &'static [&'static str],
-    attrs: &'static [&'static str],
+    kind: Kind,
     indexed: &'static [&'static str],
 }
 
 const USERS: Schema = Schema {
-    classes: &["inetorgperson", "posixaccount"],
-    attrs: &[
-        "objectclass",
-        "uid",
-        "cn",
-        "sn",
-        "givenname",
-        "displayname",
-        "mail",
-        "employeenumber",
-        "departmentnumber",
-        "manager",
-        "memberof",
-        "uidnumber",
-        "gidnumber",
-        "homedirectory",
-        "entryuuid",
-        "pwdaccountlockedtime",
-    ],
+    kind: Kind::User,
     indexed: &[
         "uid",
         "cn",
@@ -86,8 +64,7 @@ const USERS: Schema = Schema {
 };
 
 const GROUPS: Schema = Schema {
-    classes: &["groupofnames", "posixgroup"],
-    attrs: &["objectclass", "cn", "gidnumber", "member", "entryuuid"],
+    kind: Kind::Group,
     indexed: &["cn", "member", "entryuuid", "gidnumber"],
 };
 
@@ -177,7 +154,7 @@ fn junction<'f>(parts: impl Iterator<Item = Plan<'f>>, neutral: bool) -> Plan<'f
 }
 
 fn plan<'f>(schema: &Schema, filter: &'f PreparedFilter) -> Plan<'f> {
-    let known = |attr: &str| schema.attrs.iter().any(|a| a.eq_ignore_ascii_case(attr));
+    let known = |attr: &str| catalog::holds(schema.kind, attr);
     let indexed = |attr: &str| {
         schema
             .indexed
@@ -197,7 +174,7 @@ fn plan<'f>(schema: &Schema, filter: &'f PreparedFilter) -> Plan<'f> {
         Node::Present(_) => Plan::Eval(filter),
         Node::Equality(attr, _) if !known(attr) => Plan::Const(false),
         Node::Equality(attr, want) if object_class(attr) => {
-            Plan::Const(schema.classes.contains(&want.as_str()))
+            Plan::Const(catalog::has_class(schema.kind, want))
         }
         Node::Equality(attr, want) => match indexed(attr) {
             Some(index) => Plan::Eq(index, want),
@@ -293,12 +270,11 @@ impl Branch {
     /// change dans les index. Lecture seule : comparer les 100 000
     /// `member` d'un groupe se fait ainsi sans arrêter les recherches.
     fn diff(&self, id: Uuid, new: Option<Arc<LdapEntry>>) -> Change {
-        debug_assert!(new.as_ref().is_none_or(|e| e.attrs.iter().all(|a| {
-            self.schema
-                .attrs
+        debug_assert!(new.as_ref().is_none_or(|e| {
+            e.attrs
                 .iter()
-                .any(|s| s.eq_ignore_ascii_case(a.name))
-        })));
+                .all(|a| catalog::holds(self.schema.kind, a.name))
+        }));
         let old = self.entries.get(&id);
         let mut removed = Vec::new();
         let mut added = Vec::new();
@@ -1032,6 +1008,21 @@ mod tests {
         ));
         assert!(!excluded(&USERS, eq("cn", "x")));
         assert!(!excluded(&GROUPS, eq("cn", "x")));
+    }
+
+    /// Un index sur un attribut que la branche ne porte pas ne
+    /// contiendrait jamais rien.
+    #[test]
+    fn les_index_sont_des_attributs_du_catalogue() {
+        for schema in [&USERS, &GROUPS] {
+            for attr in schema.indexed {
+                assert!(
+                    catalog::holds(schema.kind, attr),
+                    "{:?} : {attr} n'est pas au catalogue",
+                    schema.kind
+                );
+            }
+        }
     }
 
     /// Un utilisateur minimal, `uid` = `name`.
