@@ -207,6 +207,7 @@ Consignés à la fin du projet, après revue :
 - La limite de taille des messages LDAP (M4) est celle du codec `ldap3_proto` (32 Kio BER), non configurable.
 - `compare` LDAP (RFC 4511 §4.10) est implémenté bien qu'hors du texte de M4 (lecture pure).
 - Un groupe vide omet `member` (D3) : un `groupOfNames` strict l'exigerait (écart RFC assumé).
+- `remove` d'un attribut multivalué nu avec une liste en `value` (`{"op":"Remove","path":"members","value":[{"value":id}]}`, forme d'Entra ID sans le drapeau `aadOptscim062020`) retire seulement les valeurs listées, comme `members[value eq "id"]`. RFC 7644 §3.5.2.2 ne prévoit pas de `value` pour `remove` : lu à la lettre, le chemin nu viderait le groupe à chaque départ d'un membre côté IdP. Une liste vide ou illisible répond 400 `invalidValue`.
 - Les lectures sont servies par un index en RAM (`CachedDirectory`, voir BENCH.md) maintenu en write-through : la cohérence suppose que toutes les écritures passent par ce processus unique — vrai dans l'architecture (LDAP en lecture seule, SCIM seule voie d'écriture). **Levé en production-ready (voir « Multi-instance » ci-dessous).**
 
 ## Production-ready (2026-12-07) : décisions et écarts consignés

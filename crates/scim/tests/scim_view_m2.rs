@@ -1362,3 +1362,101 @@ async fn filter_les_valeurs_sont_des_litteraux_pas_du_sql() {
     let body = body_json(res).await;
     assert_eq!(body["totalResults"], json!(0));
 }
+
+/// Membres d'un groupe tels que la vue les rend, triés.
+async fn member_ids(app: &axum::Router, gid: &str) -> Vec<String> {
+    let res = oneshot(app.clone(), "GET", &format!("/scim/v2/Groups/{gid}"), None).await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    let body = body_json(res).await;
+    let mut ids: Vec<String> = body["members"]
+        .as_array()
+        .map(|ms| {
+            ms.iter()
+                .map(|m| m["value"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+/// Groupe à deux membres (alice, bob) sur un annuaire partagé par l'app.
+async fn group_of_two(app: &axum::Router) -> String {
+    let res = oneshot(
+        app.clone(),
+        "POST",
+        "/scim/v2/Groups",
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+            "displayName": "Duo",
+            "members": [{ "value": ALICE_ID }, { "value": BOB_ID }]
+        })),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::CREATED);
+    body_json(res).await["id"].as_str().unwrap().to_string()
+}
+
+/// Entra ID, sans le drapeau `aadOptscim062020`, retire un membre avec
+/// `Remove path=members value=[{"value": id}]`. Le `value` désigne les
+/// membres à retirer : les autres restent (avant, le groupe était vidé).
+#[tokio::test]
+async fn patch_group_remove_members_avec_value_ne_retire_que_les_valeurs_listees() {
+    let app = router(fixture(), TOKEN);
+    let gid = group_of_two(&app).await;
+
+    let res = oneshot(
+        app.clone(),
+        "PATCH",
+        &format!("/scim/v2/Groups/{gid}"),
+        Some(patch_body(json!([
+            { "op": "Remove", "path": "members", "value": [{ "$ref": null, "value": ALICE_ID }] },
+        ]))),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    assert_eq!(member_ids(&app, &gid).await, vec![BOB_ID.to_string()]);
+
+    // Rejouer le même retrait ne change rien et ne vide pas le groupe.
+    let res = oneshot(
+        app.clone(),
+        "PATCH",
+        &format!("/scim/v2/Groups/{gid}"),
+        Some(patch_body(json!([
+            { "op": "Remove", "path": "members", "value": [{ "value": ALICE_ID }] },
+        ]))),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    assert_eq!(member_ids(&app, &gid).await, vec![BOB_ID.to_string()]);
+}
+
+/// Un `remove` dont le `value` liste des éléments illisibles est refusé,
+/// et ne retire rien : on ne revient jamais à « vider l'attribut ».
+#[tokio::test]
+async fn patch_group_remove_members_avec_value_illisible_est_un_400_sans_effet() {
+    let app = router(fixture(), TOKEN);
+    let gid = group_of_two(&app).await;
+
+    for value in [
+        json!(["pas-un-objet"]),
+        json!([{ "display": "x" }]),
+        json!([]),
+    ] {
+        let res = oneshot(
+            app.clone(),
+            "PATCH",
+            &format!("/scim/v2/Groups/{gid}"),
+            Some(patch_body(json!([
+                { "op": "remove", "path": "members", "value": value },
+            ]))),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST, "{value}");
+        let body = body_json(res).await;
+        assert_eq!(body["scimType"], json!("invalidValue"), "{value}");
+    }
+    let mut both = vec![ALICE_ID.to_string(), BOB_ID.to_string()];
+    both.sort();
+    assert_eq!(member_ids(&app, &gid).await, both);
+}
